@@ -135,7 +135,8 @@ def test_notebook_rejects_packed_moves_without_packed_arena(monkeypatch, tmp_pat
         _configure(monkeypatch, tmp_path, PACKED_FRONTIER_MOVES=1, REUSE_FRONTIER=0)
 
 
-def test_notebook_wraps_public_preparation_with_exact_optional_aot_profile(monkeypatch, tmp_path):
+def test_notebook_wraps_public_preparation_with_exact_optional_aot_profile(monkeypatch, tmp_path, capsys):
+    from dataclasses import asdict
     import tpu_beam_search
     from tpu_beam_search.beam_owned_aot import _active_cache
 
@@ -157,24 +158,42 @@ def test_notebook_wraps_public_preparation_with_exact_optional_aot_profile(monke
         assert profile['geometry']['parents_per_slot'] == kwargs['parents_per_slot'] == 256
         assert profile['geometry']['shard_count'] == kwargs['shard_count'] == 32
         assert profile['geometry']['rings_per_consume'] == kwargs['rings_per_consume'] == 16
+        phases = profile['geometry']['device_memory_phases']
+        assert phases and all(isinstance(pair, list) and len(pair) == 2 for pair in phases)
+        assert profile['geometry']['estimated_device_peak_bytes_per_rank'] == max(
+            size for _, size in phases)
         assert profile['public_prepare'] == {key: value for key, value in kwargs.items() if key != 'mesh'}
         assert profile['consumer_static_config']['period'] == 64
         assert kwargs['score_scale'] == 1024 and kwargs['score_max_q'] == 300.0
         assert kwargs['sparse_s2'] and kwargs['stop_on_found']
         assert kwargs['s3_peer_batch_size'] == 4 and kwargs['packed_frontier_moves']
-        raise Prepared
+        actual_geometry = namespace['aot_geometry']
+        # A fresh JSON manifest contains lists; the public geometry retains
+        # its tuple-of-phase-pairs ABI. Strict comparison must use JSON values.
+        namespace['seed_manifest']['geometry'] = json.loads(json.dumps(asdict(actual_geometry)))
+
+        def search(*args, **kwargs):
+            assert namespace['geometry'] == profile['geometry']
+            raise Prepared
+
+        return SimpleNamespace(geometry=actual_geometry, search=search)
 
     monkeypatch.setattr(tpu_beam_search, 'prepare_permutation_search', prepare)
     monkeypatch.setitem(sys.modules, 'benchmarks.beam_cube555_model_search_physical_gate', SimpleNamespace(
         _prepare_cube555_scorer=lambda *_, **__: (None, ()),
-        load_competition_task=lambda *_, **__: None))
+        load_competition_task=lambda *_, **__: SimpleNamespace(initial_state=(0,))))
     monkeypatch.setitem(sys.modules, 'benchmarks.layernorm_quality', SimpleNamespace(
         load_puzzle=lambda *_, **__: SimpleNamespace(moves=None, solved=None)))
     namespace.update(payload=tmp_path, artgor=tmp_path, mesh=None, hashlib=hashlib,
+                     REQUIRE_PRECOMPILED=True,
                      NamedSharding=lambda *_: None, P=lambda: None)
     with pytest.raises(Prepared):
         exec(compile(CELLS['cube555-4'], 'notebook-search-aot', 'exec'), namespace)
     assert _active_cache.get() is None
+    output = capsys.readouterr().out
+    assert 'Known buffers per chip' in output
+    assert 'Source-phase peak estimate per chip' in output
+    assert 'additional XLA scratch unknown' in output
 
 
 def test_notebook_extracts_optional_aot_from_same_archive_and_preserves_legacy_optout(monkeypatch, tmp_path):
@@ -307,6 +326,8 @@ def test_cache_harness_seeds_actual_backend_programs_after_owned_aot_export(monk
     prewarm = dict(common, cache=dict(base_cache))
     warm = dict(common, cache=dict(base_cache, seed_hits=[key], miss_keys=[],
                                   owned_aot=dict(aot, status=warm_status)))
+    with pytest.raises(ValueError, match='Owned consumer AOT was not loaded'):
+        cache_harness.write_archive(tmp_path / 'export-is-not-the-seed.tar.gz', export)
     calls = []
 
     def execute(script, notebook, work, env, **kwargs):
@@ -341,6 +362,7 @@ def test_cache_harness_seeds_actual_backend_programs_after_owned_aot_export(monk
         with tarfile.open(args.output / cache_harness.CACHE_NAME) as archive:
             manifest = json.load(archive.extractfile('cache-profile.json'))
             assert manifest['keys'] == [key]  # The skipped backend lookup is not a cache hit.
+            assert manifest['owned_aot']['backend_seed_stage'] == 'backend_seed_with_owned_aot'
             assert manifest['owned_aot']['files'] == ['owned-aot/' + 'c' * 64 + '/' + aot_name]
             assert skipped_owned_key + '-cache' not in archive.getnames()
             assert archive.extractfile(manifest['owned_aot']['files'][0]).read() == b'trusted-aot'

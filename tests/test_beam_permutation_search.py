@@ -123,10 +123,10 @@ def test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary():
 
 @pytest.mark.parametrize('width, shards, bank, parents', [
     (24_000_000, 4, 1048576, 256),
-    (32_000_000, 4, 1048576, 128),
-    (100_000_000, 16, 1048576, 256),
-    (130_000_000, 16, 1048576, 128),
-    (236_978_176, 32, 1048576, 256),
+    (32_000_000, 2, 2097152, 256),
+    (100_000_000, 4, 4194304, 256),
+    (130_000_000, 4, 4194304, 256),
+    (236_978_176, 4, 8388608, 256),
 ])
 def test_bulk_geometry_compares_larger_banks_with_more_shards(width, shards, bank, parents):
     options = dict(rank_count=8, beam_width=width, move_count=30, state_width=160)
@@ -136,32 +136,74 @@ def test_bulk_geometry_compares_larger_banks_with_more_shards(width, shards, ban
     assert plan.resident_reserve + plan.max_live_candidates + plan.receive_capacity <= bank
     exact = plan_permutation_search_geometry(
         **options, shard_count=shards, parents_per_slot=parents,
-        hbm_budget_bytes=plan.known_device_bytes_per_rank)
+        hbm_budget_bytes=plan.estimated_device_peak_bytes_per_rank)
     assert exact.known_device_bytes_per_rank == plan.known_device_bytes_per_rank
     with pytest.raises(ValueError, match='resident A/B and an aligned local and peer ring'):
         plan_permutation_search_geometry(
             **options, shard_count=shards, parents_per_slot=parents,
-            hbm_budget_bytes=plan.known_device_bytes_per_rank - 1)
+            hbm_budget_bytes=plan.estimated_device_peak_bytes_per_rank - 1)
     if width == 236_978_176:
-        # The previous tier priority chose S64/B524k despite greater estimated
-        # work. Keep that valid manual geometry while allowing S32/B1M to win.
+        # Manual historical profiles remain available. Automatic profiles now
+        # compare banks beyond1M; these choices predict work, not physical speed.
         manual = plan_permutation_search_geometry(
             **options, shard_count=64, parents_per_slot=256, hbm_budget_bytes=16 << 30)
         assert (manual.shard_count, manual.bank_capacity, manual.parents_per_slot) == (64, 524288, 256)
         assert manual.resident_reserve + manual.max_live_candidates + manual.receive_capacity == 524288
-        assert manual.known_device_bytes_per_rank - plan.known_device_bytes_per_rank == 65536
+        assert manual.known_device_bytes_per_rank - plan.known_device_bytes_per_rank == 122880
 
 
 def test_bulk_geometry_compares_deeper_banks_before_smaller_banks_are_full():
     limit = (524288 - 8 * 64 * 30) * 64 * 8
     options = dict(rank_count=8, move_count=30, state_width=160, hbm_budget_bytes=32 << 30)
     at_limit = plan_permutation_search_geometry(**options, beam_width=limit)
-    assert (at_limit.shard_count, at_limit.bank_capacity, at_limit.parents_per_slot) == (32, 1048576, 128)
+    assert (at_limit.shard_count, at_limit.bank_capacity, at_limit.parents_per_slot) == (4, 8388608, 256)
     explicit = plan_permutation_search_geometry(**options, beam_width=limit + 1, shard_count=64)
     assert (explicit.shard_count, explicit.bank_capacity) == (64, 1048576)
     above = plan_permutation_search_geometry(**options, beam_width=limit + 1)
-    assert (above.shard_count, above.bank_capacity) == (64, 1048576)
+    assert (above.shard_count, above.bank_capacity) == (4, 8388608)
     assert above.resident_reserve + above.max_live_candidates + above.receive_capacity <= above.bank_capacity
+
+
+def test_paged_geometry_budgets_the_selected_carrier_step_before_preparation():
+    options = dict(rank_count=8, beam_width=505_413_632, move_count=30, state_width=160,
+                   parents_per_slot=256, reuse_frontier=True)
+    steady = plan_permutation_search_geometry(**options, shard_count=64)
+    stepped = plan_permutation_search_geometry(**options, shard_count=65)
+    f = 63_176_704
+    arena = 100 * f + 4 * (f // 128)
+    # 2*S*B crosses 2**27 at shard65. The four-plane carrier doubles,
+    # while the original named bank total grows by only one shard pair.
+    stable_phases, step_phases = dict(steady.device_memory_phases), dict(stepped.device_memory_phases)
+    assert stable_phases['final_compact'] == arena + 4_328_522_264
+    assert step_phases['final_compact'] == arena + 6_534_857_752
+    assert stable_phases['final_route'] == arena + 4_294_967_296
+    budget = arena + 8_589_934_592
+    assert step_phases['final_route'] == budget == stepped.estimated_device_peak_bytes_per_rank
+    assert stepped.known_device_bytes_per_rank < budget
+    exact = plan_permutation_search_geometry(**options, shard_count=65, hbm_budget_bytes=budget)
+    assert exact == stepped.__class__(**(stepped.__dict__ | {'device_memory_budget_bytes': budget}))
+    with pytest.raises(ValueError, match='cannot fit'):
+        plan_permutation_search_geometry(**options, shard_count=65, hbm_budget_bytes=budget - 1)
+    maximum = plan_permutation_search_geometry(
+        **(options | {'beam_width': 'max'}), shard_count=65, hbm_budget_bytes=budget)
+    assert maximum.beam_width == 505_413_632
+
+
+def test_paged_geometry_larger_bank_keeps_the_complete_resident_and_peer_reserve():
+    options = dict(rank_count=8, move_count=30, state_width=160, parents_per_slot=256,
+                   shard_count=32, reuse_frontier=True, hbm_budget_bytes=16 << 30)
+    # One 2M sibling per selected shard: H=2M - 8*256*30.
+    limit = 521_142_272
+    result = plan_permutation_search_geometry(**options, beam_width=limit)
+    assert (result.bank_capacity, result.resident_reserve,
+            result.max_live_candidates, result.receive_capacity) == (2_097_152, 2_035_712, 7680, 53760)
+    assert sum((result.resident_reserve, result.max_live_candidates,
+                result.receive_capacity)) == result.bank_capacity
+    # The unsorted request2 fallback is one sibling pair, not all32 shards.
+    arena = 100 * result.frontier_capacity + 4 * (result.frontier_capacity // 128)
+    assert dict(result.device_memory_phases)['resident_work'] == arena + 5_368_774_656 + 469_762_048
+    with pytest.raises(ValueError, match='cannot fit'):
+        plan_permutation_search_geometry(**options, beam_width=limit + 1)
 
 
 @pytest.mark.parametrize('radius,disk,collect', [

@@ -11404,3 +11404,40 @@ raw A/B bytes unchanged relative to S64/B1M. Its scalar record-cap is
 histogram and union guards reject it. It is an unverified extension candidate,
 not a measured fit. S64/B2M instead violates the real signed histogram bound
 `2*R*S*B <= INT32_MAX`. No support guard was lifted on arithmetic alone.
+
+
+## 2026-12-13 — larger banks and source-phase admission (local)
+
+The historical bank<=1M guard is replaced by the largest power of two admitted
+by signed sibling prefixes (2**29); sessions still enforce2*R*S*B<=INT32_MAX
+and reserve resident+local+all incoming before S3. New standalone histogram,
+locator and prefix guards preserve their actual integer domains. Capacity
+arithmetic passed17cases/1.54s without large arrays. S4 adds intermediate1M
+and subsequent powers only above1M, retaining the old <=1M branches and the
+32768 dirty-sort cap; selector/partial commit checks passed2cases/3.46s.
+
+The ordinary planner preserves its historical named-buffer total and now
+reports separate source-phase live arrays. Split compact metadata is retired
+before birth routing, the four-plane request carrier aliases once, and stage
+retains prepared requests while returning history and the page schedule. The
+S64->S65 carrier step is checked before preparation. These are source-visible
+admission estimates, not measured allocator upper bounds: compiler copies,
+layout, index/prefix temporaries and executable allocation remain unresolved.
+The exact max search inverts each fixed-bank/layout interval separately.
+Thirteen focused arithmetic geometry cases passed3.21s, including manual
+S32/B2M/P256 K521142272 reserve exact/+1 and the S65 route budget exact/-1.
+No new physical fit or speed is established by these checks.
+
+Optional notebook owned-AOT delivery now uses the existing public session and
+adapter: export, a clean backend-cache seed with loadedAOT, then fresh replay.
+Skipped backend lookups are not counted as hits; fallback cannot pass strict
+AOT acceptance. Notebook/harness16cases passed5.13s, the final seed-only archive
+guard2cases0.62s and final geometry/AOT JSON consumer2cases4.45s. TPU AOT
+serialization/load/startup and actual Kaggle execution remain pending. The
+latest one-time Kaggle checks at18:16:36UTC returned QUEUED for both existing
+v1 native-T4 and TPU notebook jobs; no replacement versions were submitted.
+
+The physical K505413632/620.488s source above remains the measured baseline.
+The next candidate S32/B2M has the same selected carrier width but larger
+single-shard sorting workspace; it requires a normal physical full K-to-K
+layer before acceptance. No resource was allocated for these local changes.

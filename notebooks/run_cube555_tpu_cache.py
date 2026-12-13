@@ -124,8 +124,11 @@ def write_archive(archive, report):
                 "geometry": report["geometry"]}
     aot = None
     if cache["profile"].get("owned_aot", False):
-        aot = owned_aot_artifact(report, statuses=("loaded", "written"))
+        # Exporting the consumer can use an extra JIT backend key. Only the
+        # separate AOT-loaded seed process determines this archive's keys.
+        aot = owned_aot_artifact(report, statuses=("loaded",))
         manifest["owned_aot"] = {
+            "backend_seed_stage": "backend_seed_with_owned_aot",
             "files": [f"owned-aot/{aot['profile_key']}/{name}" for name in aot["files"]]}
     payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     with tarfile.open(archive, "w:gz", compresslevel=1) as bundle:

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from math import gcd
 
 from .beam_cube555_frontier_codec import CUBE555_PACKED_BYTES
+from .beam_final_depth import uses_split_paged_selection_geometry
 from .beam_final_materialization_round import _ROW_DMA_FRONTIER_LIMIT, use_indexed_final_rows
 from .beam_final_response import final_response_history_offset
 from .beam_history import compact_final_history_allowed, compact_final_history_parent_capacity
@@ -53,6 +54,50 @@ def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, r
     return frontier_bytes, frontier_bytes + publication_bytes + materialize_source_bytes
 
 
+def _device_array_phases(*, rank_count, move_count, state_width, frontier_capacity,
+                         beam_width, shards, bank, weights_bytes, reuse_frontier):
+    """Source-visible arrays by phase, excluding additional compiler scratch.
+
+    These are admission estimates, not an allocator upper bound. In particular,
+    a small named total does not prove that the compiled program fits HBM.
+    """
+    frontier, fixed = _fixed_array_bytes(
+        rank_count, move_count, state_width, frontier_capacity, reuse_frontier)
+    resident = _resident_bytes(shards, bank)
+    phases = [('named_arrays', fixed + weights_bytes + resident)]
+    if bank > 1 << 20:
+        # One shard at a time: ordinary S4 retains original words while a
+        # nine-plane network ping-pongs. Unsorted exact A/B can additionally
+        # concatenate both siblings before its network. Do not multiply this
+        # workspace by S or extrapolate an unmatched compiled temp measurement.
+        union = 2 * bank
+        s4_core = 4 * max(24 * bank, 26 * bank, 17 * bank, 9 * bank + 512)
+        pressure_core = 4 * max(24 * union + 8 * bank, 26 * union)
+        phases.append(('resident_work', frontier + weights_bytes + resident
+                       + max(s4_core, pressure_core)))
+    if reuse_frontier and uses_split_paged_selection_geometry(shards, bank, beam_width):
+        n = min(next_power_of_two(beam_width), next_power_of_two(2 * shards * bank))
+        if n >= 1 << 31:
+            raise ValueError('bounded selection capacity exceeds resident selection geometry')
+        base = frontier + weights_bytes
+        table = _ceil_div(2 * shards * bank // 128, 128) * 128
+        plan = _ceil_div(n // 128, 128) * 128
+        clean = _ceil_div(2 * shards, 128) * 128
+        # Histograms are parked before freeze; raw A/B are retired afterwards.
+        phases.append(('final_freeze', base + 96 * shards * bank))
+        phases.append(('final_compact', base + 32 * shards * bank + 16 * n
+                       + 8 * table + 24 * plan + 4 * clean + 24))
+        # Frozen metadata dies BEFORE routing. Packed -> requests aliases;
+        # target indices, live, destination and retained positions add 4N each.
+        phases.append(('final_route', base + 32 * n))
+        # Prepared payload is four words plus one grouped ordinal. Stage
+        # preserves it and the accepted arena, returning wide history, two
+        # row vectors and four page vectors. Sort/copy temporaries are extra.
+        phases.append(('final_stage', base + 20 * n + 20 * frontier_capacity
+                       + 16 * (frontier_capacity // 128)))
+    return tuple(phases)
+
+
 def _maximum_named_beam_width(*, rank_count, move_count, state_width, minimum_parents,
                               shard_count, hbm_budget_bytes, weights_bytes, reuse_frontier):
     """Invert each layout and bank profile in aligned rank-local tiles."""
@@ -79,6 +124,26 @@ def _maximum_named_beam_width(*, rank_count, move_count, state_width, minimum_pa
                 resident_tiles = (bank - local_and_peer_reserve) * count // 128
                 available_bytes = hbm_budget_bytes - weights_bytes - _resident_bytes(count, bank)
                 capacity_tiles = min(upper, resident_tiles, available_bytes // fixed_tile_bytes)
+                if reuse_frontier and 2 * count * bank > 1 << 30:
+                    # The bounded compact output is signed32-addressed. A
+                    # power-of-two carrier may not round up to 2**31 slots.
+                    capacity_tiles = min(capacity_tiles, (1 << 30) // (rank_count * 128))
+                # Only this fixed bank/layout interval is monotone. Global
+                # bisection would miss the indexed-delivery discontinuity.
+                left, right = first_tile, capacity_tiles
+                while left <= right:
+                    middle = (left + right) // 2
+                    phases = _device_array_phases(
+                        rank_count=rank_count, move_count=move_count, state_width=state_width,
+                        frontier_capacity=128 * middle,
+                        beam_width=min(_MAX_BEAM_WIDTH, rank_count * 128 * middle),
+                        shards=count, bank=bank, weights_bytes=weights_bytes,
+                        reuse_frontier=reuse_frontier)
+                    if max(size for _, size in phases) <= hbm_budget_bytes:
+                        left = middle + 1
+                    else:
+                        right = middle - 1
+                capacity_tiles = right
                 if capacity_tiles >= first_tile:
                     best_tiles = max(best_tiles, capacity_tiles)
     if best_tiles == 0:
@@ -141,6 +206,8 @@ class PermutationSearchGeometry:
     device_memory_budget_bytes: int | None
     frontier_storage_bytes_per_row: int = 160
     frontier_arena_count: int = 2
+    estimated_device_peak_bytes_per_rank: int = 0
+    device_memory_phases: tuple[tuple[str, int], ...] = ()
 
 
 def plan_permutation_search_geometry(
@@ -152,8 +219,9 @@ def plan_permutation_search_geometry(
     The reserve sizes storage for a balanced beam. The runtime still checks
     actual owner/shard skew and runs request 2 before admitting an overflow.
     ``beam_width='max'`` requires an explicit ``hbm_budget_bytes`` and returns
-    the largest width under the named-array estimate. XLA scratch, allocation
-    peaks and full-depth execution are outside this estimate.
+    the largest width under the named-array and source-phase estimates.
+    Additional XLA scratch, allocation peaks and full-depth execution remain
+    outside this estimate; fitting it is not physical capacity verification.
     """
     maximum_requested = type(beam_width) is str and beam_width == 'max'
     for name, value, maximum in (
@@ -216,6 +284,22 @@ def plan_permutation_search_geometry(
 
     best = None
     best_cost = None
+    phase_refusal = None
+
+    def phase_fits(shards, bank):
+        nonlocal phase_refusal
+        phases = _device_array_phases(
+            rank_count=rank_count, move_count=move_count, state_width=state_width,
+            frontier_capacity=frontier_capacity, beam_width=beam_width,
+            shards=shards, bank=bank, weights_bytes=weights_bytes,
+            reuse_frontier=reuse_frontier)
+        peak = max(phases, key=lambda phase: phase[1])
+        if hbm_budget_bytes is not None and peak[1] > hbm_budget_bytes:
+            if phase_refusal is None or peak[1] < phase_refusal[1]:
+                phase_refusal = peak
+            return False
+        return True
+
     for shards in shard_options:
         resident = (frontier_capacity + shards - 1) // shards
         max_bank = _record_bank_limit(rank_count, shards)
@@ -232,13 +316,16 @@ def plan_permutation_search_geometry(
         largest = min(target_parents, (bank_limit - resident) // wave_per_parent)
         parents = largest // alignment * alignment
         bank = next_power_of_two(resident + wave_per_parent * parents)
-        if shards == shard_options[0] and (shard_count is not None or bank <= 65536):
+        if (shards == shard_options[0] and (shard_count is not None or bank <= 65536)
+                and phase_fits(shards, bank)):
             # Preserve the established small-bank layout and manual profiles.
             best = shards, resident, parents, bank
             break
         largest = min(target_parents, (physical_limit - resident) // wave_per_parent)
         for parents in range(minimum_parents, largest + 1, alignment):
             bank = next_power_of_two(resident + wave_per_parent * parents)
+            if not phase_fits(shards, bank):
+                continue
             cost = _large_geometry_cost(
                 ranks=rank_count, beam=beam_width, frontier=frontier_capacity, moves=move_count,
                 shards=shards, bank=bank, parents=parents, resident=resident)
@@ -251,6 +338,9 @@ def plan_permutation_search_geometry(
             f'beam {beam_width:,} cannot fit its resident A/B and an aligned local and peer ring '
             f'with {min(shard_options)}..{max(shard_options)} shards per rank '
             f'and up to {MAX_BANK_CAPACITY:,} records per bank{budget}')
+        if phase_refusal is not None:
+            reason += (f'; source-phase {phase_refusal[0]} estimate '
+                       f'{phase_refusal[1]:,} bytes per rank')
         if hbm_budget_bytes is not None and not maximum_requested:
             try:
                 estimate = _maximum_named_beam_width(
@@ -290,6 +380,11 @@ def plan_permutation_search_geometry(
         raise ValueError('final_chunk_width must be a power of two of at least 128')
 
     core_bytes = fixed_bytes + _resident_bytes(shard_count, bank_capacity)
+    phases = _device_array_phases(
+        rank_count=rank_count, move_count=move_count, state_width=state_width,
+        frontier_capacity=frontier_capacity, beam_width=beam_width,
+        shards=shard_count, bank=bank_capacity, weights_bytes=weights_bytes,
+        reuse_frontier=reuse_frontier)
 
     return PermutationSearchGeometry(
         rank_count=rank_count, beam_width=beam_width, frontier_capacity=frontier_capacity,
@@ -299,4 +394,6 @@ def plan_permutation_search_geometry(
         bank_capacity=bank_capacity, resident_reserve=resident_reserve,
         receive_capacity=stream3.receive_capacity, known_device_bytes_per_rank=core_bytes,
         device_memory_budget_bytes=hbm_budget_bytes, frontier_storage_bytes_per_row=storage_width,
-        frontier_arena_count=arena_count)
+        frontier_arena_count=arena_count,
+        estimated_device_peak_bytes_per_rank=max(size for _, size in phases),
+        device_memory_phases=phases)

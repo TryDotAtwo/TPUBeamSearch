@@ -98,11 +98,17 @@ format and its transfer volume are unchanged.
 
 For capacity planning, `plan_permutation_search_geometry` accepts
 `beam_width="max"` with an explicit per-rank `hbm_budget_bytes`. It finds the
-largest width under the existing named-array estimate, including padded
+largest width under the named-array and source-phase estimates, including padded
 frontiers, publication, resident A/B, local/peer reserve and supplied weight
 bytes. Fixed shard and parent-window settings remain fixed. The search covers
 each storage layout separately: a larger width can use less memory when
 indexed finalization replaces a full DMA staging arena.
+`known_device_bytes_per_rank` retains the historical named-buffer total;
+`estimated_device_peak_bytes_per_rank` also checks explicit live arrays during
+large-bank S4/request2 and split paged freeze, selection, routing and staging.
+`device_memory_phases` exposes these estimates. Frozen metadata is retired
+before routing and the reused request carrier is counted once. A 64-to-65
+shard change can double that carrier even when resident storage barely grows.
 
 A rejected numeric beam remains an error; it is never reduced silently. With
 an explicit memory budget, a resident/ring refusal also reports the named-array
@@ -125,8 +131,11 @@ allocator high-water was 14,039,925,248 bytes per rank against a 16,909,332,480-
 allocator limit. One sampled eight-link path exactly reconstructed the selected
 state; all parent links stayed on rank 0. This is neither exhaustive replay nor
 a remote backpointer check, and no solution is claimed. This is the largest verified width,
-not an absolute hardware maximum. The current 1M bank support guard does not
-establish a hardware ceiling; larger-bank/fewer-shard profiles remain unverified.
+not an absolute hardware maximum. Banks above1M now have arithmetic support
+and intermediate S4 sort spans. The real signed histogram/ordinal limits and
+the full local-plus-peer reserve still apply; larger-bank/fewer-shard physical
+fit and speed remain unverified. For example, S32/B2M/P256 admits K521,142,272
+by the record plan, without establishing that its compiled program fits.
 
 A separate earlier matched experiment reduced 1027.245 s to 811.894 s at the
 same geometry and input by combining the compact comparator and sharded bank

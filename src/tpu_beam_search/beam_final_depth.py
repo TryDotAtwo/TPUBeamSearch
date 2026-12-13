@@ -25,6 +25,15 @@ _FUSED_FINAL_SELECTION_LIMIT = 1 << 23
 _FUSED_PAGED_SELECTION_LIMIT = 1 << 26
 
 
+def uses_split_paged_selection_geometry(shards, bank, max_beam_count):
+    """Static storage decision shared with the host capacity planner."""
+    return (max_beam_count is not None
+            and max_beam_count > _FUSED_PAGED_SELECTION_LIMIT
+            and 2 * shards * bank > _FUSED_PAGED_SELECTION_LIMIT
+            and (bank <= _COMPACT_FINAL_BANK_SPAN
+                 or max_beam_count > 2 * shards * _COMPACT_FINAL_BANK_SPAN))
+
+
 def _rank_local_array(value, mesh, rank):
     """Return a leading-axis rank shard on its original device.
 
@@ -407,15 +416,10 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
 
         def uses_split_paged_selection(streams):
             shards, _, bank = streams.a.shape[1:]
-            resident_slots = 2 * shards * bank
-            compact_slots = 2 * shards * _COMPACT_FINAL_BANK_SPAN
             # Keep the existing compact-span path and fused outputs through
             # 2**26 slots. Larger owned snapshots can outlive their input banks.
             return (compact_delivery_metadata and project_resident is not None
-                    and max_beam_count is not None
-                    and max_beam_count > _FUSED_PAGED_SELECTION_LIMIT
-                    and resident_slots > _FUSED_PAGED_SELECTION_LIMIT
-                    and (bank <= _COMPACT_FINAL_BANK_SPAN or max_beam_count > compact_slots))
+                    and uses_split_paged_selection_geometry(shards, bank, max_beam_count))
 
         def freeze_paged_local(streams, prior, beam):
             local = jax.tree.map(lambda value: value[0], streams)
