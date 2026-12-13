@@ -10921,3 +10921,53 @@ absolute memory maximum or actual Kaggle execution. The recorded S64 warm time
 is12.9% below the earlier S1271179.404213s sample; geometry, source and accepted
 depth differ, so this is not isolated proof of a bank-size effect. The physical
 working-capacity lower bound is now470253568 under both tested profiles.
+
+## 2026-12-13 — S64/B1M compact comparator and sharded reset
+
+The ordinary Cube555 run on eight physical v5e ranks passed at K=470,253,568
+(58,781,696 states per rank). It used 64 shards, bank capacity 1,048,576,
+256 parents per rank and ring, 16 rings per window, four-peer batches,
+4096-record final chunks and packed moves. The baseline above used the same
+geometry, model, input and runtime versions. The measured build combines
+the compact seven-word comparator for eligible wide single-bank S4 sorts
+with the rank-sharded bank reset.
+
+| Reported measurement | S64 baseline | Updated S64 |
+| --- | ---: | ---: |
+| Untraced depth 9, full input to ready history (s) | 1027.244943153 | 811.893849246 |
+| Profiled depth 8, full input to ready history (s) | 1045.483526147 | 890.761610237 |
+| Depth 8 candidate S1–S5 and drain (s) | 736.320522396 | 582.156987364 |
+| Depth 8 materialize and ready (s) | 236.541601366 | 236.562030319 |
+| Maximum reported allocator high-water (bytes) | 16,673,082,368 | 14,638,451,200 |
+
+Depths 8 and 9 both published the full beam with ready file-backed history
+and no backend compilation events. The ordinary depth 9 wall time fell by
+20.96% (1.265× speedup). All 32 pool slots ended Free. A sampled midpoint
+state replayed byte-for-byte through nine accepted history links. Its state
+SHA and complete sampled route chain matched the baseline. This verifies
+one history chain against its published frontier state.
+
+The depth 8 device summary verifies 16 of 14,351 candidate windows on each
+of eight ranks, about 0.11% of the windows. The saved operation metadata
+identifies collector and ICI exchange work in the sample. No S4 sort, merge
+or writeback was identifiable there. The timings establish the combined
+build's full-layer improvement. Per-change attribution and the share
+of the layer spent in S4 remain open.
+
+Setup took 12.952492591 s before the first depth. The first depth took
+520.957131431 s, with 423.081243753 s summed across its backend compilation
+events. These durations are separate from the warm depth 9 measurement.
+The 111-depth scenario projects 85,808.445 s (23.84 h), using the untraced
+measurements, and 248,176,002,865 bytes of retained history payload.
+The completed run retained 8,346,683,185 bytes across 72 history files.
+
+The frozen execution bundle is
+`030e3eb158e262cc5ace6eb5cc2dad643faee3514be272d276847b6619468cab`.
+The later WIP source checkpoint `18a02f24fb9e447810eeafc51cc62e4d3f7b10db`
+also includes host parser and notebook changes made after that freeze.
+The terminal report and detailed device summary are under
+`.tmp/v5e8-working-max-20261213/s64-compact-wide-profile/retry-1/results/`.
+SSH/SCP transport failed to retrieve the raw trace and complete new
+compilation cache. The partial cache transfer is retained as
+`cache.tar.partial`. The existing K100M GCP cache with 77 verified hits
+remains available under its original source and runtime scope.

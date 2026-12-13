@@ -112,18 +112,19 @@ and a throughput comparison. The planner does not label an unexecuted width
 as that verified working maximum.
 
 On eight physical v5e ranks, K=470,253,568 completed an ordinary compile-free
-full K-to-K layer in 1027.245 s with ready file-backed history, exact sampled
-nine-link replay and all 32 ring slots Free. This S64/P256/B1048576 run uses
-one 96-byte frontier and the four-word private selection/request carrier;
-its preceding diagnostic full layer took 1045.484 s. It passes the former
-second-layer `stage_paged` OOM boundary. The largest reported allocator
-high-water is 16,673,082,368 bytes on one rank. This is the largest verified
-width, not an absolute memory or speed limit. The earlier S127/B524288
-profile completed one full layer in 1179.404 s; this changed-geometry result
-does not isolate the effect of bank size. The older S64 K=236,978,176 result
-remains separate: 385.514 s per warm full layer.
+full K-to-K layer in 811.894 s with ready file-backed history and all 32 ring
+slots Free. One sampled state matched the baseline's exact nine-link replay.
+Both S64/P256/B1048576 runs use one 96-byte frontier and the four-word private
+selection/request carrier. The earlier build took 1027.245 s at the same
+geometry and input. The combined compact-comparator and sharded-bank-reset
+build reduced wall time by 20.96% (1.265× speedup) and maximum reported
+allocator high-water from 16,673,082,368 to 14,638,451,200 bytes. The two
+changes were measured together. This is the largest width verified so far.
+The earlier S127/B524288 profile at this width took 1179.404 s with a
+different geometry. The older S64 K=236,978,176 result was 385.514 s per warm
+full layer.
 
-The S64/K470M timing projects about 30.10 hours for 111 depths, so this capacity
+The S64/K470M timing projects about 23.84 hours for 111 depths, so this capacity
 profile does not meet the 11.5-hour planning target. The current documented
 [Kaggle TPU session limit](https://www.kaggle.com/docs/notebooks) is separately
 nine hours. Execution on actual Kaggle remains unverified. These measurements
@@ -132,9 +133,8 @@ and their exact scopes are recorded in [the port ledger](docs/TPU_PORT_LEDGER.md
 A separate physical check of the current tiled TPU initializer allocated the
 same arena capacity in 0.748 s, including 0.527 s backend compilation, with
 no host-upload fallback. Root, padding and metadata samples matched on all
-eight ranks. Import and device discovery are outside that initializer time;
-the full search above used the earlier initializer. The new initializer has
-focused CPU equivalence checks and this physical boundary check.
+eight ranks. Import and device discovery were timed separately. The initializer
+has focused CPU equivalence checks and this physical boundary check.
 See the dated [port ledger](docs/TPU_PORT_LEDGER.md) for separate source scopes.
 
 With `history_directory`, checked wide device history can retain five bytes
