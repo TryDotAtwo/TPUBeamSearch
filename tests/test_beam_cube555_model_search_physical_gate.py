@@ -227,6 +227,7 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
 
     bitonic = 'beam_external_bitonic_tile_s1048576'
     bitonic_call = 'jit(call_owned)/jit(consume_local)/shard_map/s4_wide_provenance'
+    wire_call = 'jit(call_owned)/jit(consume_local)/shard_map/s3_wire_ordinals'
     stat_names = ('hlo_category', 'source', 'tf_op', 'shape_with_layout')
     op_metadata = {
         'ordinary-s4': ('while.5 = (u32[64,8,1048576]) while(...)', 'while.5', {
@@ -235,6 +236,9 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
         'bitonic-7': (f'{bitonic}.1 = u32[7,1048576] custom-call(...)', bitonic, {'tf_op': bitonic_call}),
         'bitonic-9': (f'{bitonic}.2 = custom-call(...)', bitonic, {'shape_with_layout': 'u32[9,1048576]{1,0}'}),
         'unknown-bitonic': (f'{bitonic}.3', bitonic, {}),
+        'wire-fusion': ('fusion.47 = u32[8,8192] fusion(...)', 'fusion.47', {
+            'tf_op': f'{wire_call}/gather:'}),
+        'response.1': ('response.1', 'response.1', {'tf_op': f'{wire_call}_preview/gather:'}),
     }
     ici = 'beam_stream3_variable_count_exchange.3'
     validate = 'beam_collector_validate_shard_spans.2'
@@ -243,7 +247,7 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
     writeback = 'beam_s4_shard_writeback.4'
     names = ('jit_gather_window_local', 'jit_prefix_local', 'jit_head_local',
              'jit_assemble_window_local', 'jit_call_owned', 'gather.1',
-             'sort.1', 'sort.2', 'response.1', 'outside-capture', *op_metadata,
+             'sort.1', 'sort.2', 'outside-capture', *op_metadata,
              ici, validate, scatter, merge, writeback)
 
     def timeline(name, events):
@@ -264,6 +268,7 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
                ('response.1', 31, 40), ('outside-capture', 1, 8), ('outside-capture', 40, 42),
                ('ordinary-s4', 20, 30), ('bitonic-7', 21, 24), ('bitonic-9', 23, 26),
                ('bitonic-9', 1, 8), ('unknown-bitonic', 32, 33),
+               ('wire-fusion', 16, 22), ('wire-fusion', 21, 24),
                (ici, 33, 36), (validate, 34, 36), (scatter, 35, 37),
                (merge, 37, 39), (writeback, 39, 40)]
         result = field(2, name) + timeline('XLA Modules', modules) + timeline('XLA Ops', ops)
@@ -324,6 +329,7 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
             's4_writeback': {'event_count': 1, 'clipped_union_seconds': 0.001},
             's3_ici_exchange': {'event_count': 1, 'clipped_union_seconds': 0.003},
             's3_collector': {'event_count': 2, 'clipped_union_seconds': 0.003},
+            's3_wire_ordinals': {'event_count': 2, 'clipped_union_seconds': 0.004},
         }
     cut = by_name[truncated.name]['summary']
     assert cut['device_coverage_verified'] is False

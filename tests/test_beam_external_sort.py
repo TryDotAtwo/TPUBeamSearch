@@ -44,17 +44,18 @@ def test_external_compare_exchange_pass_rejects_unaligned_or_invalid_network():
                 data, key_planes=(0,), interpret=True, **kwargs)
 
 
-def test_external_bitonic_sort_orders_256_columns_with_valid_records_first():
+@pytest.mark.parametrize('width,tile_candidates', [(256, 128), (1024, 512)])
+def test_external_bitonic_sort_orders_valid_records_first(width, tile_candidates):
     rng = np.random.default_rng(4242)
-    data = np.empty((4, 256), np.uint32)
-    data[0] = rng.integers(0, 17, 256, dtype=np.uint32)
-    data[1] = np.arange(256, dtype=np.uint32)
-    data[2] = (np.arange(256) % 5 != 0).astype(np.uint32)
-    data[3] = rng.integers(0, 2**32, 256, dtype=np.uint32)
-    order = sorted(range(256), key=lambda i: (
+    data = np.empty((4, width), np.uint32)
+    data[0] = rng.integers(0, 17, width, dtype=np.uint32)
+    data[1] = np.arange(width, dtype=np.uint32)
+    data[2] = (np.arange(width) % 5 != 0).astype(np.uint32)
+    data[3] = rng.integers(0, 2**32, width, dtype=np.uint32)
+    order = sorted(range(width), key=lambda i: (
         1 - int(data[2, i]), int(data[0, i]), int(data[1, i])))
 
     actual = pallas_external_bitonic_sort(
         jnp.asarray(data), key_planes=(2, 0, 1), validity_plane=2,
-        tile_candidates=128, interpret=True)
+        tile_candidates=tile_candidates, interpret=True)
     np.testing.assert_array_equal(np.asarray(actual), data[:, order])

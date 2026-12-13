@@ -17,6 +17,11 @@ from .beam_s5_request import make_s5_request_call
 from .beam_stream3_capacity import MAX_LOGICAL_SHARDS
 
 
+# A paired full-sort profile can opt into 512 columns at this callsite.
+_ORDINARY_PACKED_S4_SORT_TILE_CANDIDATES = 128
+_ORDINARY_PACKED_S4_DIRECT_RECONSTRUCTION = False
+
+
 def _writeback_s4_shards(a, b, hist_a, hist_b, records, histograms, transfers, *,
                          canonical_bank_tail, compact_histograms, interpret,
                          packed_staging=False):
@@ -141,7 +146,9 @@ def _prepare_single_resident_s4(a, b, shard, slot, clean, count, threshold, *, b
                                 interpret):
     capacity = a.shape[2]
     prepare = make_s4_record_preparer(bins=bins, compact_histograms=True, interpret=interpret,
-                                      pack_wide_provenance=True)
+        pack_wide_provenance=True,
+        packed_sort_tile_candidates=_ORDINARY_PACKED_S4_SORT_TILE_CANDIDATES,
+        direct_packed_reconstruction=_ORDINARY_PACKED_S4_DIRECT_RECONSTRUCTION)
 
     def for_width(width, dirty_width):
         def run():

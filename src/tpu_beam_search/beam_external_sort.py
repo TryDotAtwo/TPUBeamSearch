@@ -74,6 +74,26 @@ def _exchange_candidates(value, partner, position, *, key_planes, size, stride,
     return jnp.where(swap[None, :], partner, value)
 
 
+def _xor_tile_partner(value, local_index, stride):
+    """Keep dynamic gathers within one native TPU register along columns."""
+    columns = value.shape[1]
+    if columns == 128:
+        indices = jnp.broadcast_to((local_index ^ jnp.uint32(stride))[None, :], value.shape)
+        return jnp.take_along_axis(value, indices, axis=1)
+
+    blocks = tuple(value[:, start:start + 128] for start in range(0, columns, 128))
+    if stride >= 128:
+        # A high XOR bit changes only the 128-column block index.
+        block_xor = stride // 128
+        return jnp.concatenate(tuple(blocks[index ^ block_xor] for index in range(len(blocks))),
+                               axis=1)
+
+    indices = jnp.broadcast_to(
+        (jnp.arange(128, dtype=jnp.uint32) ^ jnp.uint32(stride))[None, :], blocks[0].shape)
+    return jnp.concatenate(tuple(jnp.take_along_axis(block, indices, axis=1)
+                                 for block in blocks), axis=1)
+
+
 def pallas_compare_exchange_pass(data, *, key_planes, size, stride,
                                  tile_candidates=128, validity_plane=None,
                                  interpret=False):
@@ -105,9 +125,7 @@ def pallas_compare_exchange_pass(data, *, key_planes, size, stride,
         global_index = (jnp.uint32(block * tile_candidates) + local_index)
         value = self_ref[...]
         if stride < tile_candidates:
-            partner_index = local_index ^ jnp.uint32(stride)
-            gather_index = jnp.broadcast_to(partner_index[None, :], value.shape)
-            partner = jnp.take_along_axis(value, gather_index, axis=1)
+            partner = _xor_tile_partner(value, local_index, stride)
         else:
             partner = partner_ref[...]
         output_ref[...] = _exchange_candidates(
@@ -138,8 +156,7 @@ def _pallas_tile_sort_passes(data, *, passes, key_planes, tile_candidates,
         position = jnp.uint32(pl.program_id(0) * tile_candidates) + local
         value = source[...]
         for size, stride in passes:
-            indices = jnp.broadcast_to((local ^ jnp.uint32(stride))[None, :], value.shape)
-            partner = jnp.take_along_axis(value, indices, axis=1)
+            partner = _xor_tile_partner(value, local, stride)
             value = _exchange_candidates(
                 value, partner, position, key_planes=key_planes, size=size,
                 stride=stride, validity_plane=validity_plane)
@@ -241,12 +258,15 @@ def pallas_external_stream3_dedup(words, payload, count, threshold, *,
 
 def pallas_external_stream4_dedup(words,count,threshold,*,valid_mask=None,
                                  tile_candidates=128,interpret=False,
-                                 pack_wide_provenance=False):
+                                 pack_wide_provenance=False,packed_sort_tile_candidates=128,
+                                 direct_packed_reconstruction=False):
     """Return S4 winners by score, full uint64 parent index, then route."""
     return _pallas_external_dedup(words,None,count,threshold,
         mode='stream4',valid_mask=valid_mask,
         tile_candidates=tile_candidates,interpret=interpret,
-        pack_wide_provenance=pack_wide_provenance)
+        pack_wide_provenance=pack_wide_provenance,
+        packed_sort_tile_candidates=packed_sort_tile_candidates,
+        direct_packed_reconstruction=direct_packed_reconstruction)
 
 
 def pallas_external_stream4_dedup_batch(words, counts, threshold, *, interpret=False):
@@ -372,7 +392,8 @@ def _pack_wire_ordinals(ordinal, owner, owner_bucket, survivor, wire_starts, tot
 
 def _select_hash_winners(keys, live, key_planes, widths, select, empty, *, interpret,
                          prepare_sort=None, native_sort_limit=NATIVE_WINNER_SORT_LIMIT,
-                         append_position=True, native_order=None, compact_by_sort=False):
+                         append_position=True, native_order=None, compact_by_sort=False,
+                         sort_tile_candidates=128):
     """Select winners inside the smallest sort width that holds admitted keys."""
     capacity = keys.shape[1]
     ordinal = jnp.arange(capacity, dtype=jnp.int32)
@@ -406,12 +427,12 @@ def _select_hash_winners(keys, live, key_planes, widths, select, empty, *, inter
                 sorted_keys = _native_sort_keys(compact_keys, key_planes)
             else:
                 sorted_keys = pallas_external_bitonic_sort(
-                    compact_keys, key_planes=key_planes, interpret=interpret)
-            # Padding sorts after even an all-ones live hash, score and
-            # tie key because only the padding has the sentinel position key.
+                    compact_keys, key_planes=key_planes, tile_candidates=sort_tile_candidates,
+                    interpret=interpret)
+            # Padding sorts after even an all-ones live hash. Callers that
+            # omit the ordinal must reserve the sentinel in the last plane.
             first = _first_sorted_group(sorted_keys[:4])
-            sorted_ordinal = sorted_keys[-1]
-            survivor = first & (sorted_ordinal != sentinel)
+            survivor = first & (sorted_keys[-1] != sentinel)
             return select(sorted_keys, survivor)
         return winners
 
@@ -426,7 +447,8 @@ def _select_hash_winners(keys, live, key_planes, widths, select, empty, *, inter
     return jax.lax.cond(admitted != 0, sort_live, empty)
 
 
-def _external_hash_prefix(words, keys, live, key_planes, widths, *, interpret):
+def _external_hash_prefix(words, keys, live, key_planes, widths, *, interpret,
+                          sort_tile_candidates=128):
     """Rebuild the records as a contiguous Hash128-ordered prefix."""
     capacity = words.shape[1]
 
@@ -437,8 +459,35 @@ def _external_hash_prefix(words, keys, live, key_planes, widths, *, interpret):
         return jnp.full((capacity,), capacity, jnp.int32), jnp.int32(0)
 
     selected, size = _select_hash_winners(
-        keys, live, key_planes, widths, compact, empty, interpret=interpret)
+        keys, live, key_planes, widths, compact, empty, interpret=interpret,
+        sort_tile_candidates=sort_tile_candidates)
     return _read_winner_ordinals(words, selected, size)
+
+
+def _direct_packed_s4_prefix(keys, live, *, interpret, sort_tile_candidates):
+    """Keep ordered six-word winners and decode the complete S4 records."""
+    width = keys.shape[1]
+
+    def compact(sorted_keys, survivor):
+        positions, size = _survivor_ranks(survivor, 128)
+        lanes = jnp.arange(width, dtype=jnp.int32)
+        positions = jnp.where(survivor, positions, width + lanes)
+        packed = jnp.zeros_like(sorted_keys).at[:, positions].set(
+            sorted_keys, mode='drop', unique_indices=True)
+        low, high = packed[4:]
+        parent = (low >> 11) | ((high & 31) << 21)
+        route = ((low & 0x700) << 8) | ((low & 0xe0) << 3) | (low & 31)
+        score = jnp.where(lanes < size, high >> 5, jnp.uint32(0xffffffff))
+        meta = jnp.stack((parent, jnp.zeros_like(parent), score, route))
+        count = jnp.zeros((1, 128), jnp.uint32).at[0, 0].set(size.astype(jnp.uint32))
+        return jnp.concatenate((packed[:4], meta)), count
+
+    def empty():
+        return _neutral_records(width), jnp.zeros((1, 128), jnp.uint32)
+
+    return _select_hash_winners(
+        keys, live, (3, 2, 1, 0, 5, 4), (width,), compact, empty,
+        interpret=interpret, append_position=False, sort_tile_candidates=sort_tile_candidates)
 
 
 def _external_live_mask(words, payload, count, threshold, valid_mask, mode, tile_candidates,
@@ -476,7 +525,8 @@ def _stream3_sort_args(words, payload):
 
 def _pallas_external_dedup(words,payload,count,threshold,*,mode,
                           valid_mask=None,tile_candidates=128,interpret=False,
-                          pack_wide_provenance=False):
+                          pack_wide_provenance=False,packed_sort_tile_candidates=128,
+                          direct_packed_reconstruction=False):
     """Threshold and emit one record per Hash128 as an ordered prefix."""
     live = _external_live_mask(words, payload, count, threshold, valid_mask,
                                mode, tile_candidates)
@@ -504,14 +554,26 @@ def _pallas_external_dedup(words,payload,count,threshold,*,mode,
 
     def packed_provenance():
         # Preserve numeric route order while storing 3+3+5 bits. The two
-        # comparison words order all 27 score bits, then 26 parent bits,
-        # then the 11 route bits. Original records are read by ordinal.
+        # comparison words order the score, 26 parent bits, then 11 route bits.
         route_key = ((route >> 8) & 0x700) | ((route >> 3) & 0xe0) | (route & 0x1f)
         low = (parent << 11) | route_key
         high = (score << 5) | (parent >> 21)
         keys = jnp.concatenate((words[:4], low[None], high[None]))
-        return _external_hash_prefix(words, keys, live, (3, 2, 1, 0, 5, 4, 6),
-                                     widths, interpret=interpret)
+
+        def read_original():
+            return _external_hash_prefix(words, keys, live, (3, 2, 1, 0, 5, 4, 6),
+                                         widths, interpret=interpret,
+                                         sort_tile_candidates=packed_sort_tile_candidates)
+
+        if not direct_packed_reconstruction:
+            return read_original()
+
+        def reconstruct():
+            return _direct_packed_s4_prefix(
+                keys, live, interpret=interpret, sort_tile_candidates=packed_sort_tile_candidates)
+
+        # One spare high bit leaves an unambiguous sentinel even for max hash.
+        return jax.lax.cond(jnp.all(~live | (score < (1 << 26))), reconstruct, read_original)
 
     with jax.named_scope('s4_wide_provenance'):
         return jax.lax.cond(jnp.all(~live | fits), packed_provenance, full_provenance)

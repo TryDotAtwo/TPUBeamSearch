@@ -72,18 +72,37 @@ def test_public_maximum_beam_requires_full_step_verification_before_preparation(
             mesh=mesh, beam_width='max', max_steps=1, hbm_budget_bytes=1 << 30)
 
 
-def test_maximum_named_beam_fits_exactly_at_the_compact_history_limit():
-    options = dict(rank_count=8, move_count=30, state_width=160, shard_count=64, parents_per_slot=64)
+@pytest.mark.parametrize('reuse_frontier,parents,limit,budget', [
+    pytest.param(False, 64, 8_388_608, 784_465_920, id='compact-history'),
+    # B1M minus the complete local+peer ring reserve, over 64 shards and 8 ranks.
+    pytest.param(True, 256, (1_048_576 - 8 * 30 * 256) * 64 * 8, 16 << 30,
+                 id='pinned-resident-ring'),
+])
+def test_maximum_named_beam_fits_exactly_at_layout_limits(reuse_frontier, parents, limit, budget):
+    options = dict(rank_count=8, move_count=30, state_width=160, shard_count=64,
+                   parents_per_slot=parents, reuse_frontier=reuse_frontier)
     with pytest.raises(ValueError, match='requires hbm_budget_bytes'):
         plan_permutation_search_geometry(**options, beam_width='max')
 
-    # 1,048,576 compact rows per rank and 64 two-bank shards of 32,768 records.
-    budget = 784_465_920
     result = plan_permutation_search_geometry(**options, beam_width='max', hbm_budget_bytes=budget)
-    assert (result.beam_width, result.known_device_bytes_per_rank) == (8_388_608, budget)
-    assert (result.shard_count, result.parents_per_slot) == (64, 64)
-    with pytest.raises(ValueError, match='cannot fit'):
-        plan_permutation_search_geometry(**options, beam_width=result.beam_width + 1, hbm_budget_bytes=budget)
+    assert result.beam_width == limit
+    assert (result.shard_count, result.parents_per_slot) == (64, parents)
+    with pytest.raises(ValueError, match='cannot fit') as refusal:
+        plan_permutation_search_geometry(**options, beam_width=limit + 1, hbm_budget_bytes=budget)
+    assert f'largest named-array estimate beam_width={limit:,}' in str(refusal.value)
+    assert f'pinned axes: parents_per_slot={parents}, shard_count=64; automatic axes: none' in str(refusal.value)
+    assert 'excludes XLA scratch and execution peaks' in str(refusal.value)
+    if reuse_frontier:
+        assert limit == 505_413_632
+        automatic = plan_permutation_search_geometry(
+            **(options | {'parents_per_slot': None}), beam_width=limit + 1, hbm_budget_bytes=budget)
+        assert (automatic.beam_width, automatic.parents_per_slot) == (limit + 1, 192)
+    else:
+        # 1,048,576 compact rows/rank and 64 two-bank shards of 32,768 records.
+        assert result.known_device_bytes_per_rank == budget
+        with pytest.raises(ValueError, match='cannot fit') as minimum_refusal:
+            plan_permutation_search_geometry(**options, beam_width=1, hbm_budget_bytes=50_000)
+        assert 'largest named-array estimate' not in str(minimum_refusal.value)
 
 
 def test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary():

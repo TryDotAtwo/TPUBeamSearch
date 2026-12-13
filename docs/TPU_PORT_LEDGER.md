@@ -10971,3 +10971,140 @@ SSH/SCP transport failed to retrieve the raw trace and complete new
 compilation cache. The partial cache transfer is retained as
 `cache.tar.partial`. The existing K100M GCP cache with 77 verified hits
 remains available under its original source and runtime scope.
+
+### 2026-12-13 — early S4 wave captured at K470,253,568
+
+The ordinary 8-v5e run `s64-s4-window472-r2` completed depth 8 with
+470,253,568 input and output states, ready file-backed history and all 32
+pool slots Free. The sampled eight-link CPU replay exactly matched its
+150 logical state bytes. This is a sampled frontier replay, not a goal hit
+or a full-width ordered audit.
+
+| Measured boundary | Seconds |
+| --- | ---: |
+| Diagnostic full depth 8 | 897.445714403 |
+| Candidate S1–S5 | 589.092208426 |
+| Materialize and ready | 236.329173299 |
+| Publish history | 24.334303371 |
+| First depth, including compilation | 530.181562725 |
+| Backend compilation events in first depth | 433.319006205 |
+
+The diagnostic depth has no backend compilation events, but is excluded
+from untraced projections. Keep 811.893849246 s from the earlier matching
+ordinary build as the clean baseline. The maximum measured allocator
+high-water was 14,638,451,200 bytes per rank, not an HBM traffic counter.
+
+The native profile covers windows [472,488), with one leading window and
+all sixteen consumer windows on every rank. Each rank executed 64 ordinary
+S4 networks with seven comparison planes and width 1,048,576. The 6,720
+bitonic events equal 64 networks of 105 calls; their clipped interval
+union is about 8.345 s, against 20.435 s of consumer module union. Confirmed
+collector and ICI operation unions are about 0.0458 s and 0.0066 s.
+The 1,024 pmax events match four base decisions per ring. Their 11.234 s
+summed duration includes waits and must not be added as independent
+network work. These are first-wave measurements, not full-depth shares.
+
+The first dirty trigger is 918,528 records, so a half-width sort cannot
+hold this first wave and there is no clean prefix to merge yet. An opt-in
+512-column tile now forwards through the ordinary packed-seven-plane
+selector while retaining the same comparison and winner rules. The
+existing CPU interpret test with 1,024 records matches the complete NumPy
+order across both local and external exchanges. Default remains 128;
+physical lowering and speed for tile 512 are still pending. Full-parent
+fallback, final selection, request 2 and winner-prefix tiles are unchanged.
+
+The immutable run source is `bee9bc29b0e244976836b55a22d7fdf0de080c526cad7cdfdbcfd6f2e2161e62`.
+The later opt-in tile change was not part of this run. Terminal JSON and
+native summary are saved under
+`.tmp/v5e8-working-max-20261213/s64-s4-window472-r2/`.
+Unlike the earlier failed SCP delivery, this run's source-side exporter
+successfully preserved its 226,071,737-byte native XPlane, 35 trusted cache
+entries (423,165,320 bytes) and terminal outputs in a 649,369,600-byte private
+GCS archive at
+`gs://tpubeam-suite-464602775770-ecd8fac3/tpubeamsearch/s4-window472-20261213/artifact-export-50f7kvlo/scale-artifacts.tar`.
+GCS metadata and the pre-export terminal report were read back. This cache
+snapshot alone does not establish fresh-process hits or Kaggle portability.
+
+### 2026-12-13 — ordinary notebook fresh-process cache verification
+
+The unchanged ordinary notebook and cache harness were run after the above
+numeric worker exited, on the same 8-v5e VM. Source remained exact
+`bee9bc29b0e244976836b55a22d7fdf0de080c526cad7cdfdbcfd6f2e2161e62`.
+The ordinary stop-on-found path returned `f1,-f3,f0,d0` for row 40; both
+processes replayed the path exactly to the goal. The last published layer
+contains 17,790 states. K470,253,568 is the static capacity profile here,
+not the number of input or published states in this short search.
+
+| Notebook phase | Search seconds | Whole process seconds |
+| --- | ---: | ---: |
+| First process using existing main cache | 554.337406765 | 572.960628082 |
+| Fresh process from exported seed | 134.536779086 | 154.854854913 |
+
+The first process had 14 seed hits and 84 misses. Fresh replay had 98/98
+required hits, zero misses and no unseeded used compilation. Thus this
+closes fresh-process loading for the ordinary notebook's own workload,
+not universal reuse of every program used by a future full-width search.
+The ordinary `stop_on_found=True` is preserved; scale uses False.
+
+The matching 421,663,197-byte cache and small reports were exported to the
+private GCS run prefix `postjob-notebook-18944/`. The report archive was
+read back and extracted locally under
+`.tmp/v5e8-working-max-20261213/s64-s4-window472-r2/postjob-notebook-18944-reports/`.
+Its cache-verification JSON records source, loader, checkpoint, graph,
+JAX/jaxlib 0.10.2, libtpu 0.0.42.1, flags and physical topology.
+The prepared delivery is separate from the original verified K100M/77-hit
+kit. Actual Kaggle-runtime compatibility and the maximum time-feasible
+beam remain unverified. In particular, the current K470M clean full-depth
+baseline projects 23.84 h for the documented 111-depth scenario, so this
+maximum-width cache is not an 11.5-hour recommendation.
+
+Optional ordinary-S4 changes are disabled pending native measurements:
+T512 instead of T128, and direct reconstruction from six sorted words
+instead of seven. The latter preserves admitted-mask handling, exact
+record bytes, winner ordering, neutral tails and the existing seven/nine
+word fallbacks. Its nearest independent CPU comparator fixture passed;
+physical row padding, compilation size, peak and speed remain open.
+
+## 2026-12-13 — native ordinary S4 alternatives rejected
+
+One bounded v5e-8 run compared the existing ordinary
+`_prepare_single_resident_s4` on all eight chips. Each rank had one A/B
+pair with capacity 1,048,576, 918,528 dirty rows and no clean prefix;
+the active sibling alternated by rank. Independent NumPy ordering checked
+the complete eight-word output, compact histogram and count on every rank.
+Each accepted variant had two warmups and seven synchronized samples.
+
+Frozen source: `d71ef25efa1e7ecb120586f4875d0d2bf0af1c02b94bb83f0576f6ed11f2cc8f`.
+Bundle: `be61777d7a0756d904370a45066007a26a74c7a01e4301a3e3d0ab65199fa1ae`.
+Receipt:
+`.tmp/v5e8-working-max-20261213/s64-s4-tile-direct/results/probe/s4_ordinary_wide.json`.
+JAX/jaxlib 0.10.2 and libtpu 0.0.42.1; physical device kind TPU v5 lite.
+
+| Ordinary S4 option | Exact on eight ranks | Warm median ms | p10–p90 ms | Lower / backend compile seconds |
+| --- | --- | ---: | --- | --- |
+| T128, seven words | yes | 140.720175 | 140.675705–140.777566 | 11.612 / 37.377 |
+| T512, seven words | no executable | — | — | 9.962 / rejected |
+| T128, six-word reconstruction | yes | 175.114416 | 175.041110–175.167928 | 12.163 / 36.975 |
+
+Both executable variants returned 861,183 winners per rank and identical
+record/histogram/count digests. Six-word reconstruction was **24.44% slower**.
+Its compiled temporary estimate also increased from 1,077,096,448 to
+1,077,386,752 bytes. Logical plane reduction did not establish a physical
+traffic or memory improvement. JAX's cumulative allocator counter reported
+151,443,968 / 157,837,824 bytes respectively; this is a different scope
+from the compiled temporary estimate and is not a complete HBM peak.
+
+T512 failed in Mosaic with `Multiple source vregs along gather dimension`
+on `tpu.dynamic_gather vector<7x512xi32>`. Its CPU interpretation result
+therefore did not establish target lowering. The next local correction is
+static 128-column block permutation plus single-register lane gathers,
+preserving the T128 path and the exact comparator. It still requires a
+native compile and measurement before promotion.
+
+Neither candidate qualified for the predeclared separated 3% improvement,
+so the launcher skipped the expensive full K470,253,568 rerun. Production
+defaults remain T128/seven words; no end-to-end speed improvement is
+claimed. Small reports were exported to the existing private GCS bucket
+under `tpubeamsearch/s4-tile-direct-20261213/small-reports.tar.gz` and
+recovered locally. The controller confirmed the owned queue and VM both
+`NOT_FOUND` at 2026-12-13 11:56:54.538 UTC.

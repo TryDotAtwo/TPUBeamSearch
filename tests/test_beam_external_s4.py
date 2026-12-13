@@ -114,23 +114,27 @@ def test_native_s4_packs_provenance_with_exact_batch_fallback():
     np.testing.assert_array_equal(result_count, expected_count[1])
 
 
-def test_external_s4_wide_comparator_keeps_exact_winners_and_falls_back(monkeypatch):
+@pytest.mark.parametrize('direct_reconstruction', [False, True], ids=['ordinal', 'direct'])
+def test_external_s4_wide_comparator_keeps_exact_winners_and_falls_back(
+        monkeypatch, direct_reconstruction):
     from tpu_beam_search import beam_external_sort as module
 
     width = 16384
     maximum = np.uint32(0xffffffff)
+    packed_limit = (1 << 26) - 1
     words = np.full((8, width), maximum, np.uint32)
     words[6] = 0
-    words[:, :9] = 0
+    words[:, :11] = 0
     words[0, :8] = [1, 1, 2, 2, 3, 3, 3, 3]
     words[4, :4] = [(1 << 25) + (1 << 21), (1 << 25) + (1 << 21) - 1,
                    (1 << 26) - 1, 0]
     words[6, :8] = [7, 7, 10, 11, 12, 12, 12, 12]
     words[7, 4:8] = [0x06071f, 0x070000, 0x06061f, 0x060600]
     words[:4, 8] = maximum
-    words[4:, 8] = [(1 << 26) - 1, 0, (1 << 27) - 1, 0x07071f]
+    words[4:, 8] = [packed_limit, 0, packed_limit, 0x07071f]
+    words[:, 10] = words[:, 7]
     mask = np.ones((1, width), np.uint32)
-    mask[0, 9] = 0  # Masked, otherwise eligible wide provenance cannot force fallback.
+    mask[0, 11] = 0  # Poison outside either admission gate cannot force fallback.
 
     planes_seen = []
     sort = module.pallas_external_bitonic_sort
@@ -142,27 +146,47 @@ def test_external_s4_wide_comparator_keeps_exact_winners_and_falls_back(monkeypa
     monkeypatch.setattr(module, 'pallas_external_bitonic_sort', observe_sort)
 
     @jax.jit
-    def dedup(records):
+    def dedup(records, count, cutoff):
         return module.pallas_external_stream4_dedup(
-            records, jnp.array([10], jnp.uint32), jnp.array([maximum], jnp.uint32),
-            valid_mask=jnp.asarray(mask), interpret=True, pack_wide_provenance=True)
+            records, count, cutoff, valid_mask=jnp.asarray(mask),
+            interpret=True, pack_wide_provenance=True,
+            direct_packed_reconstruction=direct_reconstruction)
 
+    boundary_score = words.copy()
+    boundary_score[6, 8] = packed_limit + 1
     wide_parent = words.copy()
     wide_parent[5, :2] = [1, 2]
     wide_score = words.copy()
     wide_score[6, 8] = maximum
-    expected_count = np.zeros((1, 128), np.uint32)
-    expected_count[0, 0] = 4
-    for data, first in ((words, 1), (wide_parent, 0), (wide_score, 1)):
-        actual, count = dedup(data)
+    packed_planes = 6 if direct_reconstruction else 7
+    cases = (
+        (words, 12, maximum, packed_planes),
+        (boundary_score, 12, maximum, 7),
+        (boundary_score, 12, packed_limit, packed_planes),
+        (wide_parent, 12, maximum, 9),
+        (wide_score, 12, maximum, 9),
+        (words, 0, maximum, None),
+    )
+    for data, live_count, cutoff, _ in cases:
+        ordered = sorted(
+            (tuple(data[3::-1, lane]), tuple(data[[6, 5, 4, 7], lane]), lane)
+            for lane in range(live_count) if mask[0, lane] and data[6, lane] <= cutoff)
+        first_by_hash = {}
+        for hash_words, _, lane in ordered:
+            first_by_hash.setdefault(hash_words, lane)
+        winners = list(first_by_hash.values())
         expected = np.zeros_like(data)
         expected[6] = maximum
-        expected[:, :4] = data[:, [first, 2, 7, 8]]
+        expected[:, :len(winners)] = data[:, winners]
+        expected_count = np.zeros((1, 128), np.uint32)
+        expected_count[0, 0] = len(winners)
+        actual, count = dedup(data, jnp.array([live_count], jnp.uint32),
+                              jnp.array([cutoff], jnp.uint32))
         np.testing.assert_array_equal(actual, expected)
         np.testing.assert_array_equal(count, expected_count)
 
     jax.effects_barrier()
-    assert planes_seen == [7, 9, 9]
+    assert planes_seen == [planes for *_, planes in cases if planes is not None]
 
 
 @pytest.mark.skipif(not os.environ.get('BEAM_SOURCE_ORACLE'),reason='source CPU oracle not configured')

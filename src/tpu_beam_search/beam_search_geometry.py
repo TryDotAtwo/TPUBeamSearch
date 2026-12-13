@@ -248,10 +248,30 @@ def plan_permutation_search_geometry(
                 best_cost = cost
     if best is None:
         budget = '' if hbm_budget_bytes is None else f' within {hbm_budget_bytes:,} bytes per rank'
-        raise ValueError(
+        reason = (
             f'beam {beam_width:,} cannot fit its resident A/B and an aligned local and peer ring '
             f'with {min(shard_options)}..{max(shard_options)} shards per rank '
             f'and up to {MAX_BANK_CAPACITY:,} records per bank{budget}')
+        if hbm_budget_bytes is not None and not maximum_requested:
+            try:
+                estimate = _maximum_named_beam_width(
+                    rank_count=rank_count, move_count=move_count, state_width=state_width,
+                    minimum_parents=minimum_parents, shard_count=shard_count,
+                    hbm_budget_bytes=hbm_budget_bytes, weights_bytes=weights_bytes,
+                    reuse_frontier=reuse_frontier)
+            except ValueError:
+                # Retain the original refusal when even the minimum layout cannot fit.
+                pass
+            else:
+                axes = {'parents_per_slot': parents_per_slot, 'shard_count': shard_count}
+                pinned = ', '.join(f'{name}={value}' for name, value in axes.items()
+                                   if value is not None) or 'none'
+                automatic = ', '.join(name for name, value in axes.items()
+                                      if value is None) or 'none'
+                reason += (f'; largest named-array estimate beam_width={estimate:,} '
+                           f'(pinned axes: {pinned}; automatic axes: {automatic}; '
+                           'excludes XLA scratch and execution peaks)')
+        raise ValueError(reason)
     shard_count, resident_reserve, parents_per_slot, bank_capacity = best
     max_live = parents_per_slot * move_count
     candidate_capacity = next_power_of_two(max_live)

@@ -104,6 +104,11 @@ bytes. Fixed shard and parent-window settings remain fixed. The search covers
 each storage layout separately: a larger width can use less memory when
 indexed finalization replaces a full DMA staging arena.
 
+A rejected numeric beam remains an error; it is never reduced silently. With
+an explicit memory budget, a resident/ring refusal also reports the named-array
+bound for the same pinned and automatic geometry settings. Changing an
+automatic ring size can admit a width that a fixed ring size rejects.
+
 This is a planning limit. XLA temporaries, allocation peaks and full-layer
 execution remain separate measurements. `prepare_permutation_search` still
 requires a numeric width; it rejects `"max"` before preparing device calls

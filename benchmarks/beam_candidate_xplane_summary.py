@@ -18,6 +18,7 @@ _TPU = re.compile(r'/device:TPU:(\d+)')
 _OP_INSTANCE = re.compile(r'(?:\.\d+)+$')
 _BITONIC = 'beam_external_bitonic_'
 _COMPARATOR_SHAPE = re.compile(r'\bu32\[([79]),\s*(\d+)\]')
+_S3_WIRE_ORDINALS = re.compile(r'(?:^|/)s3_wire_ordinals(?:/|$)')
 _OP_PHASES = {
     's4_merge': ('beam_s4_coranked_merge_tiles_sentinel', 'beam_s4_coranked_merge_batch'),
     's4_writeback': ('beam_s4_shard_writeback', 'beam_s4_records_hist_release'),
@@ -96,15 +97,15 @@ def _op_metadata(data, metadata, stat_names):
     instruction = strings.get(2, '')
     display = strings.get(4) or instruction
     opcode = instruction.partition(' = ')[0] + ' ' + display
+    details = _BITONIC in opcode or display.startswith('while') or 'custom-call' in opcode
     stats = {}
-    if _BITONIC in opcode or display.startswith('while') or 'custom-call' in opcode:
-        for tag, part in fields:
-            if tag != 5:
-                continue
-            stat = dict(_fields(data, part))
-            key = stat_names.get(stat.get(1))
-            if key in _OP_STATS:
-                stats[key] = _text(data, stat[5]) if 5 in stat else stat_names.get(stat.get(7), '')
+    for tag, part in fields:
+        if tag != 5:
+            continue
+        stat = dict(_fields(data, part))
+        key = stat_names.get(stat.get(1))
+        if key == 'tf_op' or (details and key in _OP_STATS):
+            stats[key] = _text(data, stat[5]) if 5 in stat else stat_names.get(stat.get(7), '')
     call = stats.get('tf_op', '').rstrip(':')
     opcode += ' ' + call
     source = stats.get('source', '') + '\n' + stats.get('source_stack', '')
@@ -124,6 +125,8 @@ def _op_metadata(data, metadata, stat_names):
         else:
             scope = 'unattributed'
         return display, 'bitonic', (scope, planes, width)
+    if _S3_WIRE_ORDINALS.search(call):
+        return display, 's3_wire_ordinals', None
     for phase, kernels in _OP_PHASES.items():
         if any(kernel in opcode for kernel in kernels):
             return display, phase, None
@@ -321,6 +324,7 @@ def summarize_candidate_xplane(path, *, first, stop, trace_start, total_windows,
         'coverage_errors': errors,
         'scope': ('Native device timelines for sampled XLA modules and clipped operations. Module unions may include '
                   'device-side waits. Top operation event sums may overlap. Host events are excluded. Consumer '
-                  'operation unions use executed XLA Ops events with recognized metadata. Unlisted operations or '
-                  'null comparator shapes indicate absent evidence. Counts are events, not full sort networks.'),
+                  'operation unions use executed XLA Ops events with recognized metadata. S3 wire ordinals '
+                  'cover the named packing and materialization scope. Unlisted operations or null comparator '
+                  'shapes indicate absent evidence. Counts are events, not full sort networks.'),
     }

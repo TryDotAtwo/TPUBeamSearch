@@ -33,12 +33,16 @@ def switch_s4_sort_width(capacity, count, branch_for_width, *args):
     return lax.switch(branch, branches, *args)
 
 
-def make_s4_winner_selector(*, interpret):
+def make_s4_winner_selector(*, interpret, packed_sort_tile_candidates=128,
+                            direct_packed_reconstruction=False):
     from .beam_external_sort import pallas_external_stream4_dedup
 
     # Share the traced sort across full and dirty-only jobs of the same width.
-    sort_records = jax.jit(pallas_external_stream4_dedup,
-                           static_argnames=('interpret', 'pack_wide_provenance'))
+    sort_records = jax.jit(partial(
+        pallas_external_stream4_dedup,
+        packed_sort_tile_candidates=packed_sort_tile_candidates,
+        direct_packed_reconstruction=direct_packed_reconstruction),
+        static_argnames=('interpret', 'pack_wide_provenance'))
     return partial(_select_s4_winners, sort_records=sort_records, interpret=interpret)
 
 
@@ -77,8 +81,11 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
     return lax.cond(use_merge, merge, sort_all)
 
 
-def make_s4_record_preparer(*, bins, compact_histograms, interpret, pack_wide_provenance=False):
-    select = make_s4_winner_selector(interpret=interpret)
+def make_s4_record_preparer(*, bins, compact_histograms, interpret, pack_wide_provenance=False,
+                            packed_sort_tile_candidates=128, direct_packed_reconstruction=False):
+    select = make_s4_winner_selector(interpret=interpret,
+        packed_sort_tile_candidates=packed_sort_tile_candidates,
+        direct_packed_reconstruction=direct_packed_reconstruction)
 
     def prepare(words, count, clean_count, cutoff, *, dirty_width):
         records, unique = select(words, count, clean_count, cutoff, dirty_width=dirty_width,
