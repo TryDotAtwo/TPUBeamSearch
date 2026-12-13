@@ -11348,3 +11348,59 @@ whole-chunk 32,768×58 intermediate. The owner's targeted CPU checks passed
 delivery/history behavior. TPU speed, allocator effect and any net gain or
 regression from the tile loop remain **physically pending**. No additional
 provider action, capture, packaging or QA was performed for this ledger entry.
+
+## 2026-12-13 — counted materialization and K505M physical acceptance
+
+Source commit `ef3a37dd377d13e409aaebe8df26a38903a1410f`, frozen source archive
+`60dbd4d6a52e979fc1bb341e5acde147b3a5d01abeee123761bbd9ccb7615914`, passed the
+existing read-only counted/dense byte fixture on physical TPU (10.836 s including
+setup, lowering, compilation and comparison). Counts 0/128/129/257 exercised
+reordered pages, zero padding and invalid live locators. This small fixture
+checks lowering and bytes; it does not measure throughput or distributed ICI.
+
+The same deployment then passed ordinary trained Cube555 depth 8 with
+**505,413,632 input and output states in 620.487832357 s**, no observed backend
+compiles or profiler, ready history and `[63,176,704] * 8` counts. All 32 pool
+slots were Free, final epochs 373015–373046. Geometry was eight v5e ranks,
+S64/B1,048,576/P256, window 16, peer batch 4, chunk 4096, packed moves and one
+96-byte arena. The rank-0 midpoint sample replayed eight links to exactly the
+published bytes. All parent/destination links stayed on rank 0; differing S3
+owners are not proof of remote backpointers. No goal or exhaustive replay is
+claimed. This raises the largest verified width, not the hardware maximum.
+
+Lifetime allocator peaks by rank were 14,039,925,248 / 14,039,664,640 /
+14,039,664,640 / 14,039,664,640 / 14,039,664,128 / 14,039,664,640 /
+14,039,664,128 / 14,039,664,640 bytes. Every allocator limit was 16,909,332,480
+bytes; after-search largest free blocks were 2,147,759,104 bytes. The difference
+between limit and peak is not guaranteed allocatable headroom. The older
+K470M/depth-9 622.544 s receipt differs in width, input, depth and profiling
+history: it is not a paired speed or memory comparison for this patch.
+
+The first depth took 661.996 s, including 444.640 s of registered backend
+compilation events; all backend events totalled 447.638 s. Main-process setup
+was 13.640 s and wall time 1,944.927 s, excluding the external launcher, runtime
+installation, seed transfer, small physical fixture and terminal export.
+Trace/lower time was not separately aggregated. Device/wire history remained
+12 bytes/state; retained history was 5 bytes/state, 6,347,015,985 bytes in 64
+accepted files. The full layer retained 2,527,068,160 bytes. The ordinary prefix
+plus this single warm sample projects **65,851.139 s (18:17:31) for 111 depths**
+and 266,635,036,465 retained payload bytes. It misses 11.5 hours; this is an
+extrapolation, not 111 executed depths, a proved Cube555 diameter or Kaggle
+execution. Request-2/job/receive counters, phase times and measured ICI/HBM/D2H
+traffic were not captured in this uninstrumented run.
+
+Receipt: `.tmp/v5e8-working-max-20261213/t512-counted-cap505/results/scale/beam_cube555_scale_physical_gate.json`.
+The report and 162 experimental persistent-cache files were durably exported
+as `uploaded` (1,488,107,520-byte archive; fresh-process cache hits unverified)
+to `gs://tpubeam-suite-464602775770-ecd8fac3/tpubeamsearch/t512-counted-cap505-20261213/artifact-export-9beun1z8/scale-artifacts.tar`.
+Full frontier/history/weights are excluded from this export. The bounded
+controller exited 0 and confirmed both VM and queued resource **NOT_FOUND at
+2026-12-13 17:52:59.413 UTC**. No second capacity probe or replacement was run.
+
+Source audit also distinguishes the present software support cap from memory:
+S32/B2M would keep `2*S*B = 134,217,728`, the compact power-of-two width and
+raw A/B bytes unchanged relative to S64/B1M. Its scalar record-cap is
+521,142,272 at P256, but its S4/full-union sort scratch grows and current bank,
+histogram and union guards reject it. It is an unverified extension candidate,
+not a measured fit. S64/B2M instead violates the real signed histogram bound
+`2*R*S*B <= INT32_MAX`. No support guard was lifted on arithmetic alone.

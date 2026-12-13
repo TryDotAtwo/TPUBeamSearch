@@ -116,24 +116,28 @@ because a donor-style working maximum also requires full-layer verification
 and a throughput comparison. The planner does not label an unexecuted width
 as that verified working maximum.
 
-On eight physical v5e ranks, K=470,253,568 completed an ordinary compile-free
-full K-to-K layer in 622.544 s with ready file-backed history and all 32 ring
-slots Free. This is one untraced warm sample from source bundle `0264b2ad…`,
-using S64/P256/B1048576, one 96-byte frontier, T512 S4 sorting and the variable-tile
-balance-response endpoint. The maximum allocator high-water was 14,638,934,528
-bytes per rank. One sampled nine-link path exactly reconstructed the selected
-state; this is neither exhaustive replay nor a solved puzzle. This remains the
-largest verified width, not an absolute hardware maximum.
+On eight physical v5e ranks, K=505,413,632 completed an ordinary compile-free
+full K-to-K layer in 620.488 s with ready file-backed history and all 32 ring
+slots Free. This is one untraced warm sample from source commit `ef3a37dd…`
+(frozen source archive `60dbd4d6…`), using S64/P256/B1048576, one 96-byte frontier,
+T512 S4 sorting and counted 128-row balance materialization. The maximum lifetime
+allocator high-water was 14,039,925,248 bytes per rank against a 16,909,332,480-byte
+allocator limit. One sampled eight-link path exactly reconstructed the selected
+state; all parent links stayed on rank 0. This is neither exhaustive replay nor
+a remote backpointer check, and no solution is claimed. This is the largest verified width,
+not an absolute hardware maximum. The current 1M bank support guard does not
+establish a hardware ceiling; larger-bank/fewer-shard profiles remain unverified.
 
 A separate earlier matched experiment reduced 1027.245 s to 811.894 s at the
 same geometry and input by combining the compact comparator and sharded bank
 reset (1.265×). Its maximum allocator high-water fell from 16,673,082,368 to
-14,638,451,200 bytes. The latest 622.544 s sample used a different depth and
-input, so it does not establish a paired speedup over those runs. The older
+14,638,451,200 bytes. A later source completed K=470,253,568 in 622.544 s.
+The latest K505M sample used a different width, depth and input, so it does not
+establish a paired speedup or allocator reduction over those runs. The older
 S64 K=236,978,176 result was 385.514 s per warm full layer.
 
-The latest ordinary prefix plus the measured K470M layer projects about
-18 hours 22 minutes for 111 depths, so this capacity profile does not meet the
+The latest ordinary prefix plus the measured K505M layer projects about
+18 hours 18 minutes for 111 depths, so this capacity profile does not meet the
 11.5-hour planning target. This is an extrapolation from one saturated sample,
 not an executed 111-depth run or a demonstrated Cube555 diameter. The documented
 [Kaggle TPU session limit](https://www.kaggle.com/docs/notebooks) is separately
