@@ -114,6 +114,57 @@ def test_native_s4_packs_provenance_with_exact_batch_fallback():
     np.testing.assert_array_equal(result_count, expected_count[1])
 
 
+def test_external_s4_wide_comparator_keeps_exact_winners_and_falls_back(monkeypatch):
+    from tpu_beam_search import beam_external_sort as module
+
+    width = 16384
+    maximum = np.uint32(0xffffffff)
+    words = np.full((8, width), maximum, np.uint32)
+    words[6] = 0
+    words[:, :9] = 0
+    words[0, :8] = [1, 1, 2, 2, 3, 3, 3, 3]
+    words[4, :4] = [(1 << 25) + (1 << 21), (1 << 25) + (1 << 21) - 1,
+                   (1 << 26) - 1, 0]
+    words[6, :8] = [7, 7, 10, 11, 12, 12, 12, 12]
+    words[7, 4:8] = [0x06071f, 0x070000, 0x06061f, 0x060600]
+    words[:4, 8] = maximum
+    words[4:, 8] = [(1 << 26) - 1, 0, (1 << 27) - 1, 0x07071f]
+    mask = np.ones((1, width), np.uint32)
+    mask[0, 9] = 0  # Masked, otherwise eligible wide provenance cannot force fallback.
+
+    planes_seen = []
+    sort = module.pallas_external_bitonic_sort
+
+    def observe_sort(keys, **options):
+        jax.debug.callback(lambda planes: planes_seen.append(int(planes)), keys.shape[0])
+        return sort(keys, **options)
+
+    monkeypatch.setattr(module, 'pallas_external_bitonic_sort', observe_sort)
+
+    @jax.jit
+    def dedup(records):
+        return module.pallas_external_stream4_dedup(
+            records, jnp.array([10], jnp.uint32), jnp.array([maximum], jnp.uint32),
+            valid_mask=jnp.asarray(mask), interpret=True, pack_wide_provenance=True)
+
+    wide_parent = words.copy()
+    wide_parent[5, :2] = [1, 2]
+    wide_score = words.copy()
+    wide_score[6, 8] = maximum
+    expected_count = np.zeros((1, 128), np.uint32)
+    expected_count[0, 0] = 4
+    for data, first in ((words, 1), (wide_parent, 0), (wide_score, 1)):
+        actual, count = dedup(data)
+        expected = np.zeros_like(data)
+        expected[6] = maximum
+        expected[:, :4] = data[:, [first, 2, 7, 8]]
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(count, expected_count)
+
+    jax.effects_barrier()
+    assert planes_seen == [7, 9, 9]
+
+
 @pytest.mark.skipif(not os.environ.get('BEAM_SOURCE_ORACLE'),reason='source CPU oracle not configured')
 @pytest.mark.parametrize('valid,threshold',[(0,0xffffffff),(251,5)])
 def test_external_s4_matches_original_cpp_with_poisoned_tail(valid,threshold):

@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -123,6 +124,132 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(monkeypatch,
         assert observed[1] == 'legacy prepare'
         expected.update(final_selection_and_routing=6)
     assert profile['seconds'] == expected
+
+
+def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
+    from benchmarks import beam_cube555_scale_physical_gate as scale
+
+    def varint(value):
+        parts = bytearray()
+        while value >= 128:
+            parts.append((value & 127) | 128)
+            value >>= 7
+        return bytes(parts) + bytes([value])
+
+    def field(number, value):
+        if isinstance(value, int):
+            return varint(number * 8) + varint(value)
+        if isinstance(value, str):
+            value = value.encode()
+        return varint(number * 8 + 2) + varint(len(value)) + value
+
+    bitonic = 'beam_external_bitonic_tile_s1048576'
+    bitonic_call = 'jit(call_owned)/jit(consume_local)/shard_map/s4_wide_provenance'
+    stat_names = ('hlo_category', 'source', 'tf_op', 'shape_with_layout')
+    op_metadata = {
+        'ordinary-s4': ('while.5 = (u32[64,8,1048576]) while(...)', 'while.5', {
+            'hlo_category': 'while', 'source': 'beam_s4_s5_service.py:240',
+            'tf_op': 'jit(call_owned)/jit(consume_local)/shard_map/while:'}),
+        'bitonic-7': (f'{bitonic}.1 = u32[7,1048576] custom-call(...)', bitonic, {'tf_op': bitonic_call}),
+        'bitonic-9': (f'{bitonic}.2 = custom-call(...)', bitonic, {'shape_with_layout': 'u32[9,1048576]{1,0}'}),
+        'unknown-bitonic': (f'{bitonic}.3', bitonic, {}),
+    }
+    ici = 'beam_stream3_variable_count_exchange.3'
+    validate = 'beam_collector_validate_shard_spans.2'
+    scatter = 'beam_collector_coalesced_round_scatter.8'
+    merge = 'beam_s4_coranked_merge_tiles_sentinel.9'
+    writeback = 'beam_s4_shard_writeback.4'
+    names = ('jit_gather_window_local', 'jit_prefix_local', 'jit_head_local',
+             'jit_assemble_window_local', 'jit_call_owned', 'gather.1',
+             'sort.1', 'sort.2', 'response.1', 'outside-capture', *op_metadata,
+             ici, validate, scatter, merge, writeback)
+
+    def timeline(name, events):
+        result = field(2, name) + field(3, 100)
+        for operation, first, last in events:
+            result += field(4, field(1, names.index(operation) + 1)
+                            + field(2, first * 10**9) + field(3, (last - first) * 10**9))
+        return field(3, result)
+
+    def plane(name):
+        modules = [(names[4], 0, 10), (names[4], 20, 30), (names[4], 31, 40)]
+        modules += [(operation, first, last) for operation, first, last in
+                    zip(names[:4], [10, 12, 14, 16], [12, 14, 16, 18], strict=True)]
+        modules += [(operation, first, last) for operation, first, last in
+                    zip(names[:4], [22, 24, 26, 28], [24, 26, 28, 31], strict=True)]
+        modules.append((names[0], 40, 42))
+        ops = [('gather.1', 10, 18), ('sort.1', 20, 30), ('sort.2', 22, 27),
+               ('response.1', 31, 40), ('outside-capture', 1, 8), ('outside-capture', 40, 42),
+               ('ordinary-s4', 20, 30), ('bitonic-7', 21, 24), ('bitonic-9', 23, 26),
+               ('bitonic-9', 1, 8), ('unknown-bitonic', 32, 33),
+               (ici, 33, 36), (validate, 34, 36), (scatter, 35, 37),
+               (merge, 37, 39), (writeback, 39, 40)]
+        result = field(2, name) + timeline('XLA Modules', modules) + timeline('XLA Ops', ops)
+        for metadata_id, name in enumerate(names, 1):
+            instruction, display, stats = op_metadata.get(name, (name, name, {}))
+            metadata = field(2, instruction) + field(4, display)
+            for key, value in stats.items():
+                metadata += field(5, field(1, stat_names.index(key) + 1) + field(5, value))
+            result += field(4, field(1, metadata_id) + field(2, metadata))
+        for stat_id, name in enumerate(stat_names, 1):
+            result += field(5, field(1, stat_id) + field(2, field(2, name)))
+        return field(1, result)
+
+    host = plane('/host:metadata')
+    complete = tmp_path / 'complete.xplane.pb'
+    complete.write_bytes(host + plane('/device:TPU:0') + plane('/device:TPU:1'))
+    truncated = tmp_path / 'truncated.xplane.pb'
+    truncated.write_bytes(host[:-1])
+    metadata_only = tmp_path / 'metadata-only.xplane.pb'
+    metadata_only.write_bytes(host + field(1, field(2, '/device:TPU:0')))
+    profile = {'directory': str(tmp_path), 'trace_start_window': 0, 'requested_window_range': [1, 3],
+               'rings_per_window': 16, 'status': 'started', 'windows': [
+                   {'sampled': index > 0, 'completed_rings': 16, 'logical_ring_count': 16}
+                   for index in range(3)]}
+    trace = scale._CandidateWindowTrace(SimpleNamespace(stop_trace=lambda: None), profile, [],
+                                       total_windows=4, expected_device_ranks=2)
+    trace.compile_index = 0
+    trace.close()
+    trace.collect_summary()
+
+    assert profile['status'] == 'host_windows_complete'
+    by_name = {item['summary']['trace']: item for item in profile['device_summaries']}
+    for item in by_name.values():
+        # The same small JSON can be fetched on its own or via the terminal report.
+        assert json.loads(Path(item['path']).read_text()) == json.loads(
+            json.dumps(item['summary']))
+    verified = by_name[complete.name]['summary']
+    assert verified['device_coverage_verified'] is True
+    assert set(verified['device_ranks']) == {0, 1}
+    for rank in verified['device_ranks'].values():
+        assert rank['sampled_consumer_windows_with_device_ops'] == 2
+        assert rank['producer_module_union_seconds'] == pytest.approx(0.017)
+        assert rank['consumer_module_union_seconds'] == pytest.approx(0.019)
+        assert rank['candidate_module_union_seconds'] == pytest.approx(0.028)
+        assert rank['device_ops_union_seconds'] == pytest.approx(0.027)
+        assert rank['top_device_ops'][0] == {'name': 'sort', 'count': 2, 'clipped_event_sum_seconds': 0.015}
+        assert rank['observed_bitonic_comparator_shapes'] == [
+            {'scope': 'ordinary_s4', 'planes': 7, 'width': 1048576, 'event_count': 1,
+             'clipped_union_seconds': 0.003},
+            {'scope': 'ordinary_s4', 'planes': 9, 'width': 1048576, 'event_count': 1,
+             'clipped_union_seconds': 0.003},
+            {'scope': 'unattributed', 'planes': None, 'width': None, 'event_count': 1,
+             'clipped_union_seconds': 0.001},
+        ]
+        assert rank['confirmed_consumer_ops'] == {
+            's4_bitonic': {'event_count': 2, 'clipped_union_seconds': 0.005},
+            's4_merge': {'event_count': 1, 'clipped_union_seconds': 0.002},
+            's4_writeback': {'event_count': 1, 'clipped_union_seconds': 0.001},
+            's3_ici_exchange': {'event_count': 1, 'clipped_union_seconds': 0.003},
+            's3_collector': {'event_count': 2, 'clipped_union_seconds': 0.003},
+        }
+    cut = by_name[truncated.name]['summary']
+    assert cut['device_coverage_verified'] is False
+    assert cut['device_ranks'] == {} and 'truncated' in cut['coverage_errors']['input']
+    partial = by_name[metadata_only.name]['summary']
+    assert partial['device_coverage_verified'] is False
+    assert set(partial['coverage_errors']) == {'/device:TPU:0', 'ranks'}
+    assert truncated.read_bytes() == host[:-1]
 
 
 @pytest.mark.parametrize("mode, status, widths, selected", [

@@ -52,8 +52,10 @@ parent and uint32 route; compact history stays in its existing uint32 form.
 The checked-device path transfers and writes bounded chunks and finishes all
 rank writes before publishing a depth. Earlier accepted files survive a failed
 write and are retained after the result is released. The caller manages their
-storage and cleanup. This option changes host storage and adds disk I/O; its
-throughput has not been measured on TPU. Omitting it uses the existing RAM
+storage and cleanup. This option changes host storage and adds disk I/O.
+The recorded S64/K470M diagnostic layer spent 24.253 s in synchronous history
+publication, including its checks, transfer, packing and writes; this is not
+an isolated disk-throughput measurement. Omitting the option uses the RAM
 backend. The directory is a runtime input, separate from compiled geometry.
 
 For donor-style bounded collection, select the mode when preparing a session:
@@ -109,17 +111,23 @@ because a donor-style working maximum also requires full-layer verification
 and a throughput comparison. The planner does not label an unexecuted width
 as that verified working maximum.
 
-On eight physical v5e ranks, K=470,253,568 completed one compile-free full
-K-to-K layer in 1179.404 s with ready file-backed history, exact sampled
-replay and all 32 ring slots Free. This S127/P256/B524288 run uses one
-96-byte frontier and the four-word private selection/request carrier. It
-passes the former second-layer `stage_paged` OOM boundary. The largest
-reported allocator high-water is 16,589,816,320 bytes on one rank. This is
-the largest verified width, not an absolute memory or speed limit. The older
-S64 K=236,978,176 result remains separate: 385.514 s per warm full layer.
-The new S127 timing projects about 34.64 hours for 111 depths, so this
-capacity profile does not meet the 11.5-hour target. Execution on actual
-Kaggle remains unverified.
+On eight physical v5e ranks, K=470,253,568 completed an ordinary compile-free
+full K-to-K layer in 1027.245 s with ready file-backed history, exact sampled
+nine-link replay and all 32 ring slots Free. This S64/P256/B1048576 run uses
+one 96-byte frontier and the four-word private selection/request carrier;
+its preceding diagnostic full layer took 1045.484 s. It passes the former
+second-layer `stage_paged` OOM boundary. The largest reported allocator
+high-water is 16,673,082,368 bytes on one rank. This is the largest verified
+width, not an absolute memory or speed limit. The earlier S127/B524288
+profile completed one full layer in 1179.404 s; this changed-geometry result
+does not isolate the effect of bank size. The older S64 K=236,978,176 result
+remains separate: 385.514 s per warm full layer.
+
+The S64/K470M timing projects about 30.10 hours for 111 depths, so this capacity
+profile does not meet the 11.5-hour planning target. The current documented
+[Kaggle TPU session limit](https://www.kaggle.com/docs/notebooks) is separately
+nine hours. Execution on actual Kaggle remains unverified. These measurements
+and their exact scopes are recorded in [the port ledger](docs/TPU_PORT_LEDGER.md).
 
 A separate physical check of the current tiled TPU initializer allocated the
 same arena capacity in 0.748 s, including 0.527 s backend compilation, with

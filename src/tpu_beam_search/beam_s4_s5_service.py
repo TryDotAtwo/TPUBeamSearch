@@ -140,7 +140,8 @@ def _prepare_s4_merge_batch(records, clean, dirty, threshold, *, dirty_width, in
 def _prepare_single_resident_s4(a, b, shard, slot, clean, count, threshold, *, bins,
                                 interpret):
     capacity = a.shape[2]
-    prepare = make_s4_record_preparer(bins=bins, compact_histograms=True, interpret=interpret)
+    prepare = make_s4_record_preparer(bins=bins, compact_histograms=True, interpret=interpret,
+                                      pack_wide_provenance=True)
 
     def for_width(width, dirty_width):
         def run():

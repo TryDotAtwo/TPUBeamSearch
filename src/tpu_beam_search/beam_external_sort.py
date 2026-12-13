@@ -240,11 +240,13 @@ def pallas_external_stream3_dedup(words, payload, count, threshold, *,
 
 
 def pallas_external_stream4_dedup(words,count,threshold,*,valid_mask=None,
-                                 tile_candidates=128,interpret=False):
+                                 tile_candidates=128,interpret=False,
+                                 pack_wide_provenance=False):
     """Return S4 winners by score, full uint64 parent index, then route."""
     return _pallas_external_dedup(words,None,count,threshold,
         mode='stream4',valid_mask=valid_mask,
-        tile_candidates=tile_candidates,interpret=interpret)
+        tile_candidates=tile_candidates,interpret=interpret,
+        pack_wide_provenance=pack_wide_provenance)
 
 
 def pallas_external_stream4_dedup_batch(words, counts, threshold, *, interpret=False):
@@ -473,7 +475,8 @@ def _stream3_sort_args(words, payload):
 
 
 def _pallas_external_dedup(words,payload,count,threshold,*,mode,
-                          valid_mask=None,tile_candidates=128,interpret=False):
+                          valid_mask=None,tile_candidates=128,interpret=False,
+                          pack_wide_provenance=False):
     """Threshold and emit one record per Hash128 as an ordered prefix."""
     live = _external_live_mask(words, payload, count, threshold, valid_mask,
                                mode, tile_candidates)
@@ -484,8 +487,34 @@ def _pallas_external_dedup(words,payload,count,threshold,*,mode,
     if _use_packed_stream4_provenance(words.shape[1]):
         records, counts = _packed_stream4_prefix(words[None], live[None])
         return records[0], counts[0]
-    return _external_hash_prefix(words, words, live, (3, 2, 1, 0, 6, 5, 4, 7, 8),
-                                 (words.shape[1],), interpret=interpret)
+
+    widths = (words.shape[1],)
+
+    def full_provenance():
+        return _external_hash_prefix(words, words, live, (3, 2, 1, 0, 6, 5, 4, 7, 8),
+                                     widths, interpret=interpret)
+
+    if not pack_wide_provenance:
+        return full_provenance()
+
+    parent, parent_hi, score, route = words[4:]
+    route_mask = jnp.uint32(0x0007071f)
+    fits = ((parent_hi == 0) & (parent < (1 << 26)) & (score < (1 << 27))
+            & ((route & ~route_mask) == 0))
+
+    def packed_provenance():
+        # Preserve numeric route order while storing 3+3+5 bits. The two
+        # comparison words order all 27 score bits, then 26 parent bits,
+        # then the 11 route bits. Original records are read by ordinal.
+        route_key = ((route >> 8) & 0x700) | ((route >> 3) & 0xe0) | (route & 0x1f)
+        low = (parent << 11) | route_key
+        high = (score << 5) | (parent >> 21)
+        keys = jnp.concatenate((words[:4], low[None], high[None]))
+        return _external_hash_prefix(words, keys, live, (3, 2, 1, 0, 5, 4, 6),
+                                     widths, interpret=interpret)
+
+    with jax.named_scope('s4_wide_provenance'):
+        return jax.lax.cond(jnp.all(~live | fits), packed_provenance, full_provenance)
 
 
 def _neutral_records(width):

@@ -97,17 +97,37 @@ def test_notebook_forwards_measured_execution_options_to_public_preparation(monk
 
 
 def test_notebook_legacy_cache_uses_old_defaults_and_rejects_changed_options(monkeypatch, tmp_path):
-    baseline = _configure(monkeypatch, tmp_path / 'baseline')
+    baseline = _configure(monkeypatch, tmp_path / 'baseline', BEAM=100_000_000,
+                          PARENTS=256, SHARDS=32, FINAL_CHUNK=4096)
     archive = tmp_path / 'legacy.tar.gz'
     _legacy_archive(archive, baseline['cache_profile'])
     same = _configure(monkeypatch, tmp_path / 'same', CACHE_TAR=archive)
     assert same['cache_seed_state'] == 'loaded'
+    assert same['cache_profile'] == baseline['cache_profile']
+    assert same['BEAM'] == 100_000_000
+    assert same['SHARDS'] == 32
     assert same['S3_PEER_BATCH_SIZE'] is None
     assert same['PACKED_FRONTIER_MOVES'] is False
     changed = _configure(monkeypatch, tmp_path / 'changed', CACHE_TAR=archive,
                          S3_PEER_BATCH_SIZE=4, PACKED_FRONTIER_MOVES=1)
     assert changed['cache_seed_state'] == 'profile_mismatch'
     assert not changed['expected_cache_keys']
+    assert changed['BEAM'] == 1000
+    assert changed['SHARDS'] is None
+    assert changed['S3_PEER_BATCH_SIZE'] == 4
+    assert changed['PACKED_FRONTIER_MOVES'] is True
+
+    stale = tmp_path / 'old-source.tar.gz'
+    _legacy_archive(stale, dict(baseline['cache_profile'], source_sha256='old-source'))
+    fallback = _configure(monkeypatch, tmp_path / 'fallback', CACHE_TAR=stale)
+    assert fallback['cache_seed_state'] == 'profile_mismatch'
+    assert fallback['BEAM'] == 1000
+    assert fallback['cache_profile']['geometry_overrides'] == dict.fromkeys(
+        baseline['cache_profile']['geometry_overrides'])
+    assert not fallback['expected_cache_keys']
+    assert not list(fallback['cache_dir'].glob('*-cache'))
+    with pytest.raises(RuntimeError, match='No compatible precompiled TPU cache'):
+        _configure(monkeypatch, tmp_path / 'strict', CACHE_TAR=stale, REQUIRE_PRECOMPILED=1)
 
 
 def test_notebook_rejects_packed_moves_without_packed_arena(monkeypatch, tmp_path):

@@ -13,6 +13,7 @@ from statistics import median
 import subprocess
 import sys
 from tempfile import mkdtemp
+from threading import Thread
 from time import perf_counter
 from traceback import format_exc
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from benchmarks.beam_candidate_xplane_summary import summarize_candidate_xplane
 from benchmarks.beam_cube555_model_search_physical_gate import (
     _device_memory_stats,
     _prepare_cube555_scorer,
@@ -735,6 +737,7 @@ def _candidate_trace_plan(session, current, args):
         })
     return {
         'captures': captures, 'total_windows': total, 'rings_per_window': block.width,
+        'expected_device_ranks': len(current.counts),
         'inserted_waits': False, 'exclude_from_untraced_projection': True,
         'scope': 'native XPlane across the existing consumer completion boundary; one leading window '
                  'captures prefetched S1/S2, and the final lookahead producer may be partial',
@@ -742,7 +745,7 @@ def _candidate_trace_plan(session, current, args):
 
 
 class _CandidateWindowTrace:
-    def __init__(self, profiler, profile, compile_events):
+    def __init__(self, profiler, profile, compile_events, *, total_windows, expected_device_ranks):
         self.profiler = profiler
         self.profile = profile
         self.compile_events = compile_events
@@ -752,6 +755,10 @@ class _CandidateWindowTrace:
         self.compile_index = None
         self.row = None
         self.annotation = None
+        self.total_windows = total_windows
+        self.expected_device_ranks = expected_device_ranks
+        self.summary_task = None
+        self.summaries = []
 
     def begin(self, first_ring, count, epoch):
         ordinal = first_ring // self.width
@@ -801,13 +808,39 @@ class _CandidateWindowTrace:
             self.profile['status'] = 'partial'
         else:
             self.profile['status'] = 'host_windows_complete'
+        if traces:
+            self.summary_task = Thread(target=self._summarize, args=(traces,), name='candidate-xplane-summary')
+            self.summary_task.start()
+
+    def _summarize(self, traces):
+        for path in traces:
+            output = path.with_suffix('.summary.json')
+            try:
+                summary = summarize_candidate_xplane(
+                    path, first=self.first, stop=self.stop, trace_start=self.profile['trace_start_window'],
+                    total_windows=self.total_windows, expected_ranks=self.expected_device_ranks)
+            except (OSError, ValueError) as error:
+                summary = {'device_coverage_verified': False, 'coverage_errors': {'input': str(error)}}
+            try:
+                save_report(summary, output)
+            except OSError as error:
+                summary['summary_write_error'] = str(error)
+            self.summaries.append({'path': str(output), 'summary': summary})
+
+    def collect_summary(self):
+        if self.summary_task is not None:
+            self.summary_task.join()
+        self.profile['device_summaries'] = self.summaries
 
 
 def _trace_candidate_depth(run_depth, profile, compile_events):
     import jax
     from tpu_beam_search.beam_frontier_scheduler import _consumer_window_observer
 
-    traces = [_CandidateWindowTrace(jax.profiler, capture, compile_events) for capture in profile['captures']]
+    traces = [_CandidateWindowTrace(jax.profiler, capture, compile_events,
+                                    total_windows=profile['total_windows'],
+                                    expected_device_ranks=profile['expected_device_ranks'])
+              for capture in profile['captures']]
 
     def begin(*args):
         for trace in traces:
@@ -830,7 +863,7 @@ def _trace_candidate_depth(run_depth, profile, compile_events):
     else:
         for trace in traces:
             trace.close()
-        return result
+        return result, traces
     finally:
         _consumer_window_observer.reset(token)
 
@@ -1044,7 +1077,7 @@ def run_scale(args, report, target, started):
             if candidate_profile is None:
                 result = run_depth()
             else:
-                result = _trace_candidate_depth(run_depth, candidate_profile, compile_events)
+                result, candidate_traces = _trace_candidate_depth(run_depth, candidate_profile, compile_events)
                 statuses = [capture['status'] for capture in candidate_profile['captures']]
                 if result.status == 'published' and any(status != 'host_windows_complete' for status in statuses):
                     raise ValueError(f'candidate XPlane capture failed: {statuses}')
@@ -1079,6 +1112,10 @@ def run_scale(args, report, target, started):
                 "backend_compile_seconds": list(compile_events),
             }
             if candidate_profile is not None:
+                # Close schedules the CPU-only summary. Its join and the small
+                # terminal-report copy are outside the layer timing above.
+                for trace in candidate_traces:
+                    trace.collect_summary()
                 sample["candidate_xplane_profile"] = candidate_profile
             if phase_profile is not None:
                 phase_profile["last_entered"] = "complete"

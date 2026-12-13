@@ -667,7 +667,9 @@ on a separate paired result because the native FP16 scorer can differ.
 ## Limits
 
 The physical scale check covers a single TPU host. NCCL parity and
-multi-host TPU publication require separate verification. At the current
-160-byte state layout, one billion live states need 149 GiB for one
-frontier and 298 GiB for current plus next, before A/B, history, weights
-or scratch.
+multi-host TPU publication require separate verification. The current
+packed Cube555 path reuses one 96-byte frontier through pages; one billion
+states would require 89.4 GiB for that arena alone, before A/B, history,
+weights or scratch. This arithmetic does not establish a supported beam
+width. The earlier 149/298 GiB estimate describes the historical 160-byte
+single/double-frontier layout.

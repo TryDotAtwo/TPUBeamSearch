@@ -37,18 +37,20 @@ def make_s4_winner_selector(*, interpret):
     from .beam_external_sort import pallas_external_stream4_dedup
 
     # Share the traced sort across full and dirty-only jobs of the same width.
-    sort_records = jax.jit(pallas_external_stream4_dedup, static_argnames=('interpret',))
+    sort_records = jax.jit(pallas_external_stream4_dedup,
+                           static_argnames=('interpret', 'pack_wide_provenance'))
     return partial(_select_s4_winners, sort_records=sort_records, interpret=interpret)
 
 
 def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
-                       sort_records, interpret):
+                       sort_records, interpret, pack_wide_provenance=False):
     """Prepare exact winner records without updating any resident buffers."""
     width = words.shape[1]
     dirty_count = count[0] - clean_count
 
     def sort_all():
-        return sort_records(words, count, cutoff, interpret=interpret)
+        return sort_records(words, count, cutoff, interpret=interpret,
+                            pack_wide_provenance=pack_wide_provenance and width >= 524288)
 
     def compact_clean():
         return merge_sorted_dirty(words, clean_count, cutoff[0])
@@ -75,11 +77,12 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
     return lax.cond(use_merge, merge, sort_all)
 
 
-def make_s4_record_preparer(*, bins, compact_histograms, interpret):
+def make_s4_record_preparer(*, bins, compact_histograms, interpret, pack_wide_provenance=False):
     select = make_s4_winner_selector(interpret=interpret)
 
     def prepare(words, count, clean_count, cutoff, *, dirty_width):
-        records, unique = select(words, count, clean_count, cutoff, dirty_width=dirty_width)
+        records, unique = select(words, count, clean_count, cutoff, dirty_width=dirty_width,
+                                 pack_wide_provenance=pack_wide_provenance)
         if compact_histograms:
             histogram = compact_score_histogram(records, unique[:, 0], bins=bins)
         else:

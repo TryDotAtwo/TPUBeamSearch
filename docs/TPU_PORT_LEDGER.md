@@ -10868,3 +10868,56 @@ but remains a new, unverified geometry. Shared bank guards currently capB at
 fixed VMEM tile sizes. Compiler allocation/runtime must precede any claim of
 support or speed. The old private Kaggle notebook remainsQUEUED, no new
 version or session was launched.
+
+## 2026-12-13: S64/B1M ordinary full-depth acceptance
+
+The subsequent S64/B1048576 run is now locally recovered at
+`.tmp/v5e8-working-max-20261213/s64-bank1m-profile/results/beam_cube555_scale_physical_gate.json`.
+It supersedes the preceding *unverified geometry* statement for this exact
+profile. The original receipt remains unchanged. Eight physical v5e ranks,
+K470253568, P256, sixteen rings/window, peer batch4, chunk4096, packed moves,
+one96-byte frontier and five-byte file history completed nine published depths.
+The requested beam has58781696 records per rank. Depth8 and depth9 both have
+that full input and output, history ready and no backend compilation. Depth8
+was diagnostic at1045.483526147s; depth9 was ordinary at1027.244943153s.
+All32 pool slots are Free. One rank0 midpoint record has exact150-byte replay
+through all nine accepted history links. This is sampled frontier correctness,
+not an exhaustive470M-record comparison or a solution to the scrambled task.
+
+The diagnostic phase boundaries preserve the ordinary split finalizer and add
+no waits. Their host wall times include dependent asynchronous work:
+
+| Existing completion boundary | Seconds |
+| --- | ---: |
+| Candidate S1-S5 and drain | 736.320522396 |
+| Freeze and retire A/B | 19.957291662 |
+| Compact and route dispatch | 3.966013668 |
+| Birth stage and routed-input readiness | 23.747236856 |
+| Apply, materialize and readiness | 236.541601366 |
+| Synchronous history publication | 24.252632064 |
+| Residual history wait | 0.000015669 |
+
+These are not individual kernel timings. The raw XPlane was212080743B on the
+guest, but disk-full interrupted retrieval. Its sole preserved66404352B prefix
+ends inside the first `/host:metadata` plane, whose payload alone is141761003B.
+It provides no complete device planes. The report's sixteen sampled windows
+(256 logical rings plus a leading prefetched window) establish host capture
+scope, not eight-rank device coverage. Do not infer S4/ICI dominance from that
+partial file. A compact guest-side device summary must survive before a future
+raw transfer can be treated as performance evidence.
+
+Maximum reported allocator high-water is16673082368B on rank0 and
+13755308032B on each other rank, against16909332480B per-rank allocator limits.
+This is not phase-specific liveness or a hardware traffic counter. Retained
+history is8346683185B across72 files, exactly five bytes per accepted record;
+the paged history transport remains twelve bytes. Setup13.413829343s,
+first search depth525.715510s and observed backend compilation440.061756s
+remain separate from the warm full-depth sample.
+
+The report's111-depth extrapolation is108347.999032s (about30.10h), using the
+seven ordinary measured growth depths and depth9 as the compile-free full-layer
+sample, excluding profiled depth8. This does not meet11.5h, nor establish an
+absolute memory maximum or actual Kaggle execution. The recorded S64 warm time
+is12.9% below the earlier S1271179.404213s sample; geometry, source and accepted
+depth differ, so this is not isolated proof of a bank-size effect. The physical
+working-capacity lower bound is now470253568 under both tested profiles.

@@ -1,0 +1,326 @@
+"""Compact device timing from bounded candidate XPlane captures.
+
+Only the XSpace plane envelope and the XPlane timeline fields are needed here.
+Skip unknown fields so large host metadata is never decoded or copied.
+"""
+
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from mmap import ACCESS_READ, mmap
+from pathlib import Path
+import re
+
+
+_PRODUCER = ('jit_gather_window_local', 'jit_prefix_local', 'jit_head_local',
+             'jit_assemble_window_local')
+_CONSUMER = 'jit_call_owned'
+_TPU = re.compile(r'/device:TPU:(\d+)')
+_OP_INSTANCE = re.compile(r'(?:\.\d+)+$')
+_BITONIC = 'beam_external_bitonic_'
+_COMPARATOR_SHAPE = re.compile(r'\bu32\[([79]),\s*(\d+)\]')
+_OP_PHASES = {
+    's4_merge': ('beam_s4_coranked_merge_tiles_sentinel', 'beam_s4_coranked_merge_batch'),
+    's4_writeback': ('beam_s4_shard_writeback', 'beam_s4_records_hist_release'),
+    's3_ici_exchange': ('beam_stream3_variable_count_exchange',),
+    's3_collector': ('beam_collector_validate_shard_spans', 'beam_collector_coalesced_round_scatter',
+                     'beam_collector_partition_scatter'),
+}
+_OP_STATS = frozenset(('tf_op', 'source', 'source_stack', 'hlo_category', 'shape_with_layout'))
+
+
+def _varint(data, position, stop):
+    value = 0
+    for shift in range(0, 64, 7):
+        if position == stop:
+            raise ValueError('truncated XPlane varint')
+        byte = data[position]
+        position += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            if value >= 1 << 64:
+                break
+            return value, position
+    raise ValueError('invalid XPlane varint')
+
+
+def _fields(data, extent):
+    position, stop = extent
+    while position < stop:
+        tag, position = _varint(data, position, stop)
+        field, wire = divmod(tag, 8)
+        if field == 0:
+            raise ValueError('invalid XPlane field number')
+        if wire == 0:
+            value, position = _varint(data, position, stop)
+            yield field, value
+            continue
+        if wire == 2:
+            length, position = _varint(data, position, stop)
+        elif wire in (1, 5):
+            length = 8 if wire == 1 else 4
+        else:
+            raise ValueError(f'unsupported XPlane wire type {wire}')
+        end = position + length
+        if end > stop:
+            raise ValueError(f'truncated XPlane field {field}')
+        if wire == 2:
+            yield field, (position, end)
+        position = end
+
+
+def _text(data, extent):
+    return data[slice(*extent)].decode('utf-8', errors='replace')
+
+
+def _signed(value):
+    return value - (1 << 64) if value >= 1 << 63 else value
+
+
+def _events(data, line, names):
+    timestamp = _signed(next((value for field, value in _fields(data, line) if field == 3), 0))
+    for field, event in _fields(data, line):
+        if field != 4:
+            continue
+        timing = {field: value for field, value in _fields(data, event) if field in (1, 2, 3, 5)}
+        metadata_id = timing.get(1, 0)
+        name = names.get(metadata_id)
+        duration = _signed(timing.get(3, 0))
+        if name and duration > 0 and 5 not in timing:
+            start = timestamp * 1000 + _signed(timing.get(2, 0))
+            yield metadata_id, name, start, start + duration
+
+
+def _op_metadata(data, metadata, stat_names):
+    fields = list(_fields(data, metadata))
+    strings = {tag: _text(data, value) for tag, value in fields if tag in (2, 4)}
+    instruction = strings.get(2, '')
+    display = strings.get(4) or instruction
+    opcode = instruction.partition(' = ')[0] + ' ' + display
+    stats = {}
+    if _BITONIC in opcode or display.startswith('while') or 'custom-call' in opcode:
+        for tag, part in fields:
+            if tag != 5:
+                continue
+            stat = dict(_fields(data, part))
+            key = stat_names.get(stat.get(1))
+            if key in _OP_STATS:
+                stats[key] = _text(data, stat[5]) if 5 in stat else stat_names.get(stat.get(7), '')
+    call = stats.get('tf_op', '').rstrip(':')
+    opcode += ' ' + call
+    source = stats.get('source', '') + '\n' + stats.get('source_stack', '')
+    if (stats.get('hlo_category') == 'while' and 'beam_s4_s5_service.py:' in source
+            and call.endswith('/jit(consume_local)/shard_map/while')):
+        return display, 'ordinary_s4_parent', None
+    if _BITONIC in opcode:
+        shape = _COMPARATOR_SHAPE.search(instruction) or _COMPARATOR_SHAPE.search(
+            stats.get('shape_with_layout', ''))
+        planes, width = map(int, shape.groups()) if shape else (None, None)
+        if 'request2_dirty_s4_' in call or 'beam_stream3_preflight.py:' in source:
+            scope = 'request2'
+        elif 's4_wide_provenance' in call or 's4_single_prepare' in call:
+            scope = 'ordinary_s4'
+        elif 'pallas_external_stream4_dedup' in call:
+            scope = 's4'
+        else:
+            scope = 'unattributed'
+        return display, 'bitonic', (scope, planes, width)
+    for phase, kernels in _OP_PHASES.items():
+        if any(kernel in opcode for kernel in kernels):
+            return display, phase, None
+    return display, None, None
+
+
+def _union(spans):
+    combined = []
+    for start, end in sorted(spans):
+        if combined and start <= combined[-1][1]:
+            combined[-1] = combined[-1][0], max(end, combined[-1][1])
+        else:
+            combined.append((start, end))
+    return combined
+
+
+def _seconds(spans):
+    return sum(end - start for start, end in spans) / 1e12
+
+
+def _intersections(start, end, spans, ends):
+    index = bisect_right(ends, start)
+    while index < len(spans) and spans[index][0] < end:
+        yield max(start, spans[index][0]), min(end, spans[index][1])
+        index += 1
+
+
+def _observed_ops(events):
+    return {'event_count': len(events),
+            'clipped_union_seconds': _seconds(_union(span for event in events for span in event))}
+
+
+def _selected_modules(modules, sampled, leading, lookahead):
+    consumers = modules[_CONSUMER]
+    if len(consumers) != sampled + leading or any(
+            left[1] > right[0] for left, right in zip(consumers, consumers[1:])):
+        raise ValueError(f'expected {sampled + leading} distinct consumer windows, found {len(consumers)}')
+    producers, tails = [], []
+    for name in _PRODUCER:
+        spans = modules[name]
+        if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+            raise ValueError(f'overlapping {name} module intervals')
+        precursor = leading and bool(spans) and spans[0][1] <= consumers[0][0]
+        spans = spans[int(precursor):]
+        if not sampled <= len(spans) <= sampled + lookahead:
+            raise ValueError(f'expected {sampled} sampled {name} windows, found {len(spans)}')
+        producers.append(spans[:sampled])
+        tails.append(spans[sampled:])
+    consumers = consumers[leading:]
+    for chain in zip(*producers, consumers, strict=True):
+        if any(left[1] > right[0] for left, right in zip(chain, chain[1:])):
+            raise ValueError('producer windows do not match consumer dependency order')
+    tail_sizes = [len(tail) for tail in tails]
+    trailing = [tail[0] for tail in tails if tail]
+    if tail_sizes != sorted(tail_sizes, reverse=True) or any(
+            left[1] > right[0] for left, right in zip(trailing, trailing[1:])):
+        raise ValueError('trailing lookahead does not follow producer dependency order')
+    return [span for stage in producers for span in stage], consumers
+
+
+def _device_profile(data, extent, sampled, leading, lookahead):
+    lines, entries, stat_names = defaultdict(list), {}, {}
+    for field, value in _fields(data, extent):
+        if field == 3:
+            name = next((_text(data, part) for tag, part in _fields(data, value) if tag == 2), '')
+            if name in ('XLA Modules', 'XLA Ops'):
+                lines[name].append(value)
+        elif field in (4, 5):
+            entry = dict(_fields(data, value))
+            if 1 in entry and 2 in entry:
+                if field == 4:
+                    entries[entry[1]] = entry[2]
+                else:
+                    stat_names[entry[1]] = next((_text(data, part) for tag, part in _fields(
+                        data, entry[2]) if tag == 2), '')
+    if len(lines['XLA Modules']) != 1 or not lines['XLA Ops']:
+        raise ValueError('missing or ambiguous XLA Modules/Ops device timelines')
+    names, phases = {}, {}
+    for metadata_id, metadata in entries.items():
+        name, phase, bitonic = _op_metadata(data, metadata, stat_names)
+        names[metadata_id] = name
+        if phase:
+            phases[metadata_id] = phase, bitonic
+    modules = defaultdict(list)
+    for _, name, start, end in _events(data, lines['XLA Modules'][0], names):
+        modules[name.split('(', 1)[0]].append((start, end))
+    for spans in modules.values():
+        spans.sort()
+    producer, consumer = _selected_modules(modules, sampled, leading, lookahead)
+    candidate = _union(producer + consumer)
+    candidate_ends = [end for _, end in candidate]
+    consumer_ends = [end for _, end in consumer]
+    ops, operation_time, hits = [], Counter(), Counter()
+    phase_events, sort_events, s4_parents = defaultdict(list), [], []
+    for line in lines['XLA Ops']:
+        for metadata_id, name, start, end in _events(data, line, names):
+            elapsed = 0
+            for covered in _intersections(start, end, candidate, candidate_ends):
+                ops.append(covered)
+                elapsed += covered[1] - covered[0]
+            if not elapsed:
+                continue
+            name = _OP_INSTANCE.sub('', name)
+            operation_time[name] += elapsed
+            hits[name] += 1
+            if metadata_id not in phases:
+                continue
+            clipped = list(_intersections(start, end, consumer, consumer_ends))
+            if not clipped:
+                continue
+            phase, bitonic = phases[metadata_id]
+            if phase == 'ordinary_s4_parent':
+                s4_parents.extend(clipped)
+            elif phase == 'bitonic':
+                sort_events.append((bitonic, start, end, clipped))
+            else:
+                phase_events[phase].append(clipped)
+    shapes = defaultdict(list)
+    s4_parents = _union(s4_parents)
+    s4_starts = [start for start, _ in s4_parents]
+    for (scope, planes, width), start, end, clipped in sort_events:
+        parent = bisect_right(s4_starts, start) - 1
+        if scope in ('unattributed', 's4') and parent >= 0 and end <= s4_parents[parent][1]:
+            scope = 'ordinary_s4'
+        shapes[scope, planes, width].append(clipped)
+        if scope != 'unattributed':
+            phase_events['request2_s4_bitonic' if scope == 'request2' else 's4_bitonic'].append(clipped)
+    ops = _union(ops)
+    op_ends = [end for _, end in ops]
+    observed_windows = 0
+    for start, end in consumer:
+        index = bisect_right(op_ends, start)
+        observed_windows += index < len(ops) and ops[index][0] < end
+    if observed_windows != len(consumer):
+        raise ValueError(f'XLA operations cover only {observed_windows}/{len(consumer)} sampled consumer windows')
+    return {
+        'sampled_consumer_windows': len(consumer),
+        'sampled_consumer_windows_with_device_ops': observed_windows,
+        'observed_module_counts': {name: len(modules[name]) for name in (*_PRODUCER, _CONSUMER)},
+        'producer_module_union_seconds': _seconds(_union(producer)),
+        'consumer_module_union_seconds': _seconds(_union(consumer)),
+        'candidate_module_union_seconds': _seconds(candidate),
+        'device_ops_union_seconds': _seconds(ops),
+        'confirmed_consumer_ops': {phase: _observed_ops(events) for phase, events in sorted(phase_events.items())},
+        'observed_bitonic_comparator_shapes': [
+            {'scope': scope, 'planes': planes, 'width': width, **_observed_ops(events)}
+            for (scope, planes, width), events in sorted(shapes.items(), key=lambda item: (
+                item[0][0], item[0][1] or 0, item[0][2] or 0))
+        ],
+        'top_device_ops': [{'name': name, 'count': hits[name], 'clipped_event_sum_seconds': ps / 1e12}
+                           for name, ps in operation_time.most_common(8)],
+    }
+
+
+def summarize_candidate_xplane(path, *, first, stop, trace_start, total_windows, expected_ranks):
+    """Report verified device module coverage independently of the host manifest."""
+    if not (trace_start == max(0, first - 1) <= first < stop <= total_windows and expected_ranks > 0):
+        raise ValueError('invalid candidate capture bounds')
+    path = Path(path)
+    rows, errors, seen = {}, {}, set()
+    with path.open('rb') as stream:
+        size = stream.seek(0, 2)
+        try:
+            with mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+                for field, plane in _fields(data, (0, size)):
+                    if field != 1:
+                        continue
+                    name = next((_text(data, extent) for tag, extent in _fields(data, plane) if tag == 2), '')
+                    match = _TPU.fullmatch(name)
+                    if not match:
+                        continue
+                    rank = int(match[1])
+                    if rank in seen:
+                        errors[name] = 'duplicate TPU plane'
+                        continue
+                    seen.add(rank)
+                    try:
+                        rows[rank] = _device_profile(data, plane, stop - first, first - trace_start,
+                                                     int(stop < total_windows))
+                    except (TypeError, ValueError) as error:
+                        errors[name] = str(error)
+        except (OSError, TypeError, ValueError) as error:
+            errors['input'] = str(error)
+    expected = set(range(expected_ranks))
+    if seen != expected:
+        errors['ranks'] = f'expected {sorted(expected)}, found {sorted(seen)}'
+    return {
+        'trace': path.name,
+        'trace_bytes': size,
+        'requested_window_range': [first, stop],
+        'trace_start_window': trace_start,
+        'expected_ranks': expected_ranks,
+        'device_coverage_verified': not errors and set(rows) == expected,
+        'device_ranks': rows,
+        'coverage_errors': errors,
+        'scope': ('Native device timelines for sampled XLA modules and clipped operations. Module unions may include '
+                  'device-side waits. Top operation event sums may overlap. Host events are excluded. Consumer '
+                  'operation unions use executed XLA Ops events with recognized metadata. Unlisted operations or '
+                  'null comparator shapes indicate absent evidence. Counts are events, not full sort networks.'),
+    }
