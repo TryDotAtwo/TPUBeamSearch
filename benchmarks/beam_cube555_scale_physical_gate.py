@@ -8,6 +8,7 @@ import json
 from math import ceil, isfinite
 import os
 from pathlib import Path
+import re
 import signal
 from statistics import median
 import subprocess
@@ -355,6 +356,62 @@ def save_report(report, target):
     temporary = target.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
     temporary.replace(target)
+
+
+def _export_scale_artifacts(args, target):
+    """Export existing results/cache after numerical timing; never run TPU work."""
+    started = perf_counter()
+    run_dir = args.output.resolve()
+    result = {
+        "status": "failed", "run_directory": str(run_dir),
+        "timeout_seconds": args.artifact_export_timeout_seconds,
+        "scope": "terminal reports, native profiles and trusted persistent JAX entries; excludes history, frontier and weights",
+        "cache_scope": "experimental snapshot; fresh-process hits and portability are unverified",
+    }
+    try:
+        directory = Path(mkdtemp(prefix="artifact-export-", dir=run_dir))
+        archive = directory / "scale-artifacts.tar"
+        destination = args.artifact_gcs_prefix.rstrip("/") + "/" + directory.name + "/"
+        result.update(archive=str(archive), uri=destination + archive.name,
+                      log=str(directory / "export.log"))
+        outputs = {target.resolve(), *run_dir.rglob(_SCALE_REPORT),
+                   *run_dir.glob("candidate_xplane_details.json")}
+        native = list(run_dir.rglob("*.xplane.pb"))
+        outputs.update(native)
+        outputs.update(path.with_suffix(".summary.json") for path in native)
+        outputs = sorted(path for path in outputs if path.is_file() and not path.is_symlink()
+                         and path.resolve().is_relative_to(run_dir))
+        cache_setting = os.environ.get("JAX_COMPILATION_CACHE_DIR")
+        cache_dir = Path(cache_setting).expanduser().resolve() if cache_setting else None
+        cache_files = sorted(path for path in cache_dir.glob("*-cache")
+                             if path.is_file() and not path.is_symlink()
+                             and re.fullmatch(r"[A-Za-z0-9_.$-]+-[0-9a-f]{64}-cache", path.name)) if cache_dir else []
+        result.update(output_files=len(outputs), native_profile_files=sum(path in outputs for path in native),
+                      cache_directory=str(cache_dir) if cache_dir else None, cache_files=len(cache_files),
+                      cache_bytes=sum(path.stat().st_size for path in cache_files))
+        output_list = directory / "outputs.list"
+        output_list.write_bytes(b"".join(path.relative_to(run_dir).as_posix().encode() + b"\0"
+                                         for path in outputs))
+        commands = [["tar", "-cf", str(archive), "-C", str(run_dir), "--null", "-T", str(output_list)]]
+        if cache_files:
+            cache_list = directory / "cache.list"
+            cache_list.write_bytes(b"".join(path.relative_to(cache_dir.parent).as_posix().encode() + b"\0"
+                                            for path in cache_files))
+            commands.append(["tar", "-rf", str(archive), "-C", str(cache_dir.parent),
+                             "--null", "-T", str(cache_list)])
+        commands.append(["gcloud", "--quiet", "storage", "cp", str(archive), destination])
+        with (directory / "export.log").open("w", encoding="utf-8") as log:
+            for command in commands:
+                remaining = args.artifact_export_timeout_seconds - (perf_counter() - started)
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, args.artifact_export_timeout_seconds)
+                subprocess.run(command, check=True, timeout=remaining, stdout=log, stderr=subprocess.STDOUT)
+        result.update(status="uploaded", archive_bytes=archive.stat().st_size)
+    except Exception as exc:
+        result.update(status="timeout" if isinstance(exc, subprocess.TimeoutExpired) else "failed",
+                      failure_kind=type(exc).__name__, error_message=str(exc))
+    result["seconds"] = perf_counter() - started
+    return result
 
 
 def _ordinary_published_layer(sample, beam):
@@ -1239,6 +1296,10 @@ def main(argv=None):
     parser.add_argument("--history-directory", type=Path,
                         help="retain accepted history in unique file-backed storage beneath this directory")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--artifact-gcs-prefix",
+                        help="after numerical timing, export reports/native profiles and the configured trusted JAX cache to gs://bucket/prefix")
+    parser.add_argument("--artifact-export-timeout-seconds", type=positive_int, default=180,
+                        help="combined packing/upload timeout; delivery failure does not change the search verdict")
     parser.add_argument("--chips", type=positive_int, default=8)
     parser.add_argument("--beam", type=lambda value: "max" if value == "max" else positive_int(value),
                         default=8_388_608, help="numeric width or max to measure working capacity")
@@ -1274,6 +1335,8 @@ def main(argv=None):
     parser.add_argument("--verify-paged-rollback", action="store_true",
                         help="on Cube555 row 40, reject a completed donated depth and verify recovery/retry")
     args = parser.parse_args(argv)
+    if args.artifact_gcs_prefix and not re.fullmatch(r"gs://[^/?#\s]+(?:/[^?#]*)?", args.artifact_gcs_prefix):
+        parser.error("--artifact-gcs-prefix must be a gs://bucket/prefix URI")
     if args.scramble_seed < 0:
         parser.error("--scramble-seed must be nonnegative")
     if args.s3_peer_batch_size is not None and args.s3_peer_batch_size >= args.chips:
@@ -1339,7 +1402,16 @@ def main(argv=None):
         if capacity:
             report["verified_working_beam_width"] = None
     save_report(report, target)
-    print(json.dumps({"status": report["status"], "report": str(target)}), flush=True)
+    if args.artifact_gcs_prefix and not args._capacity_probe:
+        report["artifact_export"] = _export_scale_artifacts(args, target)
+        try:
+            save_report(report, target)
+        except OSError as exc:
+            # The pre-export terminal report remains valid if a full disk prevents this annotation.
+            report["artifact_export"]["report_write_error"] = str(exc)
+    print(json.dumps({"status": report["status"], "report": str(target),
+                      "run_directory": str(args.output.resolve()),
+                      **({"artifact_export": report["artifact_export"]} if "artifact_export" in report else {})}), flush=True)
     return 0 if report["status"] == "passed" else 1
 
 

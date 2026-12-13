@@ -126,6 +126,88 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(monkeypatch,
     assert profile['seconds'] == expected
 
 
+@pytest.mark.parametrize("mode", ["uploaded", "failed", "timeout", "numeric_failure", "unset"])
+def test_scale_cli_exports_terminal_artifacts(tmp_path, monkeypatch, capsys, mode):
+    import subprocess
+    import tarfile
+    from benchmarks import beam_cube555_scale_physical_gate as scale
+
+    output = tmp_path / "o"
+    cache = tmp_path / "c"
+    cache.mkdir()
+    entry = cache / ("jit_call_owned-" + "a" * 64 + "-cache")
+    entry.write_bytes(b"trusted executable")
+    (cache / "credentials.json").write_text("not a JAX cache entry")
+    monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(cache))
+    clock = [0.0]
+    monkeypatch.setattr(scale, "perf_counter", lambda: clock[0])
+
+    def search(args, report, target, started):
+        report["stage"] = "full_layer"
+        profile = output / "candidate-xplane" / "sample"
+        profile.mkdir(parents=True)
+        (profile / "device.xplane.pb").write_bytes(b"raw profile")
+        (profile / "device.xplane.summary.json").write_text('{"device_coverage_verified":true}')
+        (output / "history").mkdir()
+        (output / "history" / "depth.bin").write_bytes(b"private retained history")
+        (output / "model.pt").write_bytes(b"model weights")
+        clock[0] = 7.0
+        if mode == "numeric_failure":
+            raise ValueError("original numerical failure")
+        report.update(status="passed", stage="complete")
+
+    monkeypatch.setattr(scale, "run_scale", search)
+    real_run = subprocess.run
+    commands = []
+
+    def transport(command, **kwargs):
+        commands.append(command)
+        if command[0] == "tar":
+            return real_run(command, **kwargs)
+        assert command[:4] == ["gcloud", "--quiet", "storage", "cp"]
+        assert command[-1].startswith("gs://existing-bucket/scale/artifact-export-")
+        assert 0 < kwargs["timeout"] <= 180
+        terminal = json.loads((output / scale._SCALE_REPORT).read_text())
+        assert terminal["wall_seconds"] == 7.0
+        assert terminal["status"] == ("failed" if mode == "numeric_failure" else "passed")
+        with tarfile.open(command[-2]) as archive:
+            names = archive.getnames()
+            assert sorted(names) == sorted([
+                scale._SCALE_REPORT, "candidate-xplane/sample/device.xplane.pb",
+                "candidate-xplane/sample/device.xplane.summary.json", "c/" + entry.name])
+            assert archive.extractfile("c/" + entry.name).read() == entry.read_bytes()
+        # Delivery time must not turn a successful timed search into deadline_exceeded.
+        clock[0] += 100
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if mode in ("failed", "numeric_failure"):
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(scale.subprocess, "run", transport)
+    argv = ["--dataset", "fixture", "--artgor-source", "fixture", "--output", str(output),
+            "--deadline-seconds", "20"]
+    if mode != "unset":
+        argv += ["--artifact-gcs-prefix", "gs://existing-bucket/scale"]
+    assert scale.main(argv) == (1 if mode == "numeric_failure" else 0)
+    report = json.loads((output / scale._SCALE_REPORT).read_text())
+    assert report["wall_seconds"] == 7.0
+    assert report["status"] == ("failed" if mode == "numeric_failure" else "passed")
+    if mode == "unset":
+        assert commands == [] and "artifact_export" not in report
+    else:
+        assert [command[0] for command in commands] == ["tar", "tar", "gcloud"]
+        export = report["artifact_export"]
+        assert export["status"] == ("failed" if mode == "numeric_failure" else mode)
+        assert export["cache_files"] == 1 and export["cache_bytes"] == len(entry.read_bytes())
+        assert export["native_profile_files"] == 1 and export["seconds"] == 100
+        assert export["run_directory"] == str(output.resolve())
+    if mode == "numeric_failure":
+        assert report["error_message"] == "original numerical failure"
+        assert report["failure_kind"] == "ValueError"
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["run_directory"] == str(output.resolve())
+
+
 def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
     from benchmarks import beam_cube555_scale_physical_gate as scale
 

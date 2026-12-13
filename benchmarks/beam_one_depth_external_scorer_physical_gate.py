@@ -130,7 +130,7 @@ def _hash_shard(hash_words):
     return mixed % donor_gate.SHARD_COUNT
 
 
-def _cpu_deduplicate_final_records(candidates):
+def _cpu_deduplicate_final_records(candidates, *, rank_count=donor_gate.RANKS):
     """Mirror final A/B winner choice by owner, shard, and Hash128."""
     by_owner_shard = {}
     for owner, owner_records in enumerate(candidates):
@@ -140,7 +140,7 @@ def _cpu_deduplicate_final_records(candidates):
             parent_index = record[4] | (record[5] << 32)
             score_key, route = record[6], record[7]
             route_owner = (route >> 8) & 0xff
-            if route_owner != owner or route_owner != donor_gate._owner(hash_words):
+            if route_owner != owner or route_owner != donor_gate._owner(hash_words, rank_count):
                 raise AssertionError(f"CPU candidate owner mismatch: {record}")
             shard = _hash_shard(hash_words)
             key = (owner, shard, hash_words)
@@ -152,11 +152,11 @@ def _cpu_deduplicate_final_records(candidates):
     return by_owner_shard
 
 
-def _cpu_select_unique_final_records(candidates, *, expected_total):
+def _cpu_select_unique_final_records(candidates, *, expected_total, rank_count=donor_gate.RANKS):
     """Mirror final A/B dedup, CUDA Hash128 order, threshold cap, and routing."""
     if type(expected_total) is not int or expected_total < 1:
         raise ValueError("expected_total must be a positive integer")
-    by_owner_shard = _cpu_deduplicate_final_records(candidates)
+    by_owner_shard = _cpu_deduplicate_final_records(candidates, rank_count=rank_count)
 
     unique = [value[1][0] for value in by_owner_shard.values()]
     scores = sorted(record[6] for record in unique)
@@ -165,13 +165,13 @@ def _cpu_select_unique_final_records(candidates, *, expected_total):
             f"CPU final set has {len(scores)} unique records, "
             f"less than requested {expected_total}")
     threshold = scores[expected_total - 1]
-    less_by_rank = [0] * donor_gate.RANKS
-    equal_by_rank = [0] * donor_gate.RANKS
+    less_by_rank = [0] * rank_count
+    equal_by_rank = [0] * rank_count
     less, equal = [], []
     by_owner_shard_group = {}
     for (owner, shard, _), (_, candidate) in by_owner_shard.items():
         by_owner_shard_group.setdefault((owner, shard), []).append(candidate)
-    for owner in range(donor_gate.RANKS):
+    for owner in range(rank_count):
         for shard in range(donor_gate.SHARD_COUNT):
             group = by_owner_shard_group.get((owner, shard), [])
             # CUDA Stream4 emits each clean survivor shard in Hash128 order;
@@ -194,14 +194,14 @@ def _cpu_select_unique_final_records(candidates, *, expected_total):
             f"less/equal={len(less)}/{len(equal)}")
     selected = less + equal[:expected_total - len(less)]
     boundaries = [
-        (rank * expected_total + donor_gate.RANKS - 1) // donor_gate.RANKS
-        for rank in range(donor_gate.RANKS + 1)
+        (rank * expected_total + rank_count - 1) // rank_count
+        for rank in range(rank_count + 1)
     ]
-    by_destination = [[] for _ in range(donor_gate.RANKS)]
+    by_destination = [[] for _ in range(rank_count)]
     cross_owner_routes = 0
     for ordinal, (record, _) in enumerate(selected):
         destination = next(
-            rank for rank in range(donor_gate.RANKS)
+            rank for rank in range(rank_count)
             if boundaries[rank] <= ordinal < boundaries[rank + 1])
         if ((record[7] >> 8) & 0xff) != destination:
             cross_owner_routes += 1

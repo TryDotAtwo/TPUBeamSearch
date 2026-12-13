@@ -151,7 +151,7 @@ def make_ring_score_table(*, rank_count, parents_per_ring, move_count,
     return table
 
 
-def cpu_multi_ring_source_oracle(candidate_records):
+def cpu_multi_ring_source_oracle(candidate_records, *, rank_count=donor_gate.RANKS):
     """Apply S3 source-ring dedup per epoch, then preserve survivors for A/B."""
     if not candidate_records:
         raise ValueError("multi-ring oracle requires at least one candidate")
@@ -165,13 +165,13 @@ def cpu_multi_ring_source_oracle(candidate_records):
     if epochs != list(range(epochs[-1] + 1)):
         raise ValueError("candidate ring epochs must be contiguous from zero")
 
-    records_by_owner = [[] for _ in range(donor_gate.RANKS)]
+    records_by_owner = [[] for _ in range(rank_count)]
     winners = []
     cross_source_duplicates = 0
     source_hash_epochs = Counter()
     per_epoch = []
     for epoch in epochs:
-        oracle = _cpu_source_ring_oracle(by_epoch[epoch])
+        oracle = _cpu_source_ring_oracle(by_epoch[epoch], rank_count=rank_count)
         epoch_winners = oracle["source_ring_winners"]
         for item in epoch_winners:
             winner = dict(item)

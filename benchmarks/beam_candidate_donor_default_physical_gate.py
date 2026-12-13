@@ -105,14 +105,14 @@ def _mix64(value):
     return value ^ (value >> 31)
 
 
-def _owner(hash_words):
+def _owner(hash_words, rank_count=RANKS):
     mask = (1 << 64) - 1
     lo = int(hash_words[0]) | (int(hash_words[1]) << 32)
     hi = int(hash_words[2]) | (int(hash_words[3]) << 32)
     rotated_hi = ((hi & 0xffffffff) << 32) | (hi >> 32)
     added = (hi + 0x9e3779b97f4a7c15) & mask
     mixed = _mix64(lo ^ rotated_hi ^ 0x243f6a8885a308d3 ^ _mix64(added))
-    return mixed % RANKS
+    return mixed % rank_count
 
 
 def _hash_state(state, zobrist):

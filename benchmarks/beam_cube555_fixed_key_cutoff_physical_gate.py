@@ -81,7 +81,7 @@ def _producer_has_error(control):
     return bool(np.any(control[..., 0, 0] != 0))
 
 
-def _cpu_source_ring_oracle(records):
+def _cpu_source_ring_oracle(records, *, rank_count=donor_gate.RANKS):
     """Resolve same-source S3 winners, then build destination A/B inputs.
 
     The producer payload is the stable candidate ID.  S3 retains the lowest
@@ -100,7 +100,7 @@ def _cpu_source_ring_oracle(records):
             "score_key": int(item["score_key"]),
         }
         if (len(record["hash128"]) != 4
-                or not 0 <= record["source_rank"] < donor_gate.RANKS
+                or not 0 <= record["source_rank"] < rank_count
                 or not 0 <= record["move"] < donor_gate.MOVE_COUNT
                 or record["parent_idx"] < 0 or record["candidate_id"] < 0
                 or not 0 <= record["score_key"] <= 0xFFFFFFFF):
@@ -115,10 +115,10 @@ def _cpu_source_ring_oracle(records):
     winners.sort(key=lambda item: (
         item["source_rank"], item["candidate_id"], item["hash128"]))
     sources_by_hash = {}
-    records_by_owner = [[] for _ in range(donor_gate.RANKS)]
+    records_by_owner = [[] for _ in range(rank_count)]
     for item in winners:
         hash_words = item["hash128"]
-        owner = int(donor_gate._owner(hash_words))
+        owner = int(donor_gate._owner(hash_words, rank_count))
         sources_by_hash.setdefault(hash_words, set()).add(item["source_rank"])
         route = ((item["source_rank"] << 16) | (owner << 8) | item["move"])
         parent_index = item["parent_idx"]
