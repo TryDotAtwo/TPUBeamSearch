@@ -11108,3 +11108,75 @@ claimed. Small reports were exported to the existing private GCS bucket
 under `tpubeamsearch/s4-tile-direct-20261213/small-reports.tar.gz` and
 recovered locally. The controller confirmed the owned queue and VM both
 `NOT_FOUND` at 2026-12-13 11:56:54.538 UTC.
+
+## 2026-12-13 — corrected T512 ordinary S4 accepted locally on eight TPUs
+
+The correction keeps the T128 gather unchanged, uses independent 128-column
+lane gathers for low XOR strides in wider tiles, and statically permutes
+128-column blocks for higher strides. The previous Mosaic 7-by-512 gather
+failure no longer occurs. On the same production single-sibling prepare
+fixture (capacity 1,048,576, dirty 918,528, no clean prefix), both versions
+returned the exact complete eight-word records, compact histogram and counts
+against the independent CPU oracle on every rank: 861,183 winners per rank.
+
+| Seven-word ordinary S4 tile | Warm median ms | p10–p90 ms | Lower / backend compile seconds |
+| --- | ---: | --- | --- |
+| T128 control | 140.735566 | 140.640308–140.780548 | 11.041 / 37.180 |
+| Corrected T512 | 56.030502 | 56.003405–56.060109 | 10.113 / 37.821 |
+
+This is a 2.51177-fold operation speedup. Both compiled temporary estimates
+are 1,077,096,448 bytes, with no aliases. The cumulative allocator peak is
+151,443,968 / 152,543,232 bytes in this isolated scope; it is not the memory
+peak of a full search. JAX/jaxlib 0.10.2, libtpu 0.0.42.1, eight physical
+v5e chips. The full ordinary K470,253,568 integration on the same VM is
+still running; production defaults remain T128/seven words until that
+result is accepted. Six-word reconstruction remains disabled.
+
+Receipt: `.tmp/v5e8-working-max-20261213/s64-s4-tile-static/results/probe/s4_ordinary_wide.json`.
+Frozen source: `0305dfa21603d4cb5e6e2555ebc21ce17bc4a7a90c54557a02059d764b4cefda`.
+Bundle: `7cf1131886c5d05f1e93b4206f78b5301fe5f97d0e17c45cc6b5563cc3da4783`.
+The small receipt was exported before the full run and recovered locally.
+
+## 2026-12-13 — corrected T512 full ordinary depth accepted
+
+The subsequent ordinary public search completed depth 8 with exactly
+470,253,568 input and output states on eight v5e chips. The untraced,
+compile-free full depth took **682.14949424 seconds**, including ready
+frontier and history. All 32 pool slots were Free. The sampled eight-link
+backpointer replay matched all 150 logical state bytes; this is a sampled
+frontier audit, not a goal hit or a complete audit of 470 million states.
+The maximum reported JAX allocator high-water was 14,638,934,528 bytes.
+
+The first depth took 637.479 seconds including cold work. Backend compile
+duration events over the whole run total 438.627 seconds; this does not
+attribute the complete first-depth delay to any single program.
+
+Receipt: `.tmp/v5e8-working-max-20261213/s64-s4-tile-static/results/beam_cube555_scale_physical_gate.json`.
+The frozen source and bundle are the same as the preceding T512 table.
+The report and 121 cache files were saved to the private GCS export
+`tpubeamsearch/s4-tile-static-20261213/artifact-export-olddh3_p/scale-artifacts.tar`
+before the worker exited successfully. This cache snapshot has no
+fresh-process portability claim.
+
+The prior clean 811.893849-second reference is depth **9**, whereas the new
+682.149494-second result is depth **8**, on different leases. Their ratio
+is contextual and is not a matched-input full-layer A/B. The paired S4
+2.51177-fold operation speedup above does use identical inputs and hardware.
+The new profile projects about 20.09 hours for the recorded 111-depth
+scenario and therefore does not meet the 11.5-hour target at this width.
+
+After this full-depth acceptance, ordinary packed S4 now defaults to T512
+for bank capacity at least 1,048,576. Smaller profiles retain T128, and
+six-word reconstruction remains disabled. Separately, the already measured
+live-tile response exchange is wired into the ordinary paged response
+caller. Raw request-metadata exchange is unchanged. The existing packed96
+paged-delivery integration passed (1 test, 20.26 seconds), including exact
+frontier/history and late failure. The full-depth receipt above predates
+this response wiring and is not a measurement of the combined source.
+
+The corrected two-rank fixture preflight now passes flattened Zobrist words
+only at the production hash-call boundary. Its physical retry and the new
+T512 notebook prewarm/fresh-process check were prepared but not launched
+before the lease expired. They remain pending. At 2026-12-13 13:54 UTC the
+provider reported the VM NOT_FOUND and its queue SUSPENDED; the remaining
+queue was deleted and its subsequent describe returned NOT_FOUND.

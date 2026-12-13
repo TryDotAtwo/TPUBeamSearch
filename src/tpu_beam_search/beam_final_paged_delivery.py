@@ -161,7 +161,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         deficit = plan.local_count < quota
         chunk, epoch_schedule, request_call = delivery_calls(prepared)
         respond = make_final_response_chunk_call(mesh, wire_width=128,
-            chunk_width=chunk, interpret=interpret)
+            chunk_width=chunk, variable_tiles=True, interpret=interpret)
         common_outgoing = agree(plan.outgoing != 0)
         request_intervals = prepared[5] if include_balance_intervals else prepared[1]
         n, error = epoch_schedule(request_intervals, prepared[3], prepared[4])
