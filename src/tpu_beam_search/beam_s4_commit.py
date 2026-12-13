@@ -13,8 +13,11 @@ from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty
 
 def s4_sort_widths(capacity):
     span_base = min(capacity, 32768)
+    # Keep the accepted 1M body available when a larger bank has only a
+    # bounded live prefix. Existing <=1M width lists remain unchanged.
+    wider = tuple(1 << exponent for exponent in range(20, capacity.bit_length() - 1))
     return tuple(dict.fromkeys((*(max(128, span_base // divisor)
-                                  for divisor in (32, 8, 4, 2, 1)), capacity)))
+                                  for divisor in (32, 8, 4, 2, 1)), *wider, capacity)))
 
 
 def s4_batch_merge_widths(capacity):
@@ -26,7 +29,8 @@ def s4_batch_merge_widths(capacity):
 def switch_s4_sort_width(capacity, count, branch_for_width, *args):
     """Run the smallest static S4 sort shape that covers the live prefix."""
     widths = s4_sort_widths(capacity)
-    dirty_widths = widths[:1] + widths[:-1]
+    # Added resident spans must not become equally large dirty-sort slabs.
+    dirty_widths = tuple(min(width, 32768) for width in widths[:1] + widths[:-1])
     branch = jnp.sum(count[0] > jnp.asarray(widths[:-1], jnp.uint32), dtype=jnp.int32)
     branches = tuple(branch_for_width(width, dirty_width)
                      for width, dirty_width in zip(widths, dirty_widths, strict=True))

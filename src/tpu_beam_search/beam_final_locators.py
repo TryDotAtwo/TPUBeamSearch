@@ -53,6 +53,8 @@ def compact_final_locators(a, b, controls, rejected, cutoff, *, bins, preserve_p
     and sentinel-marked duplicate holes remain within that extent.
     """
     shards, _, capacity = a.shape
+    if 2 * shards * capacity > _ADDRESS_BIT:
+        raise ValueError('compact locator addresses exceed signed32')
     width = ((bins + 127) // 128) * 128
     neutral = jnp.full((2, capacity), _SENTINEL, jnp.uint32)
     initial_histogram = jnp.zeros((width,), jnp.uint32)

@@ -19,6 +19,7 @@ import zipfile
 CACHE_NAME = "tpubeamsearch-xla-cache.tar.gz"
 NOTEBOOK_NAME = "cube555_tpu_beam_q.ipynb"
 CACHE_KEY = re.compile(r"[A-Za-z0-9_.$-]+-[0-9a-f]{64}")
+AOT_FILE = re.compile(r"consumer-block-owned-w[1-9][0-9]*\.pkl")
 
 
 def package_source_inputs(destination, *, source_tree, loader_inputs):
@@ -70,7 +71,8 @@ def run_notebook(notebook_path):
             print(f"Cell {index} finished in {perf_counter() - started:.3f} s", flush=True)
 
 
-def execute_phase(script, notebook_path, work, env, *, archive=None, existing_cache=None):
+def execute_phase(script, notebook_path, work, env, *, archive=None, existing_cache=None,
+                  owned_aot_directory=None, owned_aot_write=False):
     work.mkdir()
     env = {
         **env,
@@ -79,6 +81,8 @@ def execute_phase(script, notebook_path, work, env, *, archive=None, existing_ca
         "TPUBS_REQUIRE_PRECOMPILED": "0" if archive is None else "1",
         "TPUBS_CACHE_TAR": "" if archive is None else str(archive),
         "TPUBS_CACHE_SHA256": "",
+        "TPUBS_OWNED_AOT_DIRECTORY": "" if owned_aot_directory is None else str(owned_aot_directory),
+        "TPUBS_OWNED_AOT_WRITE": "1" if owned_aot_write else "0",
     }
     if existing_cache is not None:
         env["JAX_COMPILATION_CACHE_DIR"] = str(existing_cache.resolve(strict=True))
@@ -97,6 +101,19 @@ def execute_phase(script, notebook_path, work, env, *, archive=None, existing_ca
     return report, perf_counter() - started
 
 
+def owned_aot_artifact(report, *, statuses):
+    """Check the actual optional consumer outcome, separately from JIT keys."""
+    aot = report["cache"].get("owned_aot", {})
+    if not aot.get("enabled") or aot.get("status") not in statuses:
+        raise ValueError(f"Owned consumer AOT was not {', '.join(statuses)}: {aot}")
+    files = aot.get("files", [])
+    if (not files or len(files) != len(set(files))
+            or not all(isinstance(name, str) and AOT_FILE.fullmatch(name) for name in files)
+            or not re.fullmatch(r"[0-9a-f]{64}", aot.get("profile_key", ""))):
+        raise ValueError("The owned consumer AOT result has invalid artifact names or profile.")
+    return aot
+
+
 def write_archive(archive, report):
     cache = report["cache"]
     cache_dir = Path(cache["directory"])
@@ -105,6 +122,11 @@ def write_archive(archive, report):
         raise ValueError("The notebook did not produce valid persistent executable keys.")
     manifest = {"format": 1, "profile": cache["profile"], "keys": keys,
                 "geometry": report["geometry"]}
+    aot = None
+    if cache["profile"].get("owned_aot", False):
+        aot = owned_aot_artifact(report, statuses=("loaded", "written"))
+        manifest["owned_aot"] = {
+            "files": [f"owned-aot/{aot['profile_key']}/{name}" for name in aot["files"]]}
     payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     with tarfile.open(archive, "w:gz", compresslevel=1) as bundle:
         info = tarfile.TarInfo("cache-profile.json")
@@ -113,6 +135,12 @@ def write_archive(archive, report):
         for key in keys:
             filename = f"{key}-cache"
             bundle.add(cache_dir / filename, arcname=filename, recursive=False)
+        if aot is not None:
+            for name, member in zip(aot["files"], manifest["owned_aot"]["files"], strict=True):
+                path = Path(aot["directory"]) / name
+                if not path.is_file() or path.is_symlink():
+                    raise ValueError(f"The owned consumer AOT file is not a regular file: {path}")
+                bundle.add(path, arcname=member, recursive=False)
 
 
 def verify_seed_replay(required_keys, cache):
@@ -148,13 +176,39 @@ def build_and_verify(args):
     # The verification process must start from an empty writable directory and
     # obtain every hit from the exported seed, even if the VM has older caches.
     env.pop("JAX_COMPILATION_CACHE_DIR", None)
+    aot_build = None
+    aot_directory = None
+    seed_stages = []
+    if getattr(args, "owned_aot", False):
+        env["TPUBS_OWNED_AOT"] = "1"
+        aot_build, seconds = execute_phase(
+            script, notebook_path, run_dir / "aot-export", env,
+            existing_cache=args.existing_cache, owned_aot_write=True)
+        aot = owned_aot_artifact(aot_build, statuses=("written", "loaded"))
+        aot_directory = Path(aot["directory"])
+        seed_stages.append({"mode": "owned_aot_export", "process_seconds": seconds,
+                            "search_seconds": aot_build["elapsed_s_including_first_compile"],
+                            "owned_aot_status": aot["status"]})
+    else:
+        env["TPUBS_OWNED_AOT"] = "0"
     prewarm, build = execute_phase(
-        script, notebook_path, run_dir / "prewarm", env, existing_cache=args.existing_cache)
+        script, notebook_path, run_dir / "prewarm", env,
+        existing_cache=args.existing_cache if aot_build is None else None,
+        owned_aot_directory=aot_directory)
+    if aot_build is not None:
+        owned_aot_artifact(prewarm, statuses=("loaded",))
+        seed_stages.append({"mode": "backend_seed_with_owned_aot", "process_seconds": build,
+                            "search_seconds": prewarm["elapsed_s_including_first_compile"]})
+        match = ("status", "published_counts", "geometry", "exactly_replayed_paths")
+        if any(aot_build[field] != prewarm[field] for field in match):
+            raise ValueError(f"AOT-loaded seed differs from the original public search. See {run_dir}.")
     required_keys = set(prewarm["cache"]["keys"])
     candidate = run_dir / CACHE_NAME
     write_archive(candidate, prewarm)
     warm, load = execute_phase(script, notebook_path, run_dir / "warm", env,
                                archive=candidate)
+    if aot_build is not None:
+        owned_aot_artifact(warm, statuses=("loaded",))
     match_fields = ("status", "published_counts", "geometry", "exactly_replayed_paths")
     if any(prewarm[field] != warm[field] for field in match_fields):
         raise ValueError(f"Prewarmed search result differs from its cold run. See {run_dir}.")
@@ -175,6 +229,9 @@ def build_and_verify(args):
         "build_search_seconds": prewarm["elapsed_s_including_first_compile"],
         "warm_search_seconds": warm["elapsed_s_including_first_compile"],
         "outputs": str(run_dir),
+        "owned_aot": {"enabled": aot_build is not None,
+                      "warm_status": warm["cache"].get("owned_aot", {}).get("status")},
+        "seed_stages": seed_stages,
     }
     report_path = output / "cache-verification.json"
     report_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
@@ -199,6 +256,8 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--existing-cache", type=Path,
                         help="reuse an existing JAX cache during build; verification uses only the exported seed")
+    parser.add_argument("--owned-aot", action="store_true",
+                        help="also export the trusted owned consumer and verify fresh AOT loading; experimental")
     args = parser.parse_args()
     if args.package_source is not None:
         package_source_inputs(args.package_source, source_tree=args.source_tree,

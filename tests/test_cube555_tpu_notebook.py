@@ -59,7 +59,7 @@ def _legacy_archive(path, profile):
     # Format 1 predates both new execution options. The executable itself is a
     # placeholder: these tests exercise matching/dispatch, never XLA loading.
     profile = {key: value for key, value in profile.items()
-               if key not in ('s3_peer_batch_size', 'packed_frontier_moves')}
+               if key not in ('s3_peer_batch_size', 'packed_frontier_moves', 'owned_aot')}
     key = 'jit_test-' + 'a' * 64
     payload = json.dumps({'format': 1, 'profile': profile, 'keys': [key]}).encode()
     with tarfile.open(path, 'w:gz') as archive:
@@ -135,6 +135,70 @@ def test_notebook_rejects_packed_moves_without_packed_arena(monkeypatch, tmp_pat
         _configure(monkeypatch, tmp_path, PACKED_FRONTIER_MOVES=1, REUSE_FRONTIER=0)
 
 
+def test_notebook_wraps_public_preparation_with_exact_optional_aot_profile(monkeypatch, tmp_path):
+    import tpu_beam_search
+    from tpu_beam_search.beam_owned_aot import _active_cache
+
+    namespace = _configure(monkeypatch, tmp_path, OWNED_AOT=1, OWNED_AOT_WRITE=1,
+                           PARENTS=256, RINGS=16, SHARDS=32, FINAL_CHUNK=4096,
+                           S3_PEER_BATCH_SIZE=4, PACKED_FRONTIER_MOVES=1, REUSE_FRONTIER=1)
+    namespace['cache_profile']['source_sha256'] = 'a' * 64
+    namespace['jax'].tree = SimpleNamespace(leaves=lambda _: [])
+
+    class Prepared(Exception):
+        pass
+
+    def prepare(*args, **kwargs):
+        directory, profile, write = _active_cache.get()
+        assert write is True
+        assert directory.parent == namespace['cache_dir'] / 'owned-aot'
+        assert len(directory.name) == 64
+        assert profile['source_sha256'] == 'a' * 64
+        assert profile['geometry']['parents_per_slot'] == kwargs['parents_per_slot'] == 256
+        assert profile['geometry']['shard_count'] == kwargs['shard_count'] == 32
+        assert profile['geometry']['rings_per_consume'] == kwargs['rings_per_consume'] == 16
+        assert profile['public_prepare'] == {key: value for key, value in kwargs.items() if key != 'mesh'}
+        assert profile['consumer_static_config']['period'] == 64
+        assert kwargs['score_scale'] == 1024 and kwargs['score_max_q'] == 300.0
+        assert kwargs['sparse_s2'] and kwargs['stop_on_found']
+        assert kwargs['s3_peer_batch_size'] == 4 and kwargs['packed_frontier_moves']
+        raise Prepared
+
+    monkeypatch.setattr(tpu_beam_search, 'prepare_permutation_search', prepare)
+    monkeypatch.setitem(sys.modules, 'benchmarks.beam_cube555_model_search_physical_gate', SimpleNamespace(
+        _prepare_cube555_scorer=lambda *_, **__: (None, ()),
+        load_competition_task=lambda *_, **__: None))
+    monkeypatch.setitem(sys.modules, 'benchmarks.layernorm_quality', SimpleNamespace(
+        load_puzzle=lambda *_, **__: SimpleNamespace(moves=None, solved=None)))
+    namespace.update(payload=tmp_path, artgor=tmp_path, mesh=None, hashlib=hashlib,
+                     NamedSharding=lambda *_: None, P=lambda: None)
+    with pytest.raises(Prepared):
+        exec(compile(CELLS['cube555-4'], 'notebook-search-aot', 'exec'), namespace)
+    assert _active_cache.get() is None
+
+
+def test_notebook_extracts_optional_aot_from_same_archive_and_preserves_legacy_optout(monkeypatch, tmp_path):
+    baseline = _configure(monkeypatch, tmp_path / 'base', OWNED_AOT=1)
+    key = 'jit_actual-' + 'a' * 64
+    member = 'owned-aot/' + 'b' * 64 + '/consumer-block-owned-w16.pkl'
+    manifest = dict(format=1, profile=baseline['cache_profile'], keys=[key],
+                    owned_aot={'files': [member]})
+    archive_path = tmp_path / 'aot-seed.tar.gz'
+    with tarfile.open(archive_path, 'w:gz') as archive:
+        for name, data in [('cache-profile.json', json.dumps(manifest).encode()),
+                           (key + '-cache', b'backend'), (member, b'trusted-aot')]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    seeded = _configure(monkeypatch, tmp_path / 'seeded', CACHE_TAR=archive_path)
+    assert seeded['OWNED_AOT'] is True
+    assert seeded['expected_cache_keys'] == {key}
+    assert (seeded['cache_dir'] / member).read_bytes() == b'trusted-aot'
+    optout = _configure(monkeypatch, tmp_path / 'optout', CACHE_TAR=archive_path, OWNED_AOT=0)
+    assert optout['cache_seed_state'] == 'profile_mismatch'
+    assert optout['OWNED_AOT'] is False
+
+
 @pytest.mark.parametrize(('strict', 'miss_kind', 'error'), [
     (True, 'seeded', 'seeded executable missed'),
     (False, 'seeded', None),
@@ -168,6 +232,7 @@ def test_notebook_result_guard_preserves_misses_and_unused_seed_scope(
         (namespace['cache_dir'] / (key + '-cache')).write_bytes(b'test')
     namespace.update(
         np=np, hashlib=hashlib, solutions=[], geometry={}, elapsed_s=0,
+        owned_aot_info={'enabled': False, 'status': 'disabled'},
         REQUIRE_PRECOMPILED=strict, cache_seed_state='loaded',
         devices=namespace['selected_devices'],
         task=SimpleNamespace(initial_state=np.array([0], dtype=np.uint8)),
@@ -217,3 +282,66 @@ def test_cache_harness_requires_exact_seed_replay(monkeypatch, tmp_path, hits, m
     else:
         cache_harness.build_and_verify(args)
         assert json.loads((args.output / 'cache-verification.json').read_text())['required_keys'] == 1
+
+
+@pytest.mark.parametrize('warm_status', ['loaded', 'jit_fallback_missing'])
+def test_cache_harness_seeds_actual_backend_programs_after_owned_aot_export(monkeypatch, tmp_path, warm_status):
+    if sys.platform == 'win32':
+        tmp_path = Path('\\\\?\\' + str(tmp_path))
+    key = 'jit_actual-' + 'a' * 64
+    skipped_owned_key = 'jit_call_owned-' + 'b' * 64
+    cache_dir = tmp_path / 'backend'
+    aot_dir = tmp_path / 'owned'
+    cache_dir.mkdir()
+    aot_dir.mkdir()
+    (cache_dir / (key + '-cache')).write_bytes(b'backend')
+    aot_name = 'consumer-block-owned-w16.pkl'
+    (aot_dir / aot_name).write_bytes(b'trusted-aot')
+    common = dict(status='stop', published_counts=[1], geometry={}, exactly_replayed_paths=[],
+                  elapsed_s_including_first_compile=0)
+    aot = dict(enabled=True, status='written', directory=str(aot_dir),
+               profile_key='c' * 64, files=[aot_name])
+    base_cache = dict(directory=str(cache_dir), profile={'owned_aot': True},
+                      keys=[key], owned_aot=dict(aot, status='loaded'))
+    export = dict(common, cache=dict(base_cache, keys=[key, skipped_owned_key], owned_aot=aot))
+    prewarm = dict(common, cache=dict(base_cache))
+    warm = dict(common, cache=dict(base_cache, seed_hits=[key], miss_keys=[],
+                                  owned_aot=dict(aot, status=warm_status)))
+    calls = []
+
+    def execute(script, notebook, work, env, **kwargs):
+        calls.append((work.name, env, kwargs))
+        assert env['TPUBS_OWNED_AOT'] == '1'
+        if work.name == 'aot-export':
+            assert kwargs['owned_aot_write'] is True
+            return export, 1
+        if work.name == 'prewarm':
+            assert kwargs['existing_cache'] is None
+            assert kwargs['owned_aot_directory'] == aot_dir
+            assert not kwargs.get('owned_aot_write', False)
+            return prewarm, 2
+        assert kwargs['archive'].is_file()
+        return warm, 3
+
+    monkeypatch.setattr(cache_harness, 'execute_phase', execute)
+    args = SimpleNamespace(output=tmp_path / 'output', notebook=NOTEBOOK,
+                           source_tar=tmp_path / 'source.tar.gz', artgor_source=tmp_path,
+                           dataset=tmp_path, existing_cache=None, owned_aot=True)
+    if warm_status != 'loaded':
+        with pytest.raises(ValueError, match='Owned consumer AOT was not loaded'):
+            cache_harness.build_and_verify(args)
+        assert not (args.output / 'cache-verification.json').exists()
+    else:
+        cache_harness.build_and_verify(args)
+        receipt = json.loads((args.output / 'cache-verification.json').read_text())
+        assert receipt['required_keys'] == 1
+        assert receipt['owned_aot'] == {'enabled': True, 'warm_status': 'loaded'}
+        assert [stage['mode'] for stage in receipt['seed_stages']] == [
+            'owned_aot_export', 'backend_seed_with_owned_aot']
+        with tarfile.open(args.output / cache_harness.CACHE_NAME) as archive:
+            manifest = json.load(archive.extractfile('cache-profile.json'))
+            assert manifest['keys'] == [key]  # The skipped backend lookup is not a cache hit.
+            assert manifest['owned_aot']['files'] == ['owned-aot/' + 'c' * 64 + '/' + aot_name]
+            assert skipped_owned_key + '-cache' not in archive.getnames()
+            assert archive.extractfile(manifest['owned_aot']['files'][0]).read() == b'trusted-aot'
+    assert [call[0] for call in calls] == ['aot-export', 'prewarm', 'warm']

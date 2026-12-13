@@ -12,6 +12,8 @@ OWNED_ORDINAL_INVALID = 0xfffffffe
 
 def scan_final_live_tiles(meta, clean, threshold, *, interpret):
     shards, planes, capacity = meta.shape
+    if shards * capacity > 0xffffffff:
+        raise ValueError('final live tile prefixes can exceed uint32')
     locators_only = planes == 2
     tiles = capacity // 128
     total_tiles = shards * tiles

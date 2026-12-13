@@ -6,7 +6,9 @@ from jax.experimental import pallas as pl
 
 from .beam_ab_union import bounded_bank_union
 from .beam_s4_histogram import score_histogram_width
-from .beam_stream3_capacity import MAX_BANK_CAPACITY, MAX_LOGICAL_SHARDS
+from .beam_stream3_capacity import (
+    MAX_BANK_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
+)
 from .beam_threshold import _periodic_threshold_result
 
 
@@ -112,7 +114,13 @@ def _compact_histogram_capacity(a, b, active, bins):
             or not 0 < bins <= 0x7fffff80
             or any(value.dtype != jnp.uint32 for value in (a, b, active))):
         raise ValueError('invalid compact A/B histogram geometry')
-    return a.shape[1] - 128
+    capacity = a.shape[1] - 128
+    # Periodic max-CDF contributes at most one bank per logical shard and
+    # sums those contributions as signed32. The session plan additionally
+    # bounds the combined exact two-bank count across all physical ranks.
+    if a.shape[0] // 2 * capacity > SIGNED_HISTOGRAM_LIMIT:
+        raise ValueError('compact A/B periodic CDF can exceed signed32')
+    return capacity
 
 
 def conservative_score_prefix_histogram(a, b, active, *, bins):

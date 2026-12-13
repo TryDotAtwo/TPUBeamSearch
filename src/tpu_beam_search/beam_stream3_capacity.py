@@ -4,9 +4,11 @@ from dataclasses import dataclass
 
 # The S3 directory has one count tile with a total followed by shard counts.
 MAX_LOGICAL_SHARDS = 127
-# S4 operates on one power-of-two bank, or twice that width for an exact union.
-MAX_BANK_CAPACITY = 1 << 20
 SIGNED_HISTOGRAM_LIMIT = (1 << 31) - 1
+# An exact union contains both sibling banks. Its signed prefixes and discarded
+# scatter ordinals admit the largest power of two below half the signed limit.
+# This arithmetic limit does not assert that a bank fits accelerator memory.
+MAX_BANK_CAPACITY = 1 << ((SIGNED_HISTOGRAM_LIMIT // 2).bit_length() - 1)
 
 
 @dataclass(frozen=True)

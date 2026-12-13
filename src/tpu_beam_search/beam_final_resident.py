@@ -45,6 +45,10 @@ def pallas_final_resident_view(a, b, controls, prior_error, *, prior_cutoff=None
         raise ValueError('invalid frozen resident ABI')
     shards, _, capacity = a.shape
     union_capacity = 2 * capacity
+    # Histogram bins and downstream local phase counts are uint32. Ordinary
+    # sessions impose the stricter distributed signed32 capacity plan.
+    if shards * union_capacity > 0xffffffff:
+        raise ValueError('frozen resident count can exceed uint32')
     planes = 4 if delivery_only else 8
     neutral = jnp.where(jnp.arange(planes)[:, None] == planes - 2,
                         jnp.uint32(0xffffffff), jnp.uint32(0))
