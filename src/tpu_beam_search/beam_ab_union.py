@@ -7,15 +7,20 @@ from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, sorted_un
 
 
 def bounded_bank_union(a, b, amount_a, amount_b, cutoff, finish, *,
-                       scores_only=False, interpret=False):
+                       scores_only=False, interpret=False, assume_sorted=False,
+                       on_unsorted=None):
     """Apply a fixed-shape consumer to the ordered unique A/B winners.
 
     The caller validates both clean counts against their bank capacity.
     `finish(records, count)` consumes a packed prefix. With `scores_only`,
     `finish(scores, keep)` can accumulate directly from the uncompressed
     winners. The result shape must agree across spans. Arbitrary clean
-    prefixes still use full sort-and-reduce.
+    prefixes still use full sort-and-reduce. ``assume_sorted`` instead checks
+    strict hash order in the selected span and calls ``on_unsorted`` on failure;
+    it omits the general repair sort from the compiled graph.
     """
+    if assume_sorted and on_unsorted is None:
+        raise ValueError('sorted-only union requires an invalid-order result')
     capacity = a.shape[1]
     span_base = min(capacity, 32768)
     widths = tuple(dict.fromkeys((max(128, span_base // 32),
@@ -62,6 +67,12 @@ def bounded_bank_union(a, b, amount_a, amount_b, cutoff, finish, *,
                 return lax.cond((clean_a == 0) | (clean_b == 0), one_bank, two_banks)
 
             sorted_unique = clean_prefix_is_sorted(ar, clean_a) & clean_prefix_is_sorted(br, clean_b)
+            if assume_sorted:
+                def finish_merge():
+                    records, count = merge()
+                    return finish(records, count) if scores_only else finish(records, count[0, 0])
+
+                return lax.cond(sorted_unique, finish_merge, on_unsorted)
             if scores_only:
                 def sort_scores():
                     records, count = sort()

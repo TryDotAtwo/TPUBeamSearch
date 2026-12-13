@@ -208,14 +208,17 @@ def compact_periodic_threshold(a, b, active, beam, prior, *, bins, axis_name=Non
     return _periodic_threshold_result(candidate, candidate < jnp.uint32(bins), prior)
 
 
-def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False):
+def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False,
+                                     strict_sorted=False):
     """Exact score histogram of the Hash128 union of clean A/B prefixes.
 
     This follows the donor's pressure histogram: for each hash shared by the
     two banks, count the smaller score once; count bank-only hashes once.
     Caller must drain S4 so both clean prefixes are sorted/unique. The device
     selects a bounded union span covering both prefixes and returns a sticky
-    error if either clean count exceeds its bank capacity.
+    error if either clean count exceeds its bank capacity. The default repairs
+    arbitrary prefix order. ``strict_sorted`` checks strict Hash128 order in
+    each count-selected span and fails closed instead of compiling that repair.
     """
     if (a.ndim != 3 or not 1 <= a.shape[0] <= MAX_LOGICAL_SHARDS
             or a.shape[1] != 8 or b.shape != a.shape
@@ -258,15 +261,21 @@ def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False):
         def add_winners(score, keep):
             keep = keep & (score < jnp.uint32(bins))
             destination = jnp.where(keep, score, jnp.uint32(width)).astype(jnp.int32)
-            return histogram.at[destination].add(keep.astype(jnp.uint32), mode='drop')
+            updated = histogram.at[destination].add(keep.astype(jnp.uint32), mode='drop')
+            return updated, jnp.bool_(False)
+
+        def invalid_order():
+            return histogram, jnp.bool_(True)
 
         fatal |= bad[0] != 0
-        histogram = lax.cond(
+        histogram, bad_order = lax.cond(
             ~fatal & (jnp.sum(bank_counts, dtype=jnp.uint32) != 0),
             lambda: bounded_bank_union(bank_a,bank_b,bank_counts[0],bank_counts[1],
-                                       threshold,add_winners,scores_only=True,interpret=interpret),
-            lambda: histogram)
-        return (histogram, fatal), None
+                                       threshold,add_winners,scores_only=True,interpret=interpret,
+                                       assume_sorted=strict_sorted,
+                                       on_unsorted=invalid_order if strict_sorted else None),
+            lambda: (histogram, jnp.bool_(False)))
+        return (histogram, fatal | bad_order), None
 
     # Accumulate into a single rank-local histogram. Stacking a dense row for
     # every shard costs 75 MiB per rank at Cube555 geometry before reduction.

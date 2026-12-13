@@ -435,7 +435,7 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
             def exact_update(_):
                 local_hist,exact_error = pallas_exact_bank_union_histogram(
                     dirty_state.a,dirty_state.b,dirty_state.controls,
-                    bins=bins,interpret=interpret)
+                    bins=bins,interpret=interpret,strict_sorted=True)
                 common_exact_error = agree(exact_error)
 
                 def publish(_):

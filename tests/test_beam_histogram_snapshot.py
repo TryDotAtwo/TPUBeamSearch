@@ -229,7 +229,9 @@ def test_exact_pressure_histogram_deduplicates_hashes_across_ab_banks(shards):
     assert int(error[0,0]) == 0
 
 
-def test_exact_pressure_histogram_counts_duplicate_across_merge_tiles_once():
+@pytest.mark.parametrize('strict_sorted', [False, True])
+def test_exact_pressure_histogram_counts_duplicate_across_merge_tiles_once(monkeypatch, strict_sorted):
+    from tpu_beam_search import beam_ab_union
     from tpu_beam_search.beam_histogram_snapshot import pallas_exact_bank_union_histogram
 
     a = np.zeros((1, 8, 128), np.uint32)
@@ -250,14 +252,30 @@ def test_exact_pressure_histogram_counts_duplicate_across_merge_tiles_once():
 
     # A and B's copies of hash 127 are the last and first records of
     # adjacent tiles. The final live hash uses all UINT32_MAX words.
+    if strict_sorted:
+        def repair_sort_is_not_traced(*args, **kwargs):
+            raise AssertionError('strict sorted histogram traced the general repair sort')
+        monkeypatch.setattr(beam_ab_union, 'pallas_external_stream4_dedup', repair_sort_is_not_traced)
     compute = jax.jit(lambda a, b, control: pallas_exact_bank_union_histogram(
-        a, b, control, bins=10, interpret=True))
+        a, b, control, bins=10, interpret=True, strict_sorted=strict_sorted))
     unordered = b.copy()
     unordered[0, :, :2] = unordered[0, :, :2][:, ::-1]
-    for bank in (b, unordered):
+    duplicate = b.copy()
+    duplicate[0, :4, 1] = duplicate[0, :4, 0]
+    for bank, invalid in ((b, False), (unordered, True), (duplicate, True)):
         histogram, error = compute(a, bank, controls)
-        np.testing.assert_array_equal(histogram, expected)
-        assert not np.asarray(error).any()
+        if strict_sorted and invalid:
+            assert not np.asarray(histogram).any()
+            assert int(error[0, 0]) == 1
+        elif bank is duplicate:
+            # Removing hash256's score9 leaves its duplicate's better score2.
+            duplicate_expected = expected.copy()
+            duplicate_expected[0, 9] -= 1
+            np.testing.assert_array_equal(histogram, duplicate_expected)
+            assert not np.asarray(error).any()
+        else:
+            np.testing.assert_array_equal(histogram, expected)
+            assert not np.asarray(error).any()
 
 
 def test_exact_pressure_histogram_rejects_clean_count_over_bank_capacity():
