@@ -19,8 +19,8 @@ import numpy as np
 COMPACT_HISTORY_PARENT_CAPACITY = 1 << 22
 COMPACT_HISTORY_VALID = 1 << 31
 _DISK_CHUNK_ROWS = 1 << 20
-_PACKED37_PARENT_CAPACITY = 1 << 26
-_PACKED37_DTYPE = np.dtype([('parent_move', '<u4'), ('ranks', 'u1')], align=False)
+_PACKED_DISK_PARENT_CAPACITY = 1 << 27
+_PACKED_DISK_DTYPE = np.dtype([('parent_move', '<u4'), ('ranks', 'u1')], align=False)
 
 
 def compact_final_history_parent_capacity(world_size):
@@ -40,7 +40,7 @@ def packed_disk_history_allowed(world_size, move_count, parent_capacity):
     """Whether three-word device history can use five-byte disk records."""
     return (type(world_size) is int and 1 <= world_size <= 8
             and type(move_count) is int and 1 <= move_count <= 32
-            and type(parent_capacity) is int and 0 <= parent_capacity <= _PACKED37_PARENT_CAPACITY)
+            and type(parent_capacity) is int and 0 <= parent_capacity <= _PACKED_DISK_PARENT_CAPACITY)
 
 
 def _compact_history_layout(world_size):
@@ -321,43 +321,44 @@ def _write_disk_chunks(path, chunks):
         os.fsync(stream.fileno())
 
 
-def _pack_disk_history37(low, high, routes, previous_counts, move_count):
+def _pack_disk_history(low, high, routes, previous_counts, move_count, *, parent_bits):
     source = routes >> 16
     owner = (routes >> 8) & 255
     move = routes & 255
     # These three fields cover all route bits, including bits the file omits.
-    if (np.any(high) or np.any(low >= _PACKED37_PARENT_CAPACITY)
+    if (np.any(high) or np.any(low >= 1 << parent_bits)
             or np.any(source >= len(previous_counts)) or np.any(owner >= len(previous_counts))
             or np.any(move >= move_count) or np.any(low >= previous_counts[source])):
         raise ValueError('invalid packed disk history record')
-    packed = np.empty(low.size, dtype=_PACKED37_DTYPE)
-    packed['parent_move'] = low | (move << 26)
+    packed = np.empty(low.size, dtype=_PACKED_DISK_DTYPE)
+    packed['parent_move'] = low | (move << parent_bits)
     packed['ranks'] = (source << 3) | owner
     return packed
 
 
-def _unpack_disk_history37(records):
+def _unpack_disk_history(records, *, parent_bits):
     words = records['parent_move']
     ranks = records['ranks'].astype(np.uint32)
-    parents = (words & (_PACKED37_PARENT_CAPACITY - 1)).astype(np.uint64)
-    routes = (words >> 26) | ((ranks & 7) << 8) | ((ranks >> 3) << 16)
+    parents = (words & ((1 << parent_bits) - 1)).astype(np.uint64)
+    routes = (words >> parent_bits) | ((ranks & 7) << 8) | ((ranks >> 3) << 16)
     return parents, routes
 
 
 class _DiskHistoryLayer:
     """Immutable file-backed history for a single rank and accepted depth."""
 
-    def __init__(self, directory, rank, count, *, compact_world_size=None, packed37=False):
+    def __init__(self, directory, rank, count, *, compact_world_size=None, packed_parent_bits=None):
         self._path = directory / f'rank-{rank}'
         self._count = count
         self._compact_world_size = compact_world_size
-        self._packed37 = packed37
+        # The layer owns its format: new wider parents must not reinterpret old bytes.
+        self._packed_parent_bits = packed_parent_bits
 
     def _compact_words(self):
         return np.memmap(self._path, np.uint32, mode='r', shape=(self._count,))
 
     def _packed_records(self):
-        return np.memmap(self._path, _PACKED37_DTYPE, mode='r', shape=(self._count,))
+        return np.memmap(self._path, _PACKED_DISK_DTYPE, mode='r', shape=(self._count,))
 
     def _wide_planes(self, path):
         return (np.memmap(path, np.uint64, mode='r', shape=(self._count,)),
@@ -366,12 +367,12 @@ class _DiskHistoryLayer:
 
     def resolve(self):
         path = self._path
-        if self._packed37 or self._compact_world_size is not None:
+        if self._packed_parent_bits is not None or self._compact_world_size is not None:
             path = path.with_suffix('.wide')
             if not path.exists():
-                if self._packed37:
+                if self._packed_parent_bits is not None:
                     records = self._packed_records()
-                    decode = _unpack_disk_history37
+                    decode = partial(_unpack_disk_history, parent_bits=self._packed_parent_bits)
                 else:
                     records = self._compact_words()
 
@@ -395,8 +396,9 @@ class _DiskHistoryLayer:
     def read_entry(self, index):
         if not isinstance(index, int) or not 0 <= index < self._count:
             raise IndexError('history parent index out of range')
-        if self._packed37:
-            parent, route = _unpack_disk_history37(self._packed_records()[index])
+        if self._packed_parent_bits is not None:
+            parent, route = _unpack_disk_history(
+                self._packed_records()[index], parent_bits=self._packed_parent_bits)
             return HistoryEntry(int(parent), int(route))
         if self._compact_world_size is not None:
             return HistoryEntry(*unpack_final_history_word(
@@ -405,8 +407,9 @@ class _DiskHistoryLayer:
         return HistoryEntry(int(parents[index]), int(routes[index]))
 
     def read_many(self, indices):
-        if self._packed37:
-            return _unpack_disk_history37(self._packed_records()[indices])
+        if self._packed_parent_bits is not None:
+            return _unpack_disk_history(self._packed_records()[indices],
+                                        parent_bits=self._packed_parent_bits)
         if self._compact_world_size is not None:
             return _gather_compact_history(self._compact_words(), indices, self._compact_world_size)
         return _gather_history_arrays(*self._wide_planes(self._path), indices)
@@ -437,9 +440,13 @@ def _retain_device_history(directory, rank, records, count, *, world_size,
         _write_disk_chunks(stored._path, (words[0] for words in _device_history_chunks(records, count)))
         return stored
     if packed_previous_counts is not None:
-        stored = _DiskHistoryLayer(directory, rank, count, packed37=True)
+        # Keep legacy 26-bit files byte-identical; bit 31 is available to move5
+        # only in a layer explicitly tagged with the 27-bit parent layout.
+        parent_bits = 26 if np.max(packed_previous_counts) <= 1 << 26 else 27
+        stored = _DiskHistoryLayer(directory, rank, count, packed_parent_bits=parent_bits)
         _write_disk_chunks(stored._path, (
-            _pack_disk_history37(low, high, routes, packed_previous_counts, move_count)
+            _pack_disk_history(low, high, routes, packed_previous_counts, move_count,
+                               parent_bits=parent_bits)
             for low, high, routes in _device_history_chunks(records, count)))
         return stored
 

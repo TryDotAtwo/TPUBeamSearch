@@ -335,19 +335,21 @@ def test_cache_harness_seeds_actual_backend_programs_after_owned_aot_export(monk
         assert env['TPUBS_OWNED_AOT'] == '1'
         if work.name == 'aot-export':
             assert kwargs['owned_aot_write'] is True
+            assert kwargs['existing_cache'] == cache_dir
             return export, 1
         if work.name == 'prewarm':
-            assert kwargs['existing_cache'] is None
+            assert kwargs['existing_cache'] == cache_dir
             assert kwargs['owned_aot_directory'] == aot_dir
             assert not kwargs.get('owned_aot_write', False)
             return prewarm, 2
+        assert kwargs.get('existing_cache') is None
         assert kwargs['archive'].is_file()
         return warm, 3
 
     monkeypatch.setattr(cache_harness, 'execute_phase', execute)
     args = SimpleNamespace(output=tmp_path / 'output', notebook=NOTEBOOK,
                            source_tar=tmp_path / 'source.tar.gz', artgor_source=tmp_path,
-                           dataset=tmp_path, existing_cache=None, owned_aot=True)
+                           dataset=tmp_path, existing_cache=cache_dir, owned_aot=True)
     if warm_status != 'loaded':
         with pytest.raises(ValueError, match='Owned consumer AOT was not loaded'):
             cache_harness.build_and_verify(args)

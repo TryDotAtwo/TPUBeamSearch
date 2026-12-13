@@ -196,7 +196,9 @@ def build_and_verify(args):
         env["TPUBS_OWNED_AOT"] = "0"
     prewarm, build = execute_phase(
         script, notebook_path, run_dir / "prewarm", env,
-        existing_cache=args.existing_cache if aot_build is None else None,
+        # Only actual backend lookup events become required seed keys, even
+        # when this directory also contains the skipped owned consumer key.
+        existing_cache=args.existing_cache,
         owned_aot_directory=aot_directory)
     if aot_build is not None:
         owned_aot_artifact(prewarm, statuses=("loaded",))

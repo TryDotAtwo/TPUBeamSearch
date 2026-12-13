@@ -217,11 +217,16 @@ def test_disk_history_retains_wide_and_compact_layers_and_replays_cross_rank(tmp
     assert observed[0] == observed[1]
 
 
-def test_five_byte_disk_history_boundary_and_wide_fallback(tmp_path, monkeypatch):
+@pytest.mark.parametrize('parent_bits, expected_bytes', [
+    (26, bytes.fromhex('ff ff ff 7f 3f 04 00 00 04 05')),
+    (27, bytes.fromhex('ff ff ff ff 3f 04 00 00 08 05')),
+])
+def test_five_byte_disk_history_boundary_and_wide_fallback(
+        parent_bits, expected_bytes, tmp_path, monkeypatch):
     import jax.numpy as jnp
     from tpu_beam_search import beam_history
 
-    limit = 1 << 26
+    limit = 1 << parent_bits
     maximal_route = (7 << 16) | (7 << 8) | 31
     previous = (6, 0, 0, 0, 0, 0, 0, limit)
     store = RankHistoryStore(world_size=8, directory=tmp_path)
@@ -243,8 +248,9 @@ def test_five_byte_disk_history_boundary_and_wide_fallback(tmp_path, monkeypatch
     accepted = store._stage_checked_device_layer(
         records, target_counts=counts, depth=0, previous_counts=previous, move_count=32)
     rank_file, = store.directory.glob('layer-*/rank-*')
-    expected_bytes = bytes.fromhex('ff ff ff 7f 3f 04 00 00 04 05')
     assert rank_file.read_bytes() == expected_bytes
+    assert rank_file.stat().st_size == 5 * counts[0]
+    assert accepted._layers[0][0]._packed_parent_bits == parent_bits
 
     def forbid_resolve(*args):
         pytest.fail('sparse five-byte read expanded the full disk layer')
@@ -275,8 +281,21 @@ def test_five_byte_disk_history_boundary_and_wide_fallback(tmp_path, monkeypatch
     np.testing.assert_array_equal(routes, [maximal_route, 0x501])
     assert rank_file.with_suffix('.wide').stat().st_size == 24
 
+    if parent_bits == 26:
+        # A later 27-bit layer must not change the old layer's decoder or bytes.
+        extended = accepted._stage_checked_device_layer(
+            (jnp.array([[limit + 1], [0], [maximal_route]], jnp.uint32), *records[1:]),
+            target_counts=(1, *counts[1:]), depth=1,
+            previous_counts=(*previous[:-1], limit + 2), move_count=32)
+        assert extended._layers[0][1]._packed_parent_bits == 27
+        assert extended._layers[0][1]._path.read_bytes() == bytes.fromhex('01 00 00 fc 3f')
+        assert extended.read_entry(0, 1, 0) == HistoryEntry(limit + 1, maximal_route)
+        assert extended.read_entry(0, 0, 0) == HistoryEntry(limit - 1, maximal_route)
+        assert extended._layers[0][0]._packed_parent_bits == 26
+        assert rank_file.read_bytes() == expected_bytes
+
     for bounds, moves, row in (
-        ((*previous[:-1], limit + 1), 32, (limit, 0, maximal_route)),
+        ((*previous[:-1], (1 << 27) + 1), 32, (1 << 27, 0, maximal_route)),
         (previous, 33, (4, 0, 32)),
     ):
         wide = accepted._stage_checked_device_layer(
@@ -285,6 +304,7 @@ def test_five_byte_disk_history_boundary_and_wide_fallback(tmp_path, monkeypatch
             previous_counts=bounds, move_count=moves)
         assert wide._layers[0][1]._path.stat().st_size == 12
         assert wide.read_entry(0, 1, 0) == HistoryEntry(row[0], row[2])
+    assert not beam_history.packed_disk_history_allowed(9, 32, 1)
 
 
 @pytest.mark.parametrize('storage', ['wide', 'packed37'])
