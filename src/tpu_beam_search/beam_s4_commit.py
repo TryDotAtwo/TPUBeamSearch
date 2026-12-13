@@ -61,7 +61,7 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
                             pack_wide_provenance=pack_wide_provenance and width >= 524288)
 
     def compact_clean():
-        return merge_sorted_dirty(words, clean_count, cutoff[0])
+        return merge_sorted_dirty(words, clean_count, cutoff[0], interpret=interpret)
 
     def merge():
         if width == dirty_width:

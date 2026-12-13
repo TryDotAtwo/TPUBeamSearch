@@ -4,6 +4,58 @@ import jax.numpy as jnp
 import pytest
 
 
+@pytest.mark.parametrize(('cutoff', 'winners'), [
+    (7, [0, *range(2, 126), 127, *range(129, 255), 256, 258]),
+    (6, []),
+    (9, list(range(259))),
+], ids=['holes-across-tiles', 'none', 'all'])
+def test_s4_clean_filter_uses_ordered_tiles_and_returns_exact_records_and_neutral_tail(
+        monkeypatch, cutoff, winners):
+    from jax.experimental.pallas import tpu as pltpu
+    from tpu_beam_search import beam_s4_merge
+    from tpu_beam_search.beam_s4_commit import make_s4_winner_selector
+
+    width, clean_count = 512, 259
+    words = np.full((8, width), 0xd3adbeaf, np.uint32)
+    lanes = np.arange(clean_count, dtype=np.uint32)
+    words[:4, :clean_count] = np.array([[0], [0x10002], [0x20003], [0x30004]], np.uint32)
+    words[0, :clean_count] = lanes + 1
+    words[4, :clean_count] = lanes ^ np.uint32(0xa5a50000)
+    words[5, :clean_count] = lanes + np.uint32(0x80000000)
+    words[7, :clean_count] = (lanes << 16) | np.uint32(0x207)
+    words[6, :clean_count] = 7
+    words[6, [1, 126, 128, 255, 257]] = 9
+    words[6, clean_count:] = 0  # Poison beyond live must never pass the filter.
+
+    interpretation = pltpu.InterpretParams(detect_races=True)
+    executions = []
+    compact = beam_s4_merge._compact_sorted_tiles
+
+    def observe(records, keep, *, interpret=False):
+        assert interpret is interpretation
+        packed, count = compact(records, keep, interpret=interpret)
+        jax.debug.callback(lambda _: executions.append(records.shape), count[0, 0, 0])
+        return packed, count
+
+    monkeypatch.setattr(beam_s4_merge, '_compact_sorted_tiles', observe)
+    select = make_s4_winner_selector(interpret=interpretation)
+    actual, count = select(
+        jnp.asarray(words), jnp.asarray([clean_count], jnp.uint32),
+        jnp.uint32(clean_count), jnp.asarray([cutoff], jnp.uint32), dirty_width=128)
+
+    # The five excluded source ordinals are given above; remaining records
+    # retain their original order, including across both 128-column edges.
+    expected = np.zeros_like(words)
+    expected[6] = np.uint32(0xffffffff)
+    expected[:, :len(winners)] = words[:, winners]
+    expected_count = np.zeros((1, 128), np.uint32)
+    expected_count[0, 0] = len(winners)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(count, expected_count)
+    jax.effects_barrier()
+    assert executions == [(1, 8, width)]
+
+
 def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram():
     from tpu_beam_search import beam_s4_commit as module
     assert hasattr(module,'pallas_run_reserved_s4')

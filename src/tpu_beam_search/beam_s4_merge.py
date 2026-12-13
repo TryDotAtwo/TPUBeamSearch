@@ -48,10 +48,27 @@ def merge_sorted_dirty(words, clean_count, cutoff, dirty=None, dirty_count=None,
     """
     if dirty is None:
         positions = jnp.arange(words.shape[1], dtype=jnp.int32)
-        neutral = jnp.zeros_like(words).at[6, :].set(jnp.uint32(0xffffffff))
         keep = (positions < clean_count) & (words[6] <= cutoff)
-        prefix = _prefix(keep)
-        return _scatter_live(neutral, words, keep, prefix[:-1]), _count_tile(prefix[-1])
+
+        def compact_xla(records, live):
+            neutral = jnp.zeros_like(records).at[6, :].set(jnp.uint32(0xffffffff))
+            prefix = _prefix(live)
+            return _scatter_live(neutral, records, live, prefix[:-1]), _count_tile(prefix[-1])
+
+        width = words.shape[1]
+        if (words.shape[0] == 8 and words.dtype == jnp.uint32
+                and width >= TILE and width % min(width, 1024) == 0):
+            def compact_tiles(records, live):
+                packed, count = _compact_sorted_tiles(
+                    records[None], live[None], interpret=interpret)
+                return packed[0], count[0]
+
+            # Reuse the ordered tile writer instead of a full-bank neutral
+            # constant followed by a full-width masked scatter on TPU.
+            if interpret:
+                return compact_tiles(words, keep)
+            return lax.platform_dependent(words, keep, tpu=compact_tiles, default=compact_xla)
+        return compact_xla(words, keep)
 
     args = (words, clean_count, cutoff, dirty, dirty_count)
     if any(records.shape[0] != 8 or records.dtype != jnp.uint32
