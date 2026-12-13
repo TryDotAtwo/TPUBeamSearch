@@ -1,5 +1,7 @@
 import numpy as np
+import jax
 import jax.numpy as jnp
+import pytest
 
 
 def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram():
@@ -34,3 +36,104 @@ def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram():
     again_control[:,0] = (0,0,0,1)
     for got,expected in zip(again,(empty,hist,np.zeros_like(hist),again_control)):
         np.testing.assert_array_equal(got,expected)
+
+
+@pytest.mark.parametrize('live,canonical_bank_tail', [(128, False), (129, False), (129, True)])
+def test_reserved_s4_job_crosses_sort_span_without_losing_dirty_winner(live, canonical_bank_tail):
+    from tpu_beam_search.beam_s4_commit import pallas_run_reserved_s4
+
+    words = np.full((8, 512), 73, np.uint32)
+    words[6, :] = 0  # Poisoned tail would otherwise beat live scores.
+    words[0, :129] = np.arange(129, dtype=np.uint32)
+    words[4, :129] = np.arange(1000, 1129, dtype=np.uint32)
+    words[6, :129] = 5
+    words[6, 127] = 6
+    words[0, 128], words[6, 128] = 1, 2
+    if canonical_bank_tail:
+        words[:, live:] = 0
+        words[6, live:] = np.uint32(0xffffffff)
+    histogram = np.full((1, 128), 99, np.uint32)
+    control = np.zeros((4, 128), np.uint32)
+    control[:, 0] = [127, live - 127, 1, 0]
+
+    result = pallas_run_reserved_s4(
+        *map(jnp.asarray, (words, histogram, histogram, control)),
+        jnp.asarray([5], jnp.uint32), bins=128, canonical_bank_tail=canonical_bank_tail,
+        interpret=True)
+
+    previous_winner = 1 if live == 128 else 128
+    expected = np.zeros_like(words)
+    expected[6, :] = np.uint32(0xffffffff)
+    expected[:, :127] = words[:, [0, previous_winner, *range(2, 127)]]
+    expected_histogram = np.zeros_like(histogram)
+    expected_histogram[0, 2] = int(live == 129)
+    expected_histogram[0, 5] = 127 - expected_histogram[0, 2]
+    control[:, 0] = [127, 0, 0, 1]
+    for got, want in zip(result, (expected, histogram, expected_histogram, control), strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize('ordered,expected_sort_span', [(True, 128), (False, 256)])
+def test_s4_sorts_only_dirty_when_clean_has_canonical_hash_order(
+        monkeypatch, ordered, expected_sort_span):
+    from tpu_beam_search import beam_external_sort
+    from tpu_beam_search.beam_s4_commit import pallas_run_reserved_s4
+
+    clean_count = 249
+    words = np.zeros((8, 512), np.uint32)
+    words[6] = 0xffffffff
+    words[0, :clean_count] = 2 * np.arange(clean_count) + 2
+    words[3, 125:clean_count] = 1
+    words[4:8, :clean_count] = np.array([[10], [1], [6], [30]], np.uint32)
+    words[:4, clean_count - 1] = 0xffffffff
+    # Equal hashes exercise score, both parent words and unsigned route ties.
+    dirty = words[:, [0, 0, 1, 2, 0, 0, clean_count - 1]]
+    dirty[0, [0, 1, 4, 5]] = [1, 3, 3, 5]
+    dirty[4:, 1] = [3, 2, 7, 0]
+    dirty[4:, 2] = [100, 0, 6, 40]
+    dirty[4:, 3] = [9, 1, 6, 50]
+    dirty[4:, 4] = [20, 1, 7, 0]
+    dirty[6, 5] = 8
+    dirty[7, 6] = 29
+    words[:, clean_count:256] = dirty
+    if not ordered:
+        words[:, [22, 23]] = words[:, [23, 22]]
+
+    def hash_key(record):
+        return tuple(record[i] for i in (3, 2, 1, 0))
+
+    def winner_key(record):
+        return tuple(record[i] for i in (6, 5, 4, 7))
+
+    selected = {}
+    for record in words[:, :256].T:
+        key = hash_key(record)
+        if record[6] <= 7 and (key not in selected or winner_key(record) < winner_key(selected[key])):
+            selected[key] = record
+    expected = np.zeros_like(words)
+    expected[6] = 0xffffffff
+    expected[:, :len(selected)] = np.stack([selected[h] for h in sorted(selected)], axis=1)
+    expected_scores = np.sort(expected[6, :len(selected)])
+
+    actual_sort_spans = []
+    original = beam_external_sort.pallas_external_stream4_dedup
+
+    def record_executed_sort(words, count, cutoff, **kwargs):
+        jax.debug.callback(lambda _: actual_sort_spans.append(words.shape[1]), count)
+        return original(words, count, cutoff, **kwargs)
+
+    monkeypatch.setattr(beam_external_sort, 'pallas_external_stream4_dedup', record_executed_sort)
+    histogram = np.full((1, 512 + 128), 99, np.uint32)
+    control = np.zeros((4, 128), np.uint32)
+    control[:, 0] = [clean_count, 7, 1, 0]
+    records, ha, hb, done = pallas_run_reserved_s4(
+        *map(jnp.asarray, (words, histogram, histogram, control)),
+        jnp.asarray([7], jnp.uint32), bins=16, canonical_bank_tail=True,
+        compact_histograms=True, interpret=True)
+    np.testing.assert_array_equal(records, expected)
+    np.testing.assert_array_equal(ha, histogram)
+    np.testing.assert_array_equal(hb[0, :len(selected)], expected_scores)
+    assert int(hb[0, 512]) == len(selected)
+    np.testing.assert_array_equal(done[:, 0], [len(selected), 0, 0, 1])
+    jax.effects_barrier()
+    assert actual_sort_spans == [expected_sort_span]

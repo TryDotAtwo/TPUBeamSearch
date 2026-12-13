@@ -30,10 +30,15 @@ def test_duplicate_or_out_of_range_target_poison_is_sticky(values):
     seen,control=update(jnp.zeros((1,128),jnp.uint32),jnp.zeros((2,128),jnp.uint32),[1])
     seen,control=update(seen,control,values)
     assert int(control[1,0])==1
+    assert int(control[1,1])==(1 if values==[2,2] else 0)
+    assert int(control[1,2])==values[0]
+    assert int(control[1,3])==(7 if values in ([1],[2,2]) else 4)
     saved=np.asarray(seen).copy()
     seen,control=update(seen,control,[0,2])
     np.testing.assert_array_equal(seen,saved)
     assert int(pallas_finish_final_targets(seen,control,jnp.array([3],jnp.uint32),interpret=True)[0,0])==1
+    assert int(control[1,1])==(1 if values==[2,2] else 0)
+    assert int(control[1,2])==values[0]
 
 
 def test_streaming_coverage_rejects_count_overflow_without_writes():
@@ -43,6 +48,7 @@ def test_streaming_coverage_rejects_count_overflow_without_writes():
         jnp.array([129],jnp.uint32),jnp.array([3],jnp.uint32),interpret=True)
     assert not np.asarray(seen).any()
     assert int(control[1,0])==1 and int(control[0,0])==0
+    assert int(control[1,1])==0xffffffff and int(control[1,3])==1
 
 
 def test_target_mark_dma_crosses_tile_boundary_without_touching_neighbors():

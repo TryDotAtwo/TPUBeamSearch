@@ -54,6 +54,29 @@ def test_snapshot_holes_are_removed_before_materialization():
     assert control[0,0]==5 and not control[1].any()
 
 
+def test_multi_tile_receive_compaction_preserves_source_and_slot_order(monkeypatch):
+    from tpu_beam_search.beam_final_receive import pallas_compact_final_received
+    import tpu_beam_search.beam_final_receive as receive
+
+    def forbidden_sort(*args, **kwargs):
+        raise AssertionError('received snapshots must use count-prefix compaction')
+
+    monkeypatch.setattr(receive, 'pallas_external_bitonic_sort',
+                        forbidden_sort, raising=False)
+
+    snapshots = np.arange(2 * 3 * 256, dtype=np.uint32).reshape(2, 3, 256) + 11
+    counts = np.zeros((2, 1, 128), np.uint32)
+    counts[:, 0, 0] = [129, 256]
+    packed, control = map(np.asarray, pallas_compact_final_received(
+        jnp.asarray(snapshots), jnp.asarray(counts),
+        jnp.zeros((1, 128), jnp.uint32), interpret=True))
+    expected = np.concatenate((snapshots[0, :, :129], snapshots[1, :, :256]), axis=1)
+    np.testing.assert_array_equal(packed[:, :385], expected)
+    assert packed.shape == (3, 512)
+    assert not packed[:, 385:].any()
+    assert control[0, 0] == 385 and not control[1].any()
+
+
 def test_common_error_masks_all_snapshots():
     from tpu_beam_search.beam_final_receive import pallas_compact_final_received
     payload=jnp.ones((1,4,128),jnp.uint32)

@@ -29,7 +29,7 @@ def test_history_transport_preserves_parent64_route_and_target_across_sources(la
             meta[4,slot],meta[5,slot],meta[7,slot] = low,high,route
             targets[0,slot],ranks[0,slot],valid[0,slot] = target,rank,1
         records = pallas_final_history_records(*map(jnp.asarray,(meta,targets,valid)),interpret=True)
-        grouped = pallas_group_final_records(records,jnp.asarray(ranks),jnp.asarray(valid),interpret=True)
+        grouped = pallas_group_final_records(records,jnp.asarray(ranks),jnp.asarray(valid),world_size=3,interpret=True)
         intervals = pallas_final_rank_intervals(grouped[5:6],grouped[7:8],world_size=3,interpret=True)
         chunks,control = pallas_pack_final_chunk(grouped[:5],intervals,jnp.array([0],jnp.uint32),
                                                world_size=3,interpret=True)

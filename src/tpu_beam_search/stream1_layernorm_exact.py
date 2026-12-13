@@ -19,6 +19,7 @@ import jax.numpy as jnp
 from .sharding import make_sharded_inference
 from .stream1_architecture import (
     DenseWeights,
+    InputEncodingKind,
     LayerNormDenseWeights,
     LayerNormResidualWeights,
     LayerNormStream1Weights,
@@ -37,7 +38,7 @@ from .stream1_layernorm_reference import (
 
 
 class ExactLayerNormInferenceWeights(NamedTuple):
-    """BF16 model weights plus FP32-stored, BF16-valued embedding banks."""
+    """Prepared model weights and FP32-stored embedding banks."""
 
     embedding: BankedEmbedding
     input: LayerNormDenseWeights
@@ -46,15 +47,22 @@ class ExactLayerNormInferenceWeights(NamedTuple):
     fused_input_weight: jax.Array | None = None
 
 
-def _require_bf16_model(weights: LayerNormStream1Weights) -> None:
+def _require_model_dtype(weights: LayerNormStream1Weights, dtype) -> None:
     for leaf in jax.tree.leaves(weights):
-        if hasattr(leaf, "dtype") and leaf.dtype != jnp.dtype(jnp.bfloat16):
-            raise ValueError("exact LayerNorm inference requires BF16 logical weights")
+        if hasattr(leaf, "dtype") and leaf.dtype != dtype:
+            name = "FP32" if dtype == jnp.float32 else "BF16"
+            raise ValueError(f"exact LayerNorm inference requires {name} logical weights")
+
+
+def _round_fp16(values):
+    return values.astype(jnp.float16).astype(jnp.float32)
 
 
 def prepare_exact_layernorm_inference_weights(
     weights: LayerNormStream1Weights,
     architecture: Stream1Architecture,
+    *,
+    cuda_fp16_reference: bool = False,
 ) -> ExactLayerNormInferenceWeights:
     """Prepack a checkpoint once for the measured exact TPU inference path."""
 
@@ -65,10 +73,16 @@ def prepare_exact_layernorm_inference_weights(
         weights,
         architecture,
     )
-    _require_bf16_model(weights)
+    dtype = jnp.float32 if cuda_fp16_reference else jnp.bfloat16
+    _require_model_dtype(weights, dtype)
+    if cuda_fp16_reference:
+        if (architecture.INPUT_ENCODING is not InputEncodingKind.EMBEDDING_GATHER
+                or weights.fused_input_weight is not None):
+            raise ValueError("CUDA FP16 reference requires the unfused embedding input")
+        weights = jax.tree.map(_round_fp16, weights)
     return ExactLayerNormInferenceWeights(
         embedding=prepare_banked_embedding(
-            weights.embedding, storage_dtype=jnp.float32,
+            weights.embedding, storage_dtype=jnp.float32, logical_dtype=dtype,
         ),
         input=weights.input,
         residuals=weights.residuals,
@@ -81,6 +95,8 @@ def _validate_prepared_shapes(
     states: jax.Array,
     weights: ExactLayerNormInferenceWeights,
     architecture: Stream1Architecture,
+    *,
+    dtype=jnp.bfloat16,
 ) -> None:
     if architecture.NORMALIZATION is not NormalizationKind.LAYER_NORM:
         raise ValueError("exact LayerNorm inference requires a LAYER_NORM architecture")
@@ -103,7 +119,7 @@ def _validate_prepared_shapes(
         )
     logical = LayerNormStream1Weights(
         embedding=jax.ShapeDtypeStruct(
-            (architecture.NUM_CLASSES, architecture.EMBED_DIM), jnp.bfloat16,
+            (architecture.NUM_CLASSES, architecture.EMBED_DIM), dtype,
         ),
         input=weights.input,
         residuals=weights.residuals,
@@ -111,14 +127,21 @@ def _validate_prepared_shapes(
         fused_input_weight=weights.fused_input_weight,
     )
     _validate_layernorm_shapes(states, logical, architecture)
-    _require_bf16_model(logical)
+    _require_model_dtype(logical, dtype)
 
 
-def _normalized_dense(values, layer, *, epsilon: float, relu: bool):
-    result = values @ layer.dense.weight + layer.dense.bias
+def _normalized_dense(values, layer, *, epsilon: float, relu: bool,
+                      cuda_fp16_reference: bool):
+    if cuda_fp16_reference:
+        dot = jnp.matmul(values, layer.dense.weight, precision=jax.lax.Precision.HIGHEST)
+        result = _round_fp16(dot + layer.dense.bias)
+    else:
+        result = values @ layer.dense.weight + layer.dense.bias
     result = layer_norm_reference(
         result, layer.normalization, epsilon=epsilon,
     )
+    if cuda_fp16_reference:
+        result = _round_fp16(result)
     return jax.nn.relu(result) if relu else result
 
 
@@ -129,31 +152,40 @@ def stream1_layernorm_exact_prefix(
     *,
     bm: int = 2048,
     interpret: bool = False,
+    cuda_fp16_reference: bool = False,
 ) -> jax.Array:
     """Pallas lookup followed by the unchanged JAX input and residual body."""
 
-    _validate_prepared_shapes(states, weights, architecture)
+    dtype = jnp.float32 if cuda_fp16_reference else jnp.bfloat16
+    _validate_prepared_shapes(states, weights, architecture, dtype=dtype)
     logical_states = states[:, : architecture.STATE_LEN]
     encoded = flat_embedding_prepacked(
         logical_states,
         weights.embedding,
         embed_dim=architecture.EMBED_DIM,
         bm=bm,
+        output_dtype=dtype,
         interpret=interpret,
     )
     epsilon = architecture.LAYER_NORM_EPSILON
     hidden = _normalized_dense(
         encoded, weights.input, epsilon=epsilon, relu=True,
+        cuda_fp16_reference=cuda_fp16_reference,
     )
     for block in weights.residuals:
         skip = hidden
         branch = _normalized_dense(
             hidden, block.first, epsilon=epsilon, relu=True,
+            cuda_fp16_reference=cuda_fp16_reference,
         )
         branch = _normalized_dense(
             branch, block.second, epsilon=epsilon, relu=False,
+            cuda_fp16_reference=cuda_fp16_reference,
         )
-        hidden = jax.nn.relu(skip + branch)
+        hidden = skip + branch
+        if cuda_fp16_reference:
+            hidden = _round_fp16(hidden)
+        hidden = jax.nn.relu(hidden)
     return hidden
 
 

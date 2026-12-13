@@ -1,8 +1,6 @@
 """Exact rank-major phase prefixes from already exchanged local counts."""
-import jax
 from jax import lax
 import jax.numpy as jnp
-from jax.experimental import pallas as pl
 
 
 def pallas_final_prefixes(counts,*,world_size,interpret=False):
@@ -18,25 +16,34 @@ def pallas_final_prefixes(counts,*,world_size,interpret=False):
     def add(x,y):
         lo = x[0]+y[0]
         return lo,x[1]+y[1]+(lo<x[0]).astype(jnp.uint32)
-    def kernel(c,b,t):
-        lanes = jnp.arange(128,dtype=jnp.int32)
-        valid = lanes<world_size
-        less_total = (jnp.uint32(0),jnp.uint32(0))
-        for phase in range(2):
-            values = jnp.where(valid,c[phase,:],jnp.uint32(0))
-            lo,hi = lax.associative_scan(add,(values,jnp.zeros_like(values)))
-            total = (lo[-1],hi[-1])
-            exlo = lo-values
-            exhi = hi-(lo<values).astype(jnp.uint32)
-            if phase == 0:
-                less_total = total
-            else:
-                exlo,exhi = add((exlo,exhi),less_total)
-            b[2*phase,:] = jnp.where(valid,exlo,jnp.uint32(0))
-            b[2*phase+1,:] = jnp.where(valid,exhi,jnp.uint32(0))
-            t[2*phase,:] = jnp.where(lanes==0,total[0],jnp.uint32(0))
-            t[2*phase+1,:] = jnp.where(lanes==0,total[1],jnp.uint32(0))
-    return pl.pallas_call(kernel,
-        out_shape=tuple(jax.ShapeDtypeStruct((4,128),jnp.uint32) for _ in range(2)),
-        in_specs=(pl.BlockSpec((2,128)),),out_specs=(pl.BlockSpec((4,128)),pl.BlockSpec((4,128))),
-        interpret=interpret,name='beam_final_rank_prefixes')(counts)
+    lanes = jnp.arange(128,dtype=jnp.int32)
+    valid = lanes<world_size
+
+    less_values = jnp.where(valid,counts[0,:],jnp.uint32(0))
+    less_lo,less_hi = lax.associative_scan(
+        add,(less_values,jnp.zeros_like(less_values)))
+    less_exlo = less_lo-less_values
+    less_exhi = less_hi-(less_lo<less_values).astype(jnp.uint32)
+    less_total = (less_lo[-1],less_hi[-1])
+
+    equal_values = jnp.where(valid,counts[1,:],jnp.uint32(0))
+    equal_lo,equal_hi = lax.associative_scan(
+        add,(equal_values,jnp.zeros_like(equal_values)))
+    equal_exlo = equal_lo-equal_values
+    equal_exhi = equal_hi-(equal_lo<equal_values).astype(jnp.uint32)
+    equal_exlo,equal_exhi = add((equal_exlo,equal_exhi),less_total)
+    equal_total = (equal_lo[-1],equal_hi[-1])
+
+    bases = jnp.stack((
+        jnp.where(valid,less_exlo,jnp.uint32(0)),
+        jnp.where(valid,less_exhi,jnp.uint32(0)),
+        jnp.where(valid,equal_exlo,jnp.uint32(0)),
+        jnp.where(valid,equal_exhi,jnp.uint32(0)),
+    ))
+    totals = jnp.stack((
+        jnp.where(lanes==0,less_total[0],jnp.uint32(0)),
+        jnp.where(lanes==0,less_total[1],jnp.uint32(0)),
+        jnp.where(lanes==0,equal_total[0],jnp.uint32(0)),
+        jnp.where(lanes==0,equal_total[1],jnp.uint32(0)),
+    ))
+    return bases,totals

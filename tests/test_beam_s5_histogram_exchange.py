@@ -24,6 +24,14 @@ def test_eight_rank_histogram_exchange_traces_full_pair_width():
     assert tuple(x.shape for x in traced.out_avals) == ((2,256),)
 
 
+def test_multi_rank_histogram_wire_uses_device_collective():
+    from tpu_beam_search.beam_s5_histogram_exchange import make_s5_histogram_call
+    fn = make_s5_histogram_call(SimpleNamespace(size=8),width=256,return_wire=True)
+    traced = jax.make_jaxpr(fn,axis_env=[('core',8)])(
+        jax.ShapeDtypeStruct((2,256),jnp.uint32))
+    assert any(e.primitive.name == 'all_gather' for e in traced.jaxpr.eqns)
+
+
 def test_raw_wire_diagnostic_preserves_single_rank_payload():
     from tpu_beam_search.beam_s5_histogram_exchange import make_s5_histogram_call
     values = np.arange(512,dtype=np.uint32).reshape(2,256)

@@ -58,9 +58,26 @@ def test_response_plan_eight_rank_shapes_trace_without_count_readback():
     def call(*args):
         return pallas_final_response_plan(*args,state_len=150,world_size=8)
     specs = [((16,256),jnp.uint8),((30,256),jnp.int32),
-             ((8,4,128),jnp.uint32),((8,1,128),jnp.uint32),
+             ((8,4,256),jnp.uint32),((8,1,128),jnp.uint32),
              ((1,128),jnp.uint32),((8,),jnp.uint32)]
     traced = jax.make_jaxpr(call)(*(jax.ShapeDtypeStruct(*s) for s in specs))
     assert [(a.shape,a.dtype) for a in traced.out_avals] == [
-        ((67,1024),jnp.dtype('uint32')),((3,128),jnp.dtype('uint32')),
+        ((67,2048),jnp.dtype('uint32')),((3,128),jnp.dtype('uint32')),
         ((1,128),jnp.dtype('uint32'))]
+
+
+def test_response_plan_consumes_multi_tile_request_snapshot():
+    from tpu_beam_search.beam_final_response_plan import pallas_final_response_plan
+
+    parents = jnp.zeros((256, 256), jnp.uint8)
+    generators = jnp.zeros((2, 256), jnp.int32)
+    snapshots = jnp.zeros((1, 4, 256), jnp.uint32)
+    counts = jnp.zeros((1, 1, 128), jnp.uint32).at[0, 0, 0].set(129)
+    grouped, intervals, error = map(np.asarray, pallas_final_response_plan(
+        parents, generators, snapshots, counts,
+        jnp.zeros((1, 128), jnp.uint32), jnp.asarray([129], jnp.uint32),
+        state_len=120, world_size=1, interpret=True))
+    assert error[0, 0] == 0
+    assert intervals[1, 0] == 129
+    assert not intervals[2, 0]
+    assert np.all(grouped[-1, :129] == 1)

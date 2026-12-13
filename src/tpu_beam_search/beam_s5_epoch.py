@@ -4,13 +4,15 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from .beam_s5_request import make_s5_request_call
 from .beam_s5_histogram_exchange import make_s5_histogram_call
-from .beam_histogram_snapshot import pallas_sum_committed_histograms
+from .beam_histogram_snapshot import (
+    conservative_score_prefix_histogram, pallas_conservative_union_histogram)
 from .beam_threshold import pallas_periodic_threshold
 from .beam_threshold_publish import pallas_publish_periodic_threshold
 from .beam_s5_epoch_state import pallas_s5_local_request,pallas_s5_complete_epoch
 
 
-def make_s5_epoch_call(mesh,*,bins,period,interpret=False,explicit_hbm_output=False):
+def make_s5_epoch_call(mesh,*,bins,period,interpret=False,
+                       explicit_hbm_output=False,compact_histograms=False):
     """All ranks call under a common core mesh; never branch on local request.
 
     Caller drains S4 writers and threshold readers before entry, freezes selected
@@ -41,7 +43,10 @@ def make_s5_epoch_call(mesh,*,bins,period,interpret=False,explicit_hbm_output=Fa
         request = pallas_s5_local_request(state,force,period=period,interpret=interpret)
         common = request_call(request)
         def update(_):
-            snapshot = pallas_sum_committed_histograms(hist_a,hist_b,hist_active,interpret=interpret)
+            if compact_histograms:
+                snapshot = conservative_score_prefix_histogram(hist_a,hist_b,hist_active,bins=bins)
+            else:
+                snapshot = pallas_conservative_union_histogram(hist_a,hist_b,hist_active,interpret=interpret)
             total = histogram_call(snapshot)
             prior = select_call(a,b,active)
             candidate = pallas_periodic_threshold(total,beam,prior,bins=bins,interpret=interpret)

@@ -48,7 +48,8 @@ def pallas_final_response_routing(requests,control,validation,*,world_size,inter
     return ranks,valid,error
 
 
-def pallas_prepare_final_response_exchange(wire,requests,control,validation,*,world_size,interpret=False):
+def pallas_prepare_final_response_exchange(wire,requests,control,validation,*,world_size,
+                                           history=None,state_len=None,interpret=False):
     """Group materialized bytes by return rank and produce send intervals.
 
     Returns grouped payload/rank/ordinal/validity, intervals and local error.
@@ -65,7 +66,16 @@ def pallas_prepare_final_response_exchange(wire,requests,control,validation,*,wo
     ranks,valid,error=pallas_final_response_routing(requests,control,validation,
         world_size=world_size,interpret=interpret)
     payload=pallas_wire_to_planes(wire,interpret=interpret)
-    grouped=pallas_group_final_records(payload,ranks,valid,interpret=interpret)
+    if history is not None:
+        from .beam_final_response import final_response_history_offset
+
+        offset = final_response_history_offset(state_len)
+        if (history.shape != (3, wire.shape[0]) or history.dtype != jnp.uint32
+                or offset + 3 > payload.shape[0]):
+            raise ValueError('invalid response provenance padding')
+        payload = payload.at[offset:offset+3].set(history)
+    grouped=pallas_group_final_records(payload,ranks,valid,
+        world_size=world_size,interpret=interpret)
     planes=payload.shape[0]
     intervals=pallas_final_rank_intervals(grouped[planes:planes+1],
         grouped[planes+2:planes+3],world_size=world_size,interpret=interpret)

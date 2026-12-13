@@ -1,4 +1,5 @@
 import numpy as np
+import jax
 import jax.numpy as jnp
 import pytest
 from jax.experimental.pallas import tpu as pltpu
@@ -53,8 +54,11 @@ def test_materialize_gather_bitwidth_and_all_byte_values():
     # other collected modules that globally enable x64 for their own oracles.
     with jax.enable_x64(False):
         visit(jax.make_jaxpr(run)(*args))
-    # Physical V5 rejects dynamic gather; V6 validated select/reduce instead.
-    assert not gathers
+    # Never gather bytes directly from the wide parent row. The batched path
+    # uses the same 128-column widened tables as local final materialization.
+    assert gathers
+    assert all(eq.invars[0].aval.dtype == jnp.uint32
+               and eq.invars[0].aval.shape[-1] == 128 for eq in gathers)
     with jax.enable_x64(False):
         wire,errors = run(*args)
     expected = np.zeros((128,512),np.uint8)
@@ -94,7 +98,7 @@ def test_materialize_dma_record_axis_is_outside_minor_tiled_dimensions():
         *xs,state_len=120,interpret=True))(*args)
     call = [eq for eq in traced.jaxpr.eqns if eq.primitive.name == 'pallas_call'][-1]
     assert call.invars[0].aval.shape == (7,1,128)
-    assert call.outvars[0].aval.shape == (128,1,128)
+    assert call.outvars[0].aval.shape == (16,8,128)
 
 
 def test_materialize_valid_and_reject_entire_invalid_batch():
@@ -130,3 +134,77 @@ def test_materialize_valid_and_reject_entire_invalid_batch():
     np.testing.assert_array_equal(wire,0)
     assert int(errors[0,0]) == 1
     assert int(errors[1,0]) == 1
+
+
+def test_materialize_unaligned_state_len_preserves_target_byte_two():
+    """Preserve the K1M target-byte witness across tiles and a partial tail."""
+    from tpu_beam_search.beam_final_materialize import pallas_materialize_final
+    from tpu_beam_search.beam_final_response import pallas_unpack_response
+
+    state_len = 150
+    rng = np.random.default_rng(17)
+    count = 131
+    targets = np.arange(count, dtype=np.uint32)
+    targets[[0, 129]] = [41605, 107141]  # These differ only in target byte 2.
+    parents = rng.integers(0, 256, (17, 256), dtype=np.uint8)
+    generators = np.stack([rng.permutation(256) for _ in range(30)]).astype(np.int32)
+    parent_ids, move_ids = np.arange(count) % len(parents), np.arange(count) % len(generators)
+    requests = np.full((4, 256), 0xffffffff, np.uint32)
+    requests[:, :count] = (parent_ids, np.zeros(count, np.uint32), targets, move_ids << 16)
+
+    @jax.jit
+    def run(requests):
+        return pallas_materialize_final(
+            jnp.asarray(parents), jnp.asarray(generators), requests,
+            jnp.array([count], jnp.uint32), jnp.array([107154], jnp.uint32),
+            state_len=state_len, return_counts=jnp.array([107154], jnp.uint32),
+            interpret=True)
+
+    wire, errors = run(jnp.asarray(requests))
+    expected = np.zeros((256, 256), np.uint8)
+    expected[:count, :state_len] = parents[parent_ids[:, None], generators[move_ids, :state_len]]
+    for byte in range(4):
+        expected[:count, state_len + byte] = ((targets >> (8 * byte)) & 255).astype(np.uint8)
+    np.testing.assert_array_equal(wire, expected)
+    _, decoded = pallas_unpack_response(wire, state_len=state_len, interpret=True)
+    np.testing.assert_array_equal(np.asarray(decoded)[0, :count], targets)
+    assert int(errors[0, 0]) == 0
+    requests[1, count - 1] = 1
+    wire, errors = run(jnp.asarray(requests))
+    np.testing.assert_array_equal(wire, 0)
+    assert (int(errors[0, 0]), int(errors[1, 0])) == (1, count - 1)
+
+
+def test_direct_local_materialization_preserves_bytes_across_request_tiles():
+    from tpu_beam_search.beam_final_materialize import pallas_materialize_local_final
+
+    rng = np.random.default_rng(12)
+    parents = rng.integers(0, 256, (7, 256), dtype=np.uint8)
+    generators = np.stack([rng.permutation(256) for _ in range(30)]).astype(np.int32)
+    parent_ids = np.arange(129) % len(parents)
+    move_ids = np.arange(129) % len(generators)
+    targets = np.arange(129)[::-1] * 2
+    requests = np.zeros((4, 256), np.uint32)
+    requests[0, :129] = parent_ids
+    requests[2, :129] = targets
+    requests[3, :129] = move_ids.astype(np.uint32) << 16
+    requests[:, 129:] = 0xffffffff
+    frontier = np.full((320, 160), 255, dtype=np.uint8)
+    expected = frontier.copy()
+    expected[targets, :150] = parents[parent_ids[:, None], generators[move_ids, :150]]
+    expected[targets, 150:] = 0
+
+    materialize = jax.jit(
+        pallas_materialize_local_final, static_argnames=('state_len', 'interpret'))
+    inputs = tuple(map(jnp.asarray, (parents, generators, requests)))
+    count = jnp.array([129], jnp.uint32)
+    no_error = jnp.zeros((1, 128), jnp.uint32)
+    result = materialize(
+        *inputs, count, jnp.asarray(frontier), no_error, state_len=150, interpret=True)
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(materialize(
+        *inputs, count, jnp.asarray(frontier), no_error.at[0, 0].set(1),
+        state_len=150, interpret=True), frontier)
+    np.testing.assert_array_equal(materialize(
+        *inputs, count * 0, jnp.asarray(frontier), no_error, state_len=150,
+        interpret=True), frontier)

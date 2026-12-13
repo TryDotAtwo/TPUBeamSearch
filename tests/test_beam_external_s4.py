@@ -1,6 +1,7 @@
 import os
 import subprocess
 import pytest
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -25,6 +26,92 @@ def test_external_s4_uses_parent_high_low_route_not_payload_and_keeps_all_unique
         jnp.array([256],jnp.uint32),jnp.array([7],jnp.uint32),interpret=True)
     np.testing.assert_array_equal(actual,expected)
     assert int(count[0,0]) == 252
+
+
+def test_external_s4_keeps_all_ones_record_ahead_of_masked_padding():
+    from tpu_beam_search.beam_external_sort import pallas_external_stream4_dedup
+
+    maximum = np.uint32(0xffffffff)
+    words = np.full((8, 256), maximum, np.uint32)
+    # A masked record and a record beyond the count would both win on score.
+    words[6, [14, 255]] = 0
+    mask = np.zeros((1, 256), np.uint32)
+    mask[0, [12, 160, 255]] = 1
+
+    for limit, expected_count in ((255, 1), (12, 0)):
+        actual, count = pallas_external_stream4_dedup(
+            jnp.asarray(words), jnp.array([limit], jnp.uint32),
+            jnp.array([maximum], jnp.uint32), valid_mask=jnp.asarray(mask), interpret=True)
+        oracle = np.zeros_like(words)
+        oracle[6] = maximum
+        oracle[:, :expected_count] = maximum
+        np.testing.assert_array_equal(actual, oracle)
+        counts = np.zeros((1, 128), np.uint32)
+        counts[0, 0] = expected_count
+        np.testing.assert_array_equal(count, counts)
+
+
+def test_native_s4_packs_provenance_with_exact_batch_fallback():
+    from tpu_beam_search.beam_external_sort import (
+        pallas_external_stream4_dedup, pallas_external_stream4_dedup_batch,
+    )
+
+    width = 8192
+    counts = np.array([319, 177, 0, width - 1], np.uint32)
+    maximum = np.uint32(0xffffffff)
+    rng = np.random.default_rng(70301)
+    records = rng.integers(0, 2**32, (len(counts), 8, width), dtype=np.uint32)
+    records[:, 4] %= 1 << 20
+    records[:, 5] = 0
+    records[:, 7] &= 0x303ff
+    records[:, :4, 0] = records[:, :4, 1]
+    records[:, 4, :2] = 0, 1
+    records[:, 6, :2] = 3
+    records[:, 7, :2] = 0, 0x20000
+    records[:, :4, 4] = records[:, :4, 5]
+    records[:, 4, 4:6] = 439
+    records[:, 6, 4:6] = 35
+    records[:, 7, 4:6] = 0x10000, 0x003ff  # source rank outranks owner and action
+    records[:, :4, 6] = records[:, :4, 7]
+    records[:, 4, 6:8] = 439
+    records[:, 6, 6:8] = 35
+    records[:, 7, 6:8] = 0x10300, 0x101ff  # owner outranks action
+    records[0, :4, 3] = maximum  # legal sentinel-shaped hash
+    records[0, 4:, 3] = (2**20 - 1, 0, maximum, 0x303ff)
+    records[:, 5, -1] = maximum  # invalid lanes cannot disable packing
+
+    def oracle(data, limits, masks):
+        out = np.zeros_like(data)
+        out[:, 6] = maximum
+        counts_out = np.zeros((len(limits), 1, 128), np.uint32)
+        for job, (words, count, mask) in enumerate(zip(data, limits, masks, strict=True)):
+            live = np.flatnonzero((np.arange(width) < count) & mask)
+            ordered = live[np.lexsort(tuple(words[p, live] for p in (7, 4, 5, 6, 0, 1, 2, 3)))]
+            first = np.concatenate(([True], np.any(words[:4, ordered[1:]] !=
+                                                   words[:4, ordered[:-1]], axis=0)))
+            winners = ordered[first[:ordered.size]]
+            out[job, :, :winners.size] = words[:, winners]
+            counts_out[job, 0, 0] = winners.size
+        return out, counts_out
+
+    threshold = jnp.array([maximum], jnp.uint32)
+    masks = np.ones((len(counts), width), dtype=bool)
+    run = jax.jit(pallas_external_stream4_dedup_batch)
+    for plane, value in ((5, 0), (5, 1), (4, 2**20), (7, 1 << 18)):
+        data = records.copy()
+        data[1, plane, 0] = value  # one job may force a common exact-sort branch
+        actual = run(data, counts, threshold)
+        expected = oracle(data, counts, masks)
+        for got, want in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(got, want)
+
+    masks[1, 0] = False
+    data[1, 5, 0] = maximum
+    result, result_count = pallas_external_stream4_dedup(data[1], counts[1:2], threshold,
+        valid_mask=masks[1:2].astype(np.uint32))
+    expected, expected_count = oracle(data, counts, masks)
+    np.testing.assert_array_equal(result, expected[1])
+    np.testing.assert_array_equal(result_count, expected_count[1])
 
 
 @pytest.mark.skipif(not os.environ.get('BEAM_SOURCE_ORACLE'),reason='source CPU oracle not configured')

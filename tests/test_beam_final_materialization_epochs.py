@@ -66,7 +66,7 @@ def test_eight_rank_epoch_loop_traces_dynamic_common_bound():
     state=FinalMaterializationState(jax.ShapeDtypeStruct((128,160),jnp.uint8),
         u32((1,5,128)),u32((1,128)),u32((2,128)),u32((1,128)),
         u32((2,128)),u32((1,128)))
-    prepared=(u32((7,128)),u32((3,128)),u32((8,128)),u32((3,128)),u32((1,128)))
+    prepared=(u32((4,128)),u32((3,128)),u32((5,128)),u32((3,128)),u32((1,128)))
     call=make_final_materialization_epochs(SimpleNamespace(size=8),
         state_len=150,move_count=2,request_capacity=128,history_capacity=128)
     trace=jax.make_jaxpr(call,axis_env=[('core',8)])(state,

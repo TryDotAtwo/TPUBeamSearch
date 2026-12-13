@@ -6,6 +6,444 @@ The implementation is developed here first. Kaggle launchers clone an exact
 Git commit; published run reports preserve source pins. New result JSON should
 also include the SHA explicitly (some historical artifacts do not).
 
+## Ordinary rank-sharded search API
+
+For an ordinary permutation graph, prepare the goal, move table and scorer
+once, then pass an unpadded starting state to each search:
+
+```python
+from tpu_beam_search import prepare_permutation_search
+
+session = prepare_permutation_search(
+    generators, goal, score_ring, weights, mesh=mesh,
+    beam_width=1000, max_steps=4, touch_bfs_radius=1,
+)
+result, solutions = session.search(start)
+```
+
+The mesh has one local axis named `core`. A generator row gives the input
+position of each output byte, so move `m` applies as `state[generators[m]]`.
+The `score_ring(parents, weights)` callback takes device-resident logical
+byte rows and returns one score or `uint32` key per parent and move. The
+session binds the graph, weights, geometry and total move budget. Each start
+must have the same byte multiset as the goal and gets fresh history.
+Returned solutions have replayed to the logical goal.
+For a scalar model, pass `score_mode="scalar_children"`: the callback then
+receives the ordered children from one parent ring and returns `[children]`
+or `[children, 1]`. Preparation uses the session's own generators and restores
+the parent-by-move tile before the ordinary quantizer and S2. The default
+`"parent_q"` passes parents directly, preserving the existing split Q scorer.
+Set `touch_bfs_radius=0` for direct goal checks. Positive radius uses the
+prepared K1 neighborhood and supports up to 32 moves. Its full inverse
+move tree must fit `touch_bfs_max_entries`. Direct checks also support
+`sparse_s2=True`. State width is at most 256 bytes, and the requested
+beam/window must fit the existing A/B plan.
+
+For a long search, accepted history can live in files rather than accumulating
+in host RAM:
+
+```python
+result, solutions = session.search(start, history_directory="/path/to/history")
+print(result.published.history.directory)
+```
+
+Each search creates a unique directory. Wide history preserves the uint64
+parent and uint32 route; compact history stays in its existing uint32 form.
+The checked-device path transfers and writes bounded chunks and finishes all
+rank writes before publishing a depth. Earlier accepted files survive a failed
+write and are retained after the result is released. The caller manages their
+storage and cleanup. This option changes host storage and adds disk I/O; its
+throughput has not been measured on TPU. Omitting it uses the existing RAM
+backend. The directory is a runtime input, separate from compiled geometry.
+
+For donor-style bounded collection, select the mode when preparing a session:
+
+```python
+session = prepare_permutation_search(
+    generators, goal, score_ring, weights, mesh=mesh,
+    beam_width=1000, max_steps=8,
+    solution_mode="collect", collect_extra_depths=1,
+    max_collected_solutions=2000,
+)
+result, solutions = session.search(start)
+```
+
+Paths are replayed and deduplicated by their complete move sequence. The
+donor's hit ordering chooses which paths fit the limit. The search stops
+before publishing its terminal attempted layer, returning
+`collection_capacity` or `collection_window`; `depths_completed` counts only
+published layers. A device fatal or raw solved-buffer overflow takes priority.
+`solved_capacity` separately bounds raw hits per rank within one forward depth
+(default 1024 with either explicit solution mode). Overflow returns `solved_overflow`, rather
+than silently dropping paths to meet the unique-solution cap. Explicit
+`solution_mode` takes precedence over `stop_on_found`. Leaving it unset
+preserves the existing first-stop or full-budget diagnostic collect behavior.
+The bounded policy passed on two physical v5e ranks: both stop reasons, exact
+replay, a remote-rank solution and two starts in the same prepared session.
+This is separate from the archived legacy collect results.
+
+If a paged finalization is interrupted after donating the old arena, the
+original interruption exposes `recover_accepted_depth()`. Calling it explicitly
+rebuilds the prior accepted frontier from its history. Cancellation itself
+does not start that potentially expensive replay. Ordinary write exceptions
+still attempt recovery automatically and expose `recovered_depth` on success.
+Recovery follows backpointers in bounded batches through
+`history.read_many(rank, layer, indices)`. Compact layers stay packed while
+only requested entries are decoded; file-backed recovery does not create
+full `.wide` copies of compact layers. Accepted transfers still complete
+before readable old arena storage is consumed. The current wide paged history
+format and its transfer volume are unchanged.
+
+For capacity planning, `plan_permutation_search_geometry` accepts
+`beam_width="max"` with an explicit per-rank `hbm_budget_bytes`. It finds the
+largest width under the existing named-array estimate, including padded
+frontiers, publication, resident A/B, local/peer reserve and supplied weight
+bytes. Fixed shard and parent-window settings remain fixed. The search covers
+each storage layout separately: a larger width can use less memory when
+indexed finalization replaces a full DMA staging arena.
+
+This is a planning limit. XLA temporaries, allocation peaks and full-layer
+execution remain separate measurements. `prepare_permutation_search` still
+requires a numeric width; it rejects `"max"` before preparing device calls
+because a donor-style working maximum also requires full-layer verification
+and a throughput comparison. The planner does not label an unexecuted width
+as that verified working maximum.
+
+On eight physical v5e ranks, K=470,253,568 completed one compile-free full
+K-to-K layer in 1179.404 s with ready file-backed history, exact sampled
+replay and all 32 ring slots Free. This S127/P256/B524288 run uses one
+96-byte frontier and the four-word private selection/request carrier. It
+passes the former second-layer `stage_paged` OOM boundary. The largest
+reported allocator high-water is 16,589,816,320 bytes on one rank. This is
+the largest verified width, not an absolute memory or speed limit. The older
+S64 K=236,978,176 result remains separate: 385.514 s per warm full layer.
+The new S127 timing projects about 34.64 hours for 111 depths, so this
+capacity profile does not meet the 11.5-hour target. Execution on actual
+Kaggle remains unverified.
+
+A separate physical check of the current tiled TPU initializer allocated the
+same arena capacity in 0.748 s, including 0.527 s backend compilation, with
+no host-upload fallback. Root, padding and metadata samples matched on all
+eight ranks. Import and device discovery are outside that initializer time;
+the full search above used the earlier initializer. The new initializer has
+focused CPU equivalence checks and this physical boundary check.
+See the dated [port ledger](docs/TPU_PORT_LEDGER.md) for separate source scopes.
+
+With `history_directory`, checked wide device history can retain five bytes
+per Cube555 record on disk when parent indices fit 26 bits and source/owner
+fit three bits each. Publication validates the actual previous-rank counts
+before packing; unsupported bounds keep the wide format. Sparse replay and
+recovery decode only requested records. Device history and its 12-byte
+transfer format are unchanged. The scale CLI exposes the same store through
+`--history-directory`; its reports distinguish transport, retained payload
+and actual file bytes. Public search/replay and paged recovery/retry passed
+the focused CPU checks. The physical S127 run retained 5,995,415,345 bytes
+across its eight accepted depths, exactly five bytes per accepted state.
+
+The ordinary Cube555 scale runner can measure a working width on an already
+allocated TPU. It loads the actual scorer before sizing the first candidate,
+then runs numeric searches in sequential fresh processes using the same
+device, source, cache and fixed geometry:
+
+```bash
+PYTHONPATH=src:. python -m benchmarks.beam_cube555_scale_physical_gate \
+  --dataset "$DATASET" --artgor-source "$ARTGOR" --output "$OUT" \
+  --chips 8 --beam max --parents 256 --shards 64 --rings 16 \
+  --final-chunk 4096 --s3-peer-batch-size 4 \
+  --reuse-frontier --packed-frontier-moves \
+  --scramble-seed 20261204 --scramble-depth 4096 \
+  --full-layers 1 --deadline-seconds "$APPROVED_SECONDS"
+```
+
+It compares at most three adjacent halvings. A width qualifies only after
+a full, compile-free K-to-K layer, completed history transfer, exact sampled
+replay and all ring slots Free. Its per-parent throughput must retain at
+least 80% of that measured at half the width. The JSON separates
+`named_beam_width` from `verified_working_beam_width`; underfill, a deadline
+or an unrelated runtime error cannot establish the latter. Only a typed
+accelerator HBM allocation failure permits an OOM fallback. An optional
+`--hbm-budget-bytes` caps the smallest discovered per-device allocator limit.
+This procedure verifies the supplied geometry and workload; it does not
+search every geometry or establish a universal maximum.
+Timing projections preserve the actual contiguous ordinary search prefix,
+including cold compilation, and extrapolate only missing depths from complete
+untraced warm K-to-K layers. Profiled/retried layers cannot supply that
+baseline. Reports distinguish measured coverage and prediction; a future
+suffix without a qualifying warm sample has no numeric forecast.
+
+The four-rank Cube555 geometry used for the full-width K=1,048,576
+benchmark can be requested explicitly. For the exact split Artgor scorer,
+prepare its input for the logical 150 bytes accepted by this API:
+
+```python
+from tpu_beam_search import ArtgorExactConfig, prepare_artgor_exact_inference
+
+score_ring, weights, _ = prepare_artgor_exact_inference(
+    params, mesh=mesh, config=ArtgorExactConfig(prefix_bm=256), state_storage_len=150,
+)
+session = prepare_permutation_search(
+    generators, goal, score_ring, weights, mesh=mesh,
+    beam_width=1_048_576, max_steps=12, parents_per_slot=448,
+    rings_per_consume=16, final_chunk_width=4096, shard_count=64,
+    sparse_s2=True, zobrist_seed=0x555E4,
+)
+result, solutions = session.search(start)
+```
+
+`max_steps` is the total move budget fixed for this session. The start can
+change between searches. Both this configuration and the benchmark use
+160-byte engine rows and the same seeded hash table for Cube555's labels
+0 through 149. The public scorer sees 150-byte input rows. The benchmark
+passes all 160 bytes to the scorer, which slices them internally. The
+benchmark timings apply to its compiled scorer boundary.
+
+`ArtgorExactConfig(precision="cuda_fp16_reference")` is an optional numerical
+reference for the donor's FP16 body and FP32 readout. Prepare it from original
+FP32 checkpoint parameters: it rounds weights through FP16 and retains those
+values for the existing two-dispatch scorer, with explicit body rounding and
+FP32 readout. Already-BF16 parameters and the staged BF16 assembly are rejected.
+This mode uses FP32 operations to emulate the boundaries; it is not direct FP16
+MXU execution. On four physical v5e with the fixed K1M corpus, pre-Hash128 flat
+top-K overlap with native CUDA rose from 94.24% to 99.65%; exact keys still
+differ. Warm scoring through keys took 0.574 s versus 0.144 s for BF16.
+The existing isolated scorer accepts `--scorer-only --scorer-precision
+cuda_fp16_reference` for this comparison. The default remains BF16; the
+published BF16 full-search timings and Kaggle cache profile do not apply to
+this mode. See the [physical precision report](docs/TPU_PORT_LEDGER.md#2026-12-12-physical-precision-reference-on-the-paired-native-corpus).
+
+### Explicit buffers and call sets
+
+The package-level API exposes the normal search driver, state allocation and
+host replay. Build the compiled calls with `make_sharded_search_calls`, then
+create the rank-sharded scratch once for their fixed geometry:
+
+```python
+from tpu_beam_search import (
+    initialize_candidate_round_state,
+    make_sharded_search_state_templates,
+    prepare_sharded_search_session,
+    replay_sharded_search_result,
+)
+
+templates = make_sharded_search_state_templates(
+    mesh,
+    shard_count=shard_count,
+    bank_capacity=bank_capacity,
+    histogram_width=histogram_width,
+    frontier_capacity=frontier_capacity,
+    state_width=state_width,
+)
+round_state = initialize_candidate_round_state(templates.round_state)
+session = prepare_sharded_search_session(
+    calls,
+    ring_count=ring_count,
+    round_state_template=round_state,
+    final_state_template=templates.final_state,
+    weights=weights,
+    generators=device_generators,
+    central=device_goal,
+    zobrist=device_zobrist,
+    beam=beam,
+    force=force,
+    neutral=neutral,
+    parents_per_slot=parents_per_slot,
+    slot_count=slot_count,
+)
+result = session.search(initial_frontiers, initial_counts, max_depth=max_depth)
+checks = replay_sharded_search_result(
+    result, initial_state, logical_generators, goal_state
+)
+```
+
+`calls` comes from `make_sharded_search_calls`; search inputs are one already
+device-resident `uint8 [capacity, state_width]` frontier per mesh rank and one
+live count per rank. A session reuses its compiled calls and bounded ring pool,
+while each `search` starts with fresh solved/error state and history. Calls on
+one session are serial. Finalization keeps selected children on their parent
+rank up to its quota and sends surplus children to ranks with free slots.
+If the sole initial state already equals the goal, `search` returns
+`already_at_goal` and replay checks an empty move sequence. A zero move budget
+leaves the initial frontier in place without expanding it.
+Replay reconstructs stored history and checks final
+state bytes; inspect each returned item's `replay.reached_goal` before counting
+a path as a solution. Frontier publication remains single-host; this API does
+not claim a multi-host search contract.
+
+Ordinary calls number candidate payloads within each logical ring. Parent
+indices remain absolute uint64 values within their source rank, so a depth
+with more than 2^32 generated candidates does not overflow a payload counter.
+Explicit ingest keeps its checked uint32 payload ABI. Diagnostic callers of
+`make_sharded_search_calls` can select `ring_relative_payload=False` when
+their capture format requires depth-wide IDs.
+
+`max_depth` counts forward expansions. For the donor's total move limit,
+call `plan_sharded_search_budget(max_steps, touch_bfs_radius)` before building
+the search calls. Its effective K1 radius is `min(touch_bfs_radius, max_steps - 1)`
+for a positive budget, and zero for a zero budget. For a positive effective
+radius, build a `K1Neighborhood` with `prepare_k1_neighborhood` from
+`tpu_beam_search.beam_k1_neighborhood`. Supply its `table.words` as the
+`k1_table_example` and its `table.bucket_count` as the `bucket_count` when
+building `calls`. At radius zero, build immediate-child calls.
+
+Pass `max_steps` and the requested `touch_bfs_radius` to
+`prepare_sharded_search_session`. For a positive effective radius, also pass
+the host `k1_neighborhood`. The worst-case neighborhood size must fit
+`touch_bfs_max_entries`, which defaults to 1,048,576. Call
+`session.search(initial_frontiers, initial_counts)` with one live start.
+The session can run multiple starts with that budget. It checks the total
+length and replays solutions against the goal bytes.
+Pass `k1_neighborhood=session.k1_neighborhood` to `replay_sharded_search_result`
+to inspect the reconstructed moves. The public total-budget mode uses K1.
+The low-level `max_depth` mode also accepts a K2 suffix table and replays its
+moves before the K1 route to the goal.
+
+## Kaggle TPU notebook
+
+[Cube555 TPU notebook](notebooks/cube555_tpu_beam_q.ipynb) uses the public
+session API, eight local TPU chips by default, the pinned ResMLPQ loader and
+exact replay. Attach `cube555_tpu_beam_q_inputs.zip` as a Kaggle dataset file.
+The checkpoint and puzzle data download when internet is enabled; offline
+inputs can be attached separately. Configure the beam, depth and disk-history
+directory in the first cell.
+
+With current source, `TPUBS_PACKED_FRONTIER_MOVES=1` enables packed local
+materialization and `TPUBS_S3_PEER_BATCH_SIZE=4` selects the eight-chip peer
+waves used in the measured 235M run. These options are recorded in the search
+JSON and executable-cache profile. Missing fields in an old cache mean its
+original defaults; that cache is not reused for different execution options.
+The named profile does not establish a fresh Kaggle timing or cache hit.
+
+To package current code from a checkout, without depending on old run folders:
+
+```bash
+python notebooks/run_cube555_tpu_cache.py --package-source dist/cube555_tpu_beam_q_inputs.zip
+```
+
+This copies the pinned model loader from the shipped input ZIP and packages
+the current Python sources. It does not carry an old executable cache into
+the changed release. The shipped ZIP remains unchanged unless selected as
+the output explicitly.
+
+For precompiled startup on a compatible TPU, use the same launcher to build
+a cache and verify its hits in a fresh process:
+
+```bash
+python notebooks/run_cube555_tpu_cache.py --source-tar source.tar.gz \
+  --artgor-source /path/to/pinned-loader --dataset /path/to/cube555-data \
+  --output /path/to/verified-cache
+```
+
+Attach its `tpubeamsearch-xla-cache.tar.gz` alongside the input ZIP. The
+notebook checks source, model, geometry, runtime, TPU topology and XLA flags.
+A compatible cache was verified on Google Cloud v5e-8; compatibility with
+the actual Kaggle runtime remains unverified. That archived verification
+uses its frozen source and profile, rather than a newly packaged snapshot.
+Missing or incompatible caches
+compile once into writable storage. `TPUBS_REQUIRE_PRECOMPILED=1` instead
+requires matching executables and their observed hits. These choices do not
+make an oversized beam or retained history fit the Kaggle host or TPU memory.
+
+## Native TorchTPU comparison
+
+`tpu_beam_search.torch_beam.TorchBeamSearch` provides a separate ATen search
+path for the immediate-child Cube555 profile. Each TPU worker prepares one
+session with its device-local model, frontier and A/B banks. S3 sends
+counted rows to hash owners. Request 2 deduplicates the logical A/B union
+to refresh the global cutoff, then checks room for local and incoming rows.
+Ordinary S5 updates read the histograms published with completed S4 jobs.
+The multi-rank period counts physical A/B banks.
+Finalization applies selected moves at their parent ranks and sends full
+state bytes with history only for the balance surplus. Stripes without
+surplus skip the full-state response exchange. The paired runner checks the
+actual balance movement against the minimum implied by published backpointers
+after timing. S1–S5 follow CUDA main `dfa62e9` and placement follows the CUDA
+branch `3afd74a`. The distributed Torch path checks credit, then plans the
+local append, the S4 claim and the aggregate receive in CUDA order. Torch
+schedules rings and completes S4 jobs serially on the host. The search
+covers the single-host, direct-goal Cube555 profile.
+
+For a complete single-start search call `TorchBeamSearch.search(start,
+max_steps=...)` on all ranks, with a uint8 state on rank zero and `None`
+elsewhere. It returns a byte-replayed move sequence, or a terminal status.
+The accepted parent/route pages stay on their devices during the search.
+After a hit, the host reads one backpointer per depth for replay.
+
+`TorchBeamSearch.run_collecting_depth(..., solved_capacity=N)` runs through
+publication while collecting up to `N` direct hits per rank. It returns the
+depth result and rank-local solved metadata with the attempted count and
+overflow flag. The timed runner uses `run_depth` with hit collection disabled.
+
+Run the physical series on a Linux v5e-4 TPU VM. The script installs native
+`torch_tpu` in a separate virtual environment, runs competition row 40
+with byte replay, then measures the same frozen K=1,048,576 input as the
+Pallas comparison. The first call, one separate warmup, and each measured
+host-history-ready layer are reported separately.
+
+```bash
+bash benchmarks/run_cube555_torchtpu_v5e.sh /tmp/cube555-torchtpu
+```
+
+For existing weights, the individual entry point is
+`python -m benchmarks.beam_cube555_torchtpu --help`. Use `--device cpu`
+for local verification. The archived physical v5e-4 run for the frozen
+input recorded a median of 30.401 s over three repetitions after the
+104.923 s first layer with compilation. The Pallas build measured on the
+same VM took 2.960 s per warm layer on the same input, or 10.27× the
+TorchTPU throughput. The later Pallas build with packed history, sparse
+S2, native S4 sorting and packed final provenance measured 0.931 s on
+v5e-4. Its complete frontier and history matched the earlier Pallas
+control on the frozen input.
+The participant's Kaggle implementation took 1.650 s on the same input
+and uses a per-peer quota and owner-local Hash64 selection. Pallas uses
+exact global selection after Hash128 A/B deduplication. Both comparison
+endpoints include host-ready history. The trained comparison uses each
+backend's own BF16 scores.
+Use the default dense ATen mode compiled by OpenXLA as the TorchTPU
+baseline. Use `--sparse-s2` on
+the same input to test exact per-move hash and goal corrections through
+the native Torch compiler.
+Pass the launcher’s `paired-k1048576.json` as `--paired-torch-tpu-report`
+to `benchmarks.beam_cube555_model_search_physical_gate` with
+`--paired-frontier` to include the warm ratio in subsequent Pallas reports.
+
+For the matching Pallas run, use the current checkout on the same v5e-4
+and the Torch runner's frozen `cube555-k1048576.u8`. The command uses 448
+parents per ring per rank and 16 rings per consume window. Pass the
+participant's matched-input `kaggle-paired.json` to verify the Kaggle ratio.
+On the current same-VM comparison, both engines started each measured
+depth from identical frozen K1M parents. The medians through host-ready
+history were 0.716 s for Pallas and 1.651 s for Kaggle, a 2.30× throughput
+ratio. Pallas used the public preparation and ordinary depth executor.
+See [the physical run details](docs/TPU_PORT_LEDGER.md#current-same-frontier-k1m-comparison).
+
+```bash
+PYTHONPATH=src JAX_PLATFORMS=tpu python -m benchmarks.beam_cube555_model_search_physical_gate \
+  --dataset "$CUBE555_DATASET" --artgor-source "$ARTGOR_SOURCE" \
+  --checkpoint "$CUBE555_DATASET/model/q555_2k_BEST.pt" \
+  --paired-frontier "$FROZEN_FRONTIER" --paired-torch-tpu-report "$TORCH_REPORT" \
+  --paired-kaggle-report "$KAGGLE_REPORT" \
+  --beam-count 1048576 --parents-per-slot 448 --rings-per-consume 16 \
+  --sparse-s2 --final-birth-placement --final-materialize-chunk-candidates 4096 \
+  --paired-repetitions 3 --paired-compiled-memory --output "$PALLAS_OUTPUT"
+```
+
+For up to four ranks, 32 moves and 2²² parent slots per rank, Pallas writes
+each history entry as one `uint32` in the final target slot. It retains this
+representation on the host and decodes the entries needed for replay. Larger
+configurations use the wide format with a 64-bit parent index. Use
+`--wide-history` to measure the wide format on the same matched input.
+
+Run the same four-worker module with
+`--fixed-key-frontier INPUT.npz --expected-publication ORACLE.npz` in place
+of `--frontier` and `--checkpoint` to check exact selection and delivery.
+For the archived row-37 oracle, use `--beam 4097 --parents-per-ring 256
+--shards 64 --bank 32768 --receive 8192`. The oracle
+contains the selected states and their history in the original donor
+selection order. The verifier applies birth placement and compares every
+published slot, including the cutoff and the number sent for balance.
+The check passed on four physical v5e chips at width 4,097. Five rings
+published with cutoff 1181. All state bytes and history records matched.
+
 ## Public collaboration
 
 TPUBeamSearch is a public open-source project. The maintainer explicitly

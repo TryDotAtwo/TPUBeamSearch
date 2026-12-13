@@ -1,5 +1,6 @@
 import importlib.util
 import numpy as np
+import jax
 import jax.numpy as jnp
 import pytest
 
@@ -27,3 +28,15 @@ def test_histogram_empty_and_one_run_spanning_every_tile(valid,want):
     expected = np.zeros((1,128),np.uint32)
     expected[0,127] = want
     np.testing.assert_array_equal(actual,expected)
+
+
+def test_large_histogram_trace_has_no_wide_pallas_search_gather():
+    from tpu_beam_search.beam_s4_histogram import pallas_score_histogram
+    traced = jax.make_jaxpr(
+        lambda words,count: pallas_score_histogram(
+            words,count,bins=8192,interpret=False))(
+                jax.ShapeDtypeStruct((8,8192),jnp.uint32),
+                jax.ShapeDtypeStruct((1,),jnp.uint32))
+    # Mosaic cannot lower the old binary-search gather from [8,8192] into
+    # each [8,128] search tile. The score histogram must stay tile-bounded.
+    assert 'pallas_call[' not in str(traced)

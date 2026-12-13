@@ -139,6 +139,8 @@ def prepare_artgor_exact_beam_runtime(
     state_storage_len: int = 150,
     interpret: bool = False,
 ) -> ArtgorExactBeamRuntime:
+    if exact_config.precision != "bf16":
+        raise ValueError("the staged Artgor beam assembles BF16 scores and requires bf16 precision")
     inference, weights, architecture = prepare_artgor_exact_inference(
         params,
         mesh=mesh,

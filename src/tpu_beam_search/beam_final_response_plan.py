@@ -14,7 +14,7 @@ def pallas_final_response_plan(parents,generators,snapshots,counts,error,target_
     destination frontier capacities, never received chunk sizes. Parents and
     generators must already have the materializer's aligned tile width.
 
-    A request epoch can produce world_size*128 responses for one destination.
+    A request epoch can produce world_size*chunk_width responses for one destination.
     Its caller must execute up to world_size response chunks on EVERY rank
     (or collectively agree a smaller bound), even for empty/error ranks.
     Use make_final_response_chunk_call for collective error agreement and
@@ -22,7 +22,9 @@ def pallas_final_response_plan(parents,generators,snapshots,counts,error,target_
     coverage, accumulated history and scratch lifetime remain caller-owned.
     """
     if (type(world_size) is not int or not 1<=world_size<=128
-            or snapshots.shape!=(world_size,4,128)
+            or snapshots.ndim!=3 or snapshots.shape[0]!=world_size
+            or snapshots.shape[1]!=4 or snapshots.shape[2]<128
+            or snapshots.shape[2]%128
             or target_counts.shape!=(world_size,) or target_counts.dtype!=jnp.uint32):
         raise ValueError('invalid final response plan geometry')
     wire,validation,control,requests = pallas_materialize_final_snapshots(

@@ -1,13 +1,17 @@
 """HBM-staged compare/exchange primitives for scalable candidate sorting.
 
-Each pass touches aligned candidate tiles and writes a separate HBM buffer.
-Composing the bitonic network remains a JAX orchestration responsibility; no
-kernel materializes the whole candidate array in VMEM.
+Inter-tile passes exchange aligned blocks through HBM. Consecutive passes
+whose partners share a tile run together while the tile is in VMEM.
 """
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
+from .beam_hash import hash128_owner, hash128_shard, pallas_route_hashes
+from .beam_stream3_capacity import MAX_BANK_CAPACITY
+
+_STREAM3_HASH_ORDER = (3, 2, 1, 0, 4, 5, 6)
+NATIVE_WINNER_SORT_LIMIT = 8192
 
 def pallas_mark_sorted_unique(data, *, tile_candidates=128, interpret=False):
     """Mark first valid Hash128 in globally sorted 11-plane records.
@@ -54,6 +58,22 @@ def pallas_mark_sorted_unique(data, *, tile_candidates=128, interpret=False):
         name='beam_external_mark_unique')(data, data)
 
 
+def _exchange_candidates(value, partner, position, *, key_planes, size, stride,
+                         validity_plane):
+    less = jnp.zeros(position.shape, jnp.bool_)
+    equal = jnp.ones(position.shape, jnp.bool_)
+    for plane in key_planes:
+        a, b = value[plane], partner[plane]
+        if plane == validity_plane:
+            a, b = jnp.uint32(1) - a, jnp.uint32(1) - b
+        less = less | (equal & (a < b))
+        equal = equal & (a == b)
+    want_min = (((position & jnp.uint32(size)) == 0)
+                == ((position & jnp.uint32(stride)) == 0))
+    swap = (want_min & ~less & ~equal) | (~want_min & less)
+    return jnp.where(swap[None, :], partner, value)
+
+
 def pallas_compare_exchange_pass(data, *, key_planes, size, stride,
                                  tile_candidates=128, validity_plane=None,
                                  interpret=False):
@@ -90,18 +110,9 @@ def pallas_compare_exchange_pass(data, *, key_planes, size, stride,
             partner = jnp.take_along_axis(value, gather_index, axis=1)
         else:
             partner = partner_ref[...]
-        less = jnp.zeros((tile_candidates,), jnp.bool_)
-        equal = jnp.ones((tile_candidates,), jnp.bool_)
-        for plane in key_planes:
-            a, b = value[plane], partner[plane]
-            if plane == validity_plane:
-                a, b = jnp.uint32(1) - a, jnp.uint32(1) - b
-            less = less | (equal & (a < b))
-            equal = equal & (a == b)
-        want_min = (((global_index & jnp.uint32(size)) == 0)
-                    == ((global_index & jnp.uint32(stride)) == 0))
-        swap = (want_min & ~less & ~equal) | (~want_min & less)
-        output_ref[...] = jnp.where(swap[None, :], partner, value)
+        output_ref[...] = _exchange_candidates(
+            value, partner, global_index, key_planes=key_planes, size=size,
+            stride=stride, validity_plane=validity_plane)
 
     own_spec = pl.BlockSpec(tile_shape, lambda block: (0, block))
     partner_spec = pl.BlockSpec(
@@ -119,131 +130,392 @@ def pallas_compare_exchange_pass(data, *, key_planes, size, stride,
     )(data, data)
 
 
+def _pallas_tile_sort_passes(data, *, passes, key_planes, tile_candidates,
+                             validity_plane, interpret):
+    """Run a contiguous section of the network with tile-local partners."""
+    def kernel(source, output):
+        local = jnp.arange(tile_candidates, dtype=jnp.uint32)
+        position = jnp.uint32(pl.program_id(0) * tile_candidates) + local
+        value = source[...]
+        for size, stride in passes:
+            indices = jnp.broadcast_to((local ^ jnp.uint32(stride))[None, :], value.shape)
+            partner = jnp.take_along_axis(value, indices, axis=1)
+            value = _exchange_candidates(
+                value, partner, position, key_planes=key_planes, size=size,
+                stride=stride, validity_plane=validity_plane)
+        output[...] = value
+
+    tile = pl.BlockSpec((data.shape[0], tile_candidates), lambda block: (0, block))
+    return pl.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct(data.shape, jnp.uint32),
+        in_specs=(tile,), out_specs=tile, grid=(data.shape[1] // tile_candidates,),
+        interpret=interpret, name=f'beam_external_bitonic_tile_s{passes[-1][0]}',
+    )(data)
+
+
 def pallas_external_bitonic_sort(data, *, key_planes, tile_candidates=128,
                                  validity_plane=None, interpret=False):
-    """Compose aligned HBM compare/exchange passes into a global sort."""
-    if data.ndim != 2:
-        raise ValueError('data must be rank two')
-    capacity = data.shape[1]
+    """Run the bitonic network with tile-local passes fused between exchanges."""
+    if data.ndim != 2 or data.dtype != jnp.uint32:
+        raise ValueError('data must be uint32 [planes,N]')
+    planes, capacity = data.shape
     if capacity < 2 or capacity & (capacity - 1):
         raise ValueError('capacity must be a power of two')
-    result = data
-    size = 2
+    if (not isinstance(tile_candidates, int) or tile_candidates < 128
+            or tile_candidates & (tile_candidates - 1) or capacity % tile_candidates):
+        raise ValueError('tile must be a power of two >=128 dividing capacity')
+    key_planes = tuple(key_planes)
+    if (not key_planes or any(not isinstance(p, int) or not 0 <= p < planes
+                              for p in key_planes)):
+        raise ValueError('key planes must index data')
+    if validity_plane is not None and validity_plane not in key_planes:
+        raise ValueError('validity plane must be one of the key planes')
+
+    local_passes = tuple((size, stride)
+                         for size in (1 << k for k in range(1, tile_candidates.bit_length()))
+                         for stride in (size >> k for k in range(1, size.bit_length())))
+    options = dict(key_planes=key_planes, tile_candidates=tile_candidates,
+                   validity_plane=validity_plane, interpret=interpret)
+    result = _pallas_tile_sort_passes(data, passes=local_passes, **options)
+    size = 2 * tile_candidates
     while size <= capacity:
         stride = size // 2
-        while stride:
+        while stride >= tile_candidates:
             result = pallas_compare_exchange_pass(
-                result, key_planes=key_planes, size=size, stride=stride,
-                tile_candidates=tile_candidates,
-                validity_plane=validity_plane, interpret=interpret)
+                result, size=size, stride=stride, **options)
             stride //= 2
+        local_passes = tuple((size, tile_candidates >> k)
+                             for k in range(1, tile_candidates.bit_length()))
+        result = _pallas_tile_sort_passes(result, passes=local_passes, **options)
         size *= 2
     return result
 
 
+def _sort_and_mark_winners(data, *, mode, tile_candidates, interpret):
+    if mode == 'stream3':
+        keys = (9, 3, 2, 1, 0, 6, 8, 10)
+    elif mode == 'stream4':
+        keys = (9, 3, 2, 1, 0, 6, 5, 4, 7, 10)
+    else:
+        raise ValueError('unknown candidate winner order')
+    data = pallas_external_bitonic_sort(
+        data, key_planes=keys, validity_plane=9,
+        tile_candidates=tile_candidates, interpret=interpret)
+    return pallas_mark_sorted_unique(
+        data, tile_candidates=tile_candidates, interpret=interpret)
+
+
+def _survivor_ranks(live, tile_candidates):
+    """Count predecessors with a device prefix inside and across tiles."""
+    tiles = live.reshape((-1, tile_candidates)).astype(jnp.int32)
+    prefixes = jax.lax.cumsum(tiles, axis=1)
+    tile_counts = prefixes[:, -1]
+    totals = jax.lax.associative_scan(jnp.add, tile_counts)
+    tile_offsets = (totals - tile_counts)[:, None]
+    return (tile_offsets + prefixes - tiles).reshape(live.shape), totals[-1]
+
+
+def pallas_sort_unique_candidates(data, *, mode, tile_candidates=128, interpret=False):
+    """Choose one winner per Hash128 and stably move winners to the front.
+
+    Stream4 chooses by score, full parent index, packed route, then input
+    position. A prefix partition retains Hash128 order for the winners and
+    the existing relative order of the remaining records.
+    """
+    data = _sort_and_mark_winners(
+        data, mode=mode, tile_candidates=tile_candidates, interpret=interpret)
+    live = data[9] != 0
+    preceding_live, count = _survivor_ranks(live, tile_candidates)
+    source = jnp.arange(data.shape[1], dtype=jnp.int32)
+    destination = jnp.where(live, preceding_live, count + source - preceding_live)
+    return jnp.zeros_like(data).at[:, destination].set(data, unique_indices=True)
+
+
 def pallas_external_stream3_dedup(words, payload, count, threshold, *,
-                                  tile_candidates=128, interpret=False):
+                                  valid_mask=None, tile_candidates=128,
+                                  interpret=False):
     return _pallas_external_dedup(words,payload,count,threshold,
-        mode='stream3',tile_candidates=tile_candidates,interpret=interpret)
+        mode='stream3',valid_mask=valid_mask,
+        tile_candidates=tile_candidates,interpret=interpret)
 
 
-def pallas_external_stream4_dedup(words,count,threshold,*,tile_candidates=128,interpret=False):
-    """HBM-staged S4 semantics, no shard cap; not resident publication yet.
-
-    The unused payload plane borrows a metadata view. S4 winner keys never
-    inspect it: score, full uint64 parent, then route choose the winner.
-    """
-    return _pallas_external_dedup(words,words[:1],count,threshold,
-        mode='stream4',tile_candidates=tile_candidates,interpret=interpret)
+def pallas_external_stream4_dedup(words,count,threshold,*,valid_mask=None,
+                                 tile_candidates=128,interpret=False):
+    """Return S4 winners by score, full uint64 parent index, then route."""
+    return _pallas_external_dedup(words,None,count,threshold,
+        mode='stream4',valid_mask=valid_mask,
+        tile_candidates=tile_candidates,interpret=interpret)
 
 
-def _pallas_external_dedup(words,payload,count,threshold,*,mode,
-                          tile_candidates=128,interpret=False):
-    """HBM-staged S3 threshold/sort/unique/compact baseline, before routing.
+def pallas_external_stream4_dedup_batch(words, counts, threshold, *, interpret=False):
+    """Apply the S4 winner order to independent native sort rows."""
+    if not _use_packed_stream4_provenance(words.shape[-1]):
+        def dedup(record, count):
+            return pallas_external_stream4_dedup(record, count[None], threshold, interpret=interpret)
 
-    Count must be in [0,N]; payload IDs identify source records. No beam cap
-    is applied. Bitonic compaction is deliberately a correctness baseline.
-    The temporary limit bounds the separate count-reduction control window.
-    """
+        return jax.vmap(dedup)(words, counts)
+
+    def live_mask(record, count):
+        return _external_live_mask(record, None, count[None], threshold, None, 'stream4', 128)
+
+    return _packed_stream4_prefix(words, jax.vmap(live_mask)(words, counts))
+
+
+def _native_sort_keys(keys, key_planes):
+    columns = jax.lax.sort(tuple(keys[plane] for plane in key_planes),
+                           num_keys=len(key_planes), is_stable=False)
+    return jnp.stack(tuple(columns[key_planes.index(plane)]
+                           for plane in range(keys.shape[0])))
+
+
+def _first_sorted_group(keys):
+    starts = jnp.any(keys[..., 1:] != keys[..., :-1], axis=0)
+    return jnp.concatenate((jnp.ones((*starts.shape[:-1], 1), jnp.bool_), starts), axis=-1)
+
+
+def _compact_winner_ordinals(ordinal, survivor, capacity):
+    width = ordinal.size
+    positions, size = _survivor_ranks(survivor, 128)
+    positions = jnp.where(survivor, positions, width + jnp.arange(width, dtype=jnp.int32))
+    selected = jnp.full((width,), capacity, jnp.int32).at[positions].set(
+        ordinal.astype(jnp.int32), mode='drop', unique_indices=True)
+    return jnp.pad(selected, (0, capacity - width), constant_values=capacity), size
+
+
+def _read_winner_ordinals(words, selected, size):
+    capacity = words.shape[1]
+    records = jnp.take(words, selected, axis=1, mode='clip')
+    result = jnp.where(selected[None] < capacity, records, _neutral_records(capacity))
+    count = jnp.zeros((1, 128), jnp.uint32).at[0, 0].set(size.astype(jnp.uint32))
+    return result, count
+
+
+def _use_packed_stream4_provenance(width):
+    return width in (4096, NATIVE_WINNER_SORT_LIMIT)
+
+
+def _packed_stream4_prefix(words, live):
+    """Sort by full hash and score, with an exact packed provenance option."""
+    jobs, _, width = words.shape
+    sentinel = jnp.uint32(0xffffffff)
+
+    def dedup():
+        parent_lo, parent_hi, route = words[:, 4], words[:, 5], words[:, 7]
+        # All live Cube555 routes have two rank bytes and one action byte.
+        # When both ranks fit two bits, their holes can be removed without
+        # changing route order. The remaining 20 bits hold the parent low.
+        fits = ((parent_hi == 0) & (parent_lo < (1 << 20))
+                & ((route & jnp.uint32(0xfffcfc00)) == 0))
+        use_packed = jnp.all(~live | fits)
+        ordinal = jnp.where(live, jnp.arange(width, dtype=jnp.uint32), sentinel)
+        hash_score = tuple(words[:, plane] for plane in (3, 2, 1, 0, 6))
+        hash_score = tuple(jnp.where(live, key, sentinel) for key in hash_score)
+
+        def sort_provenance(*provenance):
+            keys = (*hash_score, *(jnp.where(live, key, sentinel) for key in provenance), ordinal)
+            ordered = jax.lax.sort(keys, num_keys=len(keys), is_stable=False)
+            return ordered[-1], _first_sorted_group(jnp.stack(ordered[:4]))
+
+        def packed():
+            packed_route = ((route >> 6) & 0xc00) | (route & 0x3ff)
+            return sort_provenance((parent_lo << 12) | packed_route)
+
+        # One branch for the batch. A vmap over per-job conditions would
+        # execute both sorts and select their results afterwards.
+        with jax.named_scope('s4_packed_provenance'):
+            ordered, first = jax.lax.cond(use_packed, packed,
+                                         lambda: sort_provenance(parent_hi, parent_lo, route))
+        compact = jax.vmap(_compact_winner_ordinals, in_axes=(0, 0, None))
+        selected, size = compact(ordered, first & (ordered != sentinel), width)
+        return jax.vmap(_read_winner_ordinals)(words, selected, size)
+
+    def empty():
+        return (jnp.broadcast_to(_neutral_records(width), words.shape),
+                jnp.zeros((jobs, 1, 128), jnp.uint32))
+
+    return jax.lax.cond(jnp.any(live), dedup, empty)
+
+
+def _compact_admitted_ordinals(live, width):
+    """Compact increasing source ordinals without building destination ranks."""
+    capacity = live.size
+    lane = jnp.arange(capacity, dtype=jnp.int32)
+    return jax.lax.sort(jnp.where(live, lane, capacity), is_stable=False)[:width]
+
+
+def _pack_wire_ordinals(ordinal, owner, owner_bucket, survivor, wire_starts, totals,
+                       ordinal_bits):
+    """Pack owner-ordered live lanes and insert the exact inter-owner gaps."""
+    world_size = totals.size
+    source_width = ordinal.size
+    lane = jnp.arange(source_width, dtype=jnp.uint32)
+    sentinel = jnp.uint32(0xffffffff)
+    # Original sort order increases monotonically within an owner's span.
+    # Reserved ordinals put each gap after its owner's last actual lane.
+    stride = jnp.uint32(source_width + 128)
+    live_order = jnp.where(survivor, owner_bucket * stride + lane, sentinel)
+    packed = jnp.where(survivor, ordinal | (owner << ordinal_bits), sentinel)
+    gap_lane = jnp.arange(128, dtype=jnp.uint32)
+    gap_end = wire_starts[:-1] + totals[:-1]
+    gap = wire_starts[1:] - gap_end
+    gap_order = (jnp.arange(world_size - 1, dtype=jnp.uint32)[:, None] * stride
+                 + jnp.uint32(source_width) + gap_lane[None, :])
+    gap_order = jnp.where(gap_lane[None, :] < gap[:, None], gap_order, sentinel)
+    dummy = jnp.full((128 * (world_size - 1),), sentinel, jnp.uint32)
+    _, ordered = jax.lax.sort_key_val(
+        jnp.concatenate((live_order, gap_order.reshape(-1))),
+        jnp.concatenate((packed, dummy)), is_stable=False)
+    return ordered
+
+
+def _select_hash_winners(keys, live, key_planes, widths, select, empty, *, interpret,
+                         prepare_sort=None, native_sort_limit=NATIVE_WINNER_SORT_LIMIT,
+                         append_position=True, native_order=None, compact_by_sort=False):
+    """Select winners inside the smallest sort width that holds admitted keys."""
+    capacity = keys.shape[1]
+    ordinal = jnp.arange(capacity, dtype=jnp.int32)
+    sentinel = jnp.uint32(0xffffffff)
+    if append_position:
+        keys = jnp.concatenate((keys, ordinal[None].astype(jnp.uint32)))
+
+    def select_width(width):
+        def winners():
+            if width == capacity:
+                # Masking keeps every live key at its original ordinal.
+                # The full-width sort needs no admission compaction.
+                compact_keys = jnp.where(live[None], keys, sentinel)
+            else:
+                with jax.named_scope('bounded_winner_ordinals'):
+                    if compact_by_sort:
+                        source = _compact_admitted_ordinals(live, width)
+                    else:
+                        positions, _ = _survivor_ranks(live, 128)
+                        positions = jnp.where(live, positions, capacity + ordinal)
+                        source = jnp.full((width,), capacity, jnp.int32).at[positions].set(
+                            ordinal, mode='drop', unique_indices=True)
+                    compact_keys = jnp.take(keys, source, axis=1, mode='clip')
+                    compact_keys = jnp.where(source[None] < capacity, compact_keys, sentinel)
+            if prepare_sort is not None:
+                compact_keys = prepare_sort(compact_keys)
+            if width <= native_sort_limit:
+                if native_order is not None:
+                    ordered, first = native_order(compact_keys, key_planes)
+                    return select(ordered, first & (ordered[-1] != sentinel))
+                sorted_keys = _native_sort_keys(compact_keys, key_planes)
+            else:
+                sorted_keys = pallas_external_bitonic_sort(
+                    compact_keys, key_planes=key_planes, interpret=interpret)
+            # Padding sorts after even an all-ones live hash, score and
+            # tie key because only the padding has the sentinel position key.
+            first = _first_sorted_group(sorted_keys[:4])
+            sorted_ordinal = sorted_keys[-1]
+            survivor = first & (sorted_ordinal != sentinel)
+            return select(sorted_keys, survivor)
+        return winners
+
+    if len(widths) == 1:
+        return jax.lax.cond(jnp.any(live), select_width(capacity), empty)
+    admitted = jnp.sum(live, dtype=jnp.int32)
+
+    def sort_live():
+        branch = jnp.sum(admitted > jnp.asarray(widths[:-1], jnp.int32), dtype=jnp.int32)
+        return jax.lax.switch(branch, tuple(map(select_width, widths)))
+
+    return jax.lax.cond(admitted != 0, sort_live, empty)
+
+
+def _external_hash_prefix(words, keys, live, key_planes, widths, *, interpret):
+    """Rebuild the records as a contiguous Hash128-ordered prefix."""
+    capacity = words.shape[1]
+
+    def compact(sorted_keys, survivor):
+        return _compact_winner_ordinals(sorted_keys[-1], survivor, capacity)
+
+    def empty():
+        return jnp.full((capacity,), capacity, jnp.int32), jnp.int32(0)
+
+    selected, size = _select_hash_winners(
+        keys, live, key_planes, widths, compact, empty, interpret=interpret)
+    return _read_winner_ordinals(words, selected, size)
+
+
+def _external_live_mask(words, payload, count, threshold, valid_mask, mode, tile_candidates,
+                        *, implicit_ordinals=False):
     if words.ndim != 2 or words.shape[0] != 8 or words.dtype != jnp.uint32:
         raise ValueError('words must be uint32 [8,N]')
     n = words.shape[1]
-    if (n < 128 or n > 16384 or n & (n - 1)
+    # The exact A/B union can sort both full siblings as one stream.
+    max_capacity = 2 * MAX_BANK_CAPACITY if mode == 'stream4' else 16384
+    if (n < 128 or n > max_capacity or n & (n - 1)
             or tile_candidates != 128):
-        raise ValueError('capacity must be power of two in [128,16384], tile=128')
-    if payload.shape != (1, n) or payload.dtype != jnp.uint32:
-        raise ValueError('payload must be uint32 [1,N]')
+        raise ValueError(
+            f'capacity must be power of two in [128,{max_capacity}], tile=128')
+    if mode == 'stream3' and not implicit_ordinals:
+        if payload is None or payload.shape != (1, n) or payload.dtype != jnp.uint32:
+            raise ValueError('payload must be uint32 [1,N]')
+    if valid_mask is None:
+        valid_mask = jnp.ones((1,n),jnp.uint32)
+    if valid_mask.shape != (1,n) or valid_mask.dtype != jnp.uint32:
+        raise ValueError('valid_mask must be uint32 [1,N]')
     if any(x.shape != (1,) or x.dtype != jnp.uint32 for x in (count, threshold)):
         raise ValueError('count and threshold must be uint32 [1]')
-    tiles = n // tile_candidates
-    word_spec = pl.BlockSpec((8, tile_candidates), lambda b: (0, b))
-    data_spec = pl.BlockSpec((11, tile_candidates), lambda b: (0, b))
-
-    def prepare(w, p, c, t, out):
-        index = (pl.program_id(0) * tile_candidates
-                 + jnp.arange(tile_candidates, dtype=jnp.int32)).astype(jnp.uint32)
-        value = w[...]
-        valid = (index < c[0]) & (value[6] <= t[0])
-        out[...] = jnp.concatenate((value, p[...],
-            valid[None, :].astype(jnp.uint32), index[None, :]), axis=0)
-
-    data = pl.pallas_call(prepare,
-        out_shape=jax.ShapeDtypeStruct((11, n), jnp.uint32),
-        in_specs=(word_spec, pl.BlockSpec((1, tile_candidates), lambda b: (0, b)),
-                  pl.BlockSpec((1,), lambda b: (0,)),
-                  pl.BlockSpec((1,), lambda b: (0,))),
-        out_specs=data_spec, grid=(tiles,), interpret=interpret,
-        name='beam_external_threshold')(words, payload, count, threshold)
-    keys = ((9,3,2,1,0,6,8,10) if mode == 'stream3'
-            else (9,3,2,1,0,6,5,4,7,10))
-    data = pallas_external_bitonic_sort(data,
-        key_planes=keys, validity_plane=9,
-        tile_candidates=tile_candidates, interpret=interpret)
-    data = pallas_mark_sorted_unique(data, tile_candidates=tile_candidates,
-                                     interpret=interpret)
-    data = pallas_external_bitonic_sort(data, key_planes=(9, 10),
-        validity_plane=9, tile_candidates=tile_candidates, interpret=interpret)
-
-    def finish(records, out, counts):
-        value = records[...]
-        keep = value[9] != 0
-        neutral = jnp.where(jnp.arange(8)[:, None] == 6,
-                            jnp.uint32(0xffffffff), jnp.uint32(0))
-        out[...] = jnp.where(keep[None, :], value[:8], neutral)
-        total = jnp.sum(keep.astype(jnp.int32)).astype(jnp.uint32)
-        counts[...] = (jnp.arange(128)[None, :] == 0).astype(jnp.uint32) * total
-
-    result, counts = pl.pallas_call(finish,
-        out_shape=(jax.ShapeDtypeStruct((8, n), jnp.uint32),
-                   jax.ShapeDtypeStruct((1, tiles * 128), jnp.uint32)),
-        in_specs=(data_spec,),
-        # A one-row block is legal only when it spans the array's row axis.
-        # Store tile counts in aligned column segments, not separate rows.
-        out_specs=(word_spec, pl.BlockSpec((1, 128), lambda b: (0, b))),
-        grid=(tiles,), interpret=interpret, name='beam_external_neutral_counts')(data)
-
-    def total_count(c, out):
-        total = jnp.sum(c[...].astype(jnp.int32)).astype(jnp.uint32)
-        out[...] = (jnp.arange(128)[None, :] == 0).astype(jnp.uint32) * total
-
-    total = pl.pallas_call(total_count,
-        out_shape=jax.ShapeDtypeStruct((1, 128), jnp.uint32),
-        in_specs=(pl.BlockSpec(counts.shape),), out_specs=pl.BlockSpec((1, 128)),
-        grid=(), interpret=interpret, name='beam_external_total_count')(counts)
-    return result, total
+    return ((jnp.arange(n, dtype=jnp.uint32) < count[0]) & (valid_mask[0] != 0)
+            & (words[6] <= threshold[0]))
 
 
-def pallas_external_stream3_split(words, owners, count, *, local_rank,
-                                  world_size, interpret=False):
-    """External stable partition with supplied valid owners; no owner hash/cap.
+def _stream3_sort_widths(capacity):
+    # Small branches avoid wide networks after S3 thresholding.
+    return tuple(dict.fromkeys((max(128, capacity // 8), max(128, capacity // 2), capacity)))
 
-    Count is aligned [1,128], lane zero; owners must be < world_size.
-    This diagnostic baseline performs two HBM sorts, not a scalable scatter.
-    """
+
+def _stream3_sort_args(words, payload):
+    return jnp.concatenate((words[:4], words[6:7], payload)), _stream3_sort_widths(words.shape[1])
+
+
+def _pallas_external_dedup(words,payload,count,threshold,*,mode,
+                          valid_mask=None,tile_candidates=128,interpret=False):
+    """Threshold and emit one record per Hash128 as an ordered prefix."""
+    live = _external_live_mask(words, payload, count, threshold, valid_mask,
+                               mode, tile_candidates)
+    if mode == 'stream3':
+        keys, widths = _stream3_sort_args(words, payload)
+        return _external_hash_prefix(words, keys, live, _STREAM3_HASH_ORDER,
+                                     widths, interpret=interpret)
+    if _use_packed_stream4_provenance(words.shape[1]):
+        records, counts = _packed_stream4_prefix(words[None], live[None])
+        return records[0], counts[0]
+    return _external_hash_prefix(words, words, live, (3, 2, 1, 0, 6, 5, 4, 7, 8),
+                                 (words.shape[1],), interpret=interpret)
+
+
+def _neutral_records(width):
+    neutral = jnp.where(jnp.arange(8)[:, None] == 6, jnp.uint32(0xffffffff), jnp.uint32(0))
+    return jnp.broadcast_to(neutral, (8, width))
+
+
+def _validate_stream3_rank(local_rank, world_size):
     if not isinstance(world_size, int) or not 1 <= world_size <= 256:
         raise ValueError('invalid world_size')
     if local_rank is not None and not 0 <= local_rank < world_size:
         raise ValueError('invalid local_rank')
+
+
+def pallas_external_stream3_split(words, owners, count, *, local_rank,
+                                  world_size, packed_peer_payload=False,
+                                  pack_local_with_peers=False, interpret=False):
+    """Partition a live prefix into local and owner-ordered remote records.
+
+    Count is aligned [1,128], lane zero; owners must be < world_size.
+    Preserve the input order within every owner. ``interpret`` keeps the
+    existing caller ABI. The prefix and scatter run on XLA. In packed mode,
+    the second result contains aligned ICI segments and the last two results
+    are DMA counts and sender-local count/offset controls in peer epoch order.
+    With ``pack_local_with_peers``, the first result is a view of that workspace
+    and only its counted prefix contains local records.
+    """
+    _validate_stream3_rank(local_rank, world_size)
+    if pack_local_with_peers and not packed_peer_payload:
+        raise ValueError('shared local workspace requires packed peer payload')
     if words.ndim != 2 or words.shape[0] != 8 or words.dtype != jnp.uint32:
         raise ValueError('words must be uint32 [8,N]')
     n = words.shape[1]
@@ -253,80 +525,307 @@ def pallas_external_stream3_split(words, owners, count, *, local_rank,
         raise ValueError('owners must be uint32 [1,N]')
     if count.shape != (1, 128) or count.dtype != jnp.uint32:
         raise ValueError('count must be uint32 [1,128]')
-    tiles = n // 128
+    owner = owners[0]
+    live = (jnp.arange(n, dtype=jnp.uint32) < count[0,0]) & (owner < world_size)
+    return _split_stream3_lanes(words, owner, live, capacity=n,
+        local_rank=local_rank, world_size=world_size,
+        packed_peer_payload=packed_peer_payload, pack_local_with_peers=pack_local_with_peers,
+        interpret=interpret)
+
+
+def _split_stream3_lanes(words, owner, live, *, capacity, local_rank, world_size,
+                         packed_peer_payload, pack_local_with_peers, interpret):
+    from .beam_collector import stable_bucket_positions
+
+    n = capacity
     width = ((world_size + 128) // 128) * 128
-    ws = pl.BlockSpec((8, 128), lambda b: (0, b))
-    ds = pl.BlockSpec((11, 128), lambda b: (0, b))
-    cs = pl.BlockSpec((world_size+1, 128), lambda b: (0, b))
+    rank = jnp.asarray(jax.lax.axis_index('core') if local_rank is None
+                       else local_rank, jnp.uint32)
+    is_local = owner == rank
+    # Local records occupy bucket zero. Remote buckets preserve absolute
+    # owner order with the local owner omitted.
+    shifted = owner + (owner < rank).astype(jnp.uint32)
+    buckets = jnp.where(is_local, jnp.uint32(0), shifted)
+    destination, totals, ends = stable_bucket_positions(
+        buckets, live, shard_count=world_size, interpret=interpret)
+    local_count = totals[0]
+    route = (rank << 16) | (owner << 8) | (words[7] & 255)
+    records = jnp.concatenate((words[:7], route[None]), axis=0)
+    if not pack_local_with_peers:
+        empty = _neutral_records(n)
+        local_index = jnp.where(live & is_local, destination, jnp.int32(n))
+        local = empty.at[:,local_index].set(records, mode='drop')
 
-    def prepare(w, o, c, lo, ro, totals):
-        rank = jnp.asarray(jax.lax.axis_index('core') if local_rank is None
-                           else local_rank, jnp.uint32)
-        index = (pl.program_id(0)*128 + jnp.arange(128)).astype(jnp.uint32)
-        valid = index < c[0, 0]
-        owner = o[0]
-        local = valid & (owner == rank)
-        remote = valid & (owner != rank)
-        route = (rank << 16) | (owner << 8) | (w[7] & 255)
-        records = jnp.concatenate((w[:7], route[None]), axis=0)
-        lo[...] = jnp.concatenate((records, o[...], local[None].astype(jnp.uint32), index[None]))
-        ro[...] = jnp.concatenate((records, o[...], remote[None].astype(jnp.uint32), index[None]))
-        amounts = [jnp.sum(local.astype(jnp.int32)).astype(jnp.uint32)]
-        for peer in range(world_size):
-            amounts.append(jnp.sum((remote & (owner == peer)).astype(jnp.int32)).astype(jnp.uint32))
-        totals[...] = jnp.stack(amounts)[:, None] * (jnp.arange(128)[None] == 0).astype(jnp.uint32)
+    peer = jnp.arange(world_size, dtype=jnp.uint32)
+    # At the local owner index the cumulative remote count is unchanged.
+    end_bucket = peer + (peer < rank).astype(jnp.uint32)
+    counts = jnp.where(peer == rank, jnp.uint32(0), totals[end_bucket])
+    lc = jnp.pad(local_count[None], (0,width - 1))[None]
+    if packed_peer_payload:
+        padded = (counts + jnp.uint32(127)) & jnp.uint32(0xffffff80)
+        starts = jnp.cumsum(padded, dtype=jnp.uint32) - padded
+        if pack_local_with_peers:
+            starts += (local_count + jnp.uint32(127)) & jnp.uint32(0xffffff80)
+        # Replace the original bucket base with the aligned ICI start. Live
+        # slots stay disjoint and preserve their original order within owner.
+        safe_owner = jnp.where(live, owner, jnp.uint32(0))
+        owner_bases = (ends - totals)[end_bucket].astype(jnp.int32)
+        wire_index = destination - owner_bases[safe_owner] + starts[safe_owner].astype(jnp.int32)
+        wire_width = n + 128 * (world_size - 1)
+        if pack_local_with_peers:
+            wire_index = jnp.where(is_local, destination, wire_index)
+            wire_live = live
+        else:
+            wire_live = live & ~is_local
+        wire_index = jnp.where(wire_live, wire_index,
+                               wire_width + jnp.arange(live.size, dtype=jnp.int32))
+        wire = _neutral_records(wire_width).at[:,wire_index].set(
+            records, mode='drop', unique_indices=True)
+        if pack_local_with_peers:
+            local = wire[:, :n]
+        peers = (rank + peer[1:]) % jnp.uint32(world_size)
+        dma_counts = jnp.zeros((world_size - 1, 128), jnp.uint32).at[:,0].set(counts[peers])
+        return local, wire, lc, dma_counts, dma_counts.at[:,1].set(starts[peers])
 
-    lo, ro, totals = pl.pallas_call(prepare,
-        out_shape=(jax.ShapeDtypeStruct((11, n), jnp.uint32),
-                   jax.ShapeDtypeStruct((11, n), jnp.uint32),
-                   jax.ShapeDtypeStruct((world_size+1, n), jnp.uint32)),
-        in_specs=(ws, pl.BlockSpec((1,128), lambda b: (0,b)), pl.BlockSpec(count.shape)),
-        out_specs=(ds, ds, cs), grid=(tiles,), interpret=interpret,
-        name='beam_external_split_prepare')(words, owners, count)
-    lo = pallas_external_bitonic_sort(lo, key_planes=(9,10), validity_plane=9, interpret=interpret)
-    ro = pallas_external_bitonic_sort(ro, key_planes=(9,8,10), validity_plane=9, interpret=interpret)
+    remote_index = jnp.where(live & ~is_local, destination - local_count.astype(jnp.int32),
+                             jnp.int32(n))
+    remote = empty.at[:,remote_index].set(records, mode='drop')
+    remote_ends = ends[end_bucket] - local_count
+    counts = jnp.pad(counts, (0,width - world_size))[None]
+    offsets = jnp.pad(remote_ends, (1,width - world_size - 1))[None]
+    return local, remote, lc, counts, offsets
 
-    def finish(data, out):
-        neutral = jnp.where(jnp.arange(8)[:,None] == 6, jnp.uint32(0xffffffff), jnp.uint32(0))
-        out[...] = jnp.where(data[9:10] != 0, data[:8], neutral)
 
-    def strip(data):
-        return pl.pallas_call(finish, out_shape=jax.ShapeDtypeStruct((8,n),jnp.uint32),
-            in_specs=(ds,), out_specs=ws, grid=(tiles,), interpret=interpret,
-            name='beam_external_split_finish')(data)
+def _pack_stream3_winners(words, payload, live, *, local_rank, world_size, interpret):
+    capacity = words.shape[1]
+    keys, widths = _stream3_sort_args(words, payload)
 
-    def controls(t, lc, counts, offsets):
-        positions = jnp.arange(width)[None]
-        lc[...] = (positions == 0).astype(jnp.uint32) * jnp.sum(t[0].astype(jnp.int32)).astype(jnp.uint32)
-        counts_value = jnp.zeros((1,width), jnp.uint32)
-        offsets_value = jnp.zeros((1,width), jnp.uint32)
-        running = jnp.uint32(0)
-        for peer in range(world_size):
-            amount = jnp.sum(t[peer+1].astype(jnp.int32)).astype(jnp.uint32)
-            counts_value += (positions == peer).astype(jnp.uint32)*amount
-            running += amount
-            offsets_value += (positions == peer+1).astype(jnp.uint32)*running
-        counts[...] = counts_value
-        offsets[...] = offsets_value
+    def pack(sorted_keys, survivor):
+        owner = hash128_owner(sorted_keys[:4], world_size)
+        ordinal = jnp.where(survivor, sorted_keys[-1], jnp.uint32(0)).astype(jnp.int32)
+        records = jnp.take(words, ordinal, axis=1, mode='clip')
+        _, wire, local_count, peer_counts, controls = _split_stream3_lanes(
+            records, owner, survivor, capacity=capacity,
+            local_rank=local_rank, world_size=world_size, packed_peer_payload=True,
+            pack_local_with_peers=True, interpret=interpret)
+        return wire, local_count, peer_counts, controls
 
-    shape = jax.ShapeDtypeStruct((1,width),jnp.uint32)
-    lc, counts, offsets = pl.pallas_call(controls, out_shape=(shape,shape,shape),
-        in_specs=(pl.BlockSpec(totals.shape),), out_specs=(pl.BlockSpec(shape.shape),)*3,
-        grid=(), interpret=interpret, name='beam_external_split_controls')(totals)
-    return strip(lo), strip(ro), lc, counts, offsets
+    def empty():
+        wire = _neutral_records(capacity + 128 * (world_size - 1))
+        local_count = jnp.zeros((1, ((world_size + 128) // 128) * 128), jnp.uint32)
+        peer_controls = jnp.zeros((world_size - 1, 128), jnp.uint32)
+        return wire, local_count, peer_controls, peer_controls
+
+    wire, local_count, peer_counts, controls = _select_hash_winners(
+        keys, live, _STREAM3_HASH_ORDER, widths, pack, empty, interpret=interpret)
+    return wire[:, :capacity], wire, local_count, peer_counts, controls
+
+
+def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank,
+                                 world_size, shard_count, valid_mask=None,
+                                 ordinal_key_bounds=None, hash_prefix_min_width=None,
+                                 interpret=False):
+    """Pack records after exact source-ring dedup and owner/shard ordering.
+
+    An implicit payload uses the original lane as the tie key. That form
+    requires the producer's live mask. With ordinal_key_bounds it also
+    requires the producer to have validated each live key and lane against
+    the supplied bins and logical pitch. At the requested minimum width,
+    the implicit radix path checks a short sort key against the full hash.
+    """
+    _validate_stream3_rank(local_rank, world_size)
+    if type(shard_count) is not int or not 1 <= shard_count <= 127:
+        raise ValueError('shard directory requires 1..127 shards')
+    implicit = payload is None
+    if implicit and valid_mask is None:
+        raise ValueError('implicit candidate ordinals require a live mask')
+    live = _external_live_mask(words, payload, count, threshold, valid_mask, 'stream3', 128,
+                               implicit_ordinals=implicit)
+    capacity = words.shape[1]
+    wire_width = capacity + 128 * (world_size - 1)
+    buckets = world_size * shard_count
+    sentinel = jnp.uint32(0xffffffff)
+    ordinal_bits = (capacity - 1).bit_length()
+    rank = jnp.asarray(jax.lax.axis_index('core') if local_rank is None
+                       else local_rank, jnp.uint32)
+    peers = (rank + jnp.arange(1, world_size, dtype=jnp.uint32)) % jnp.uint32(world_size)
+    peer_buckets = peers + (peers < rank).astype(jnp.uint32)
+    widths = _stream3_sort_widths(capacity)
+    native_pack = (implicit and (capacity, world_size, shard_count) == (16384, 4, 64)
+                   and not interpret)
+
+    def add_route(keys):
+        owner = hash128_owner(keys[:4], world_size)
+        shard = hash128_shard(keys[:4], shard_count)
+        # Bucket zero is local. Other owner buckets ascend with self omitted.
+        owner_bucket = jnp.where(owner == rank, 0, owner + (owner < rank).astype(jnp.uint32))
+        route = owner_bucket * jnp.uint32(shard_count) + shard
+        route = jnp.where(keys[-1] != sentinel, route, sentinel)
+        return jnp.concatenate((keys[:4], route[None], keys[4:]))
+
+    def pack(route, sorted_ordinal, survivor, *, radix=None):
+        width = route.size
+        lane = jnp.arange(width, dtype=jnp.int32)
+        prior, _ = _survivor_ranks(survivor, 128)
+        after = prior + survivor.astype(jnp.int32)
+        if buckets <= 512 and width >= 2048:
+            with jax.named_scope('s3_sorted_route_ends'):
+                # Each bucket's upper bound is in the first tile whose last
+                # route exceeds it. Query just that tile instead of scattering
+                # run ends over the full sort width and filling empty buckets.
+                tiles = route.reshape(-1, 128)
+                bucket = jnp.arange(buckets, dtype=jnp.uint32)[:, None]
+                tile = jnp.sum(tiles[:, -1] <= bucket, axis=1, dtype=jnp.int32)
+                routes = jnp.take(tiles, tile, axis=0, mode='clip')
+                end = tile * 128 + jnp.sum(routes <= bucket, axis=1, dtype=jnp.int32)
+                # At the end of a full sort, take clips to the last prefix.
+                ends = jnp.where(end > 0, jnp.take(after, jnp.maximum(0, end - 1), mode='clip'), 0)
+        else:
+            run_end = (route != sentinel) & (route != jnp.pad(route[1:], (0, 1),
+                                                              constant_values=sentinel))
+            bucket_index = jnp.where(run_end, route.astype(jnp.int32), buckets + lane)
+            ends = jnp.zeros((buckets,), jnp.int32).at[bucket_index].set(
+                after, mode='drop', unique_indices=True)
+            ends = jax.lax.associative_scan(jnp.maximum, ends)
+        starts = jnp.pad(ends[:-1], (1, 0))
+        counts = (ends - starts).reshape(world_size, shard_count).astype(jnp.uint32)
+        totals = jnp.sum(counts, axis=1, dtype=jnp.uint32)
+        directory = jnp.pad(jnp.concatenate((totals[:, None], counts), axis=1),
+                            ((0, 0), (0, 127 - shard_count)))
+        aligned = (totals + jnp.uint32(127)) & jnp.uint32(0xffffff80)
+        wire_starts = jnp.cumsum(aligned, dtype=jnp.uint32) - aligned
+        owner_bucket = jnp.where(survivor, route, jnp.uint32(0)) // jnp.uint32(shard_count)
+        owner = jnp.where(owner_bucket == 0, rank,
+                          owner_bucket - (owner_bucket <= rank).astype(jnp.uint32))
+        ordinal = jnp.where(survivor, sorted_ordinal, jnp.uint32(0))
+        if radix is not None:
+            ordinal = ordinal % radix
+        # Owner spans round up by less than 128 each.
+        packed_width = width + 128 * (world_size - 1)
+        with jax.named_scope('s3_wire_ordinals'):
+            if native_pack:
+                packed = _pack_wire_ordinals(ordinal, owner, owner_bucket, survivor,
+                                             wire_starts, totals, ordinal_bits)
+            else:
+                owner_gaps = wire_starts.astype(jnp.int32) - starts[::shard_count]
+                if world_size <= 4:
+                    gap = owner_gaps[0]
+                    for bucket in range(1, world_size):
+                        gap = jnp.where(owner_bucket == bucket, owner_gaps[bucket], gap)
+                else:
+                    gap = owner_gaps[owner_bucket]
+                position = jnp.where(survivor, prior + gap, packed_width + lane)
+                packed = ordinal | (owner << ordinal_bits)
+                packed = jnp.full((packed_width,), sentinel, jnp.uint32).at[position].set(
+                    packed, mode='drop', unique_indices=True)
+            occupied = packed != sentinel
+            ordinal = (packed & jnp.uint32(capacity - 1)).astype(jnp.int32)
+            records = jnp.take(words, ordinal, axis=1, mode='clip')
+            owner = packed >> ordinal_bits
+            route_word = (rank << 16) | (owner << 8) | (records[7] & 255)
+            records = jnp.concatenate((records[:7], route_word[None]))
+            wire = jnp.where(occupied[None], records, _neutral_records(packed_width))
+        if packed_width < wire_width:
+            wire = jnp.concatenate((wire, _neutral_records(wire_width - packed_width)), axis=1)
+        peer_directory = directory[peer_buckets]
+        send_controls = jnp.zeros_like(peer_directory).at[:, 0].set(peer_directory[:, 0])
+        send_controls = send_controls.at[:, 1].set(wire_starts[peer_buckets])
+        return wire, directory[:1], peer_directory, send_controls
+
+    def empty():
+        local = jnp.zeros((1, 128), jnp.uint32)
+        peer = jnp.zeros((world_size - 1, 128), jnp.uint32)
+        return _neutral_records(wire_width), local, peer, peer
+
+    def generic():
+        key_parts = (words[:4], words[6:7])
+        key_order = (4, 3, 2, 1, 0, 5, 6)
+        if not implicit:
+            key_parts += (payload,)
+            key_order += (7,)
+        keys = jnp.concatenate(key_parts)
+        return _select_hash_winners(
+            keys, live, key_order, widths,
+            lambda keys, survivor: pack(keys[4], keys[-1], survivor), empty,
+            interpret=interpret, prepare_sort=add_route, native_sort_limit=16384,
+            compact_by_sort=native_pack)
+
+    if ordinal_key_bounds is None:
+        return generic()
+    bins, pitch = ordinal_key_bounds
+    if not (0 < bins and 0 < pitch <= capacity and bins * pitch <= 0xffffffff):
+        return generic()
+
+    ordinal = jnp.arange(capacity, dtype=jnp.uint32)
+    radix = jnp.uint32(pitch)
+
+    def checked_prefix_order(keys, key_planes):
+        def exact():
+            ordered = _native_sort_keys(keys, key_planes)
+            return ordered[-2:], _first_sorted_group(ordered[:4])
+
+        if keys.shape[1] < hash_prefix_min_width:
+            return exact()
+
+        with jax.named_scope('s3_checked_hash_prefix'):
+            route, high_hi, high_lo, score_lane = jax.lax.sort(
+                (keys[4], keys[3], keys[2], keys[5]), num_keys=4, is_stable=False)
+            first = _first_sorted_group(jnp.stack((route, high_hi, high_lo)))
+            live_order = score_lane != sentinel
+            # An entire route/high64 run is contiguous. If adjacent live
+            # members differ in the low words, restore exact full ordering.
+            source = jnp.where(live_order, score_lane % radix, jnp.uint32(0))
+            low = jnp.take(words[:2], source.astype(jnp.int32), axis=1, mode='clip')
+            mismatch = jnp.any(low[:, 1:] != low[:, :-1], axis=0)
+            alias = jnp.any(~first[1:] & live_order[1:] & live_order[:-1] & mismatch)
+            return jax.lax.cond(alias, exact, lambda: (jnp.stack((route, score_lane)), first))
+
+    def packed_ordinal():
+        key = words[6] * radix + ordinal
+        keys = jnp.concatenate((words[:4], key[None]))
+        return _select_hash_winners(
+            keys, live, (4, 3, 2, 1, 0, 5), widths,
+            lambda keys, survivor: pack(keys[-2], keys[-1], survivor, radix=radix), empty,
+            interpret=interpret, prepare_sort=add_route, native_sort_limit=16384,
+            append_position=False, compact_by_sort=native_pack, native_order=(
+                checked_prefix_order if implicit and hash_prefix_min_width is not None else None))
+
+    if implicit:
+        return packed_ordinal()
+    base = payload[0, 0]
+    has_ordinal_order = ((ordinal < radix) & (words[6] < jnp.uint32(bins))
+                         & (payload[0] == base + ordinal) & (payload[0] >= base))
+    return jax.lax.cond(jnp.all(~live | has_ordinal_order), packed_ordinal, generic)
 
 
 def pallas_external_stream3(words, payload, count, threshold, *, local_rank,
-                            world_size, interpret=False):
+                            world_size, valid_mask=None, packed_peer_payload=False,
+                            pack_local_with_peers=False, shard_count=None, interpret=False):
     """S3 threshold/dedup then real owner and split, before collector/RDMA.
 
     Candidate parent/move metadata must already correspond to each payload.
-    Slices are static ABI views; all score/hash/partition arithmetic is Pallas.
+    The optional directory sorts each packed owner span by collector shard
+    and carries its shard counts in count-tile lanes 1 through shard_count.
     """
-    from .beam_hash import pallas_route_hashes
+    if shard_count is not None:
+        if not (packed_peer_payload and pack_local_with_peers):
+            raise ValueError('shard directory requires shared packed payload')
+        wire, local_count, peer_counts, controls = pack_stream3_shard_directory(
+            words, payload, count, threshold, valid_mask=valid_mask, local_rank=local_rank,
+            world_size=world_size, shard_count=shard_count, interpret=interpret)
+        return wire[:, :words.shape[1]], wire, local_count, peer_counts, controls
+    if packed_peer_payload and pack_local_with_peers:
+        _validate_stream3_rank(local_rank, world_size)
+        live = _external_live_mask(words, payload, count, threshold, valid_mask,
+                                   'stream3', 128)
+        return _pack_stream3_winners(words, payload, live, local_rank=local_rank,
+                                     world_size=world_size, interpret=interpret)
     unique, amount = pallas_external_stream3_dedup(
-        words, payload, count, threshold, interpret=interpret)
+        words, payload, count, threshold, valid_mask=valid_mask,
+        interpret=interpret)
     routing = pallas_route_hashes(unique[:4], world_size=world_size,
                                   shard_count=1, interpret=interpret)
     return pallas_external_stream3_split(unique, routing[:1], amount,
-        local_rank=local_rank, world_size=world_size, interpret=interpret)
+        local_rank=local_rank, world_size=world_size,
+        packed_peer_payload=packed_peer_payload,
+        pack_local_with_peers=pack_local_with_peers, interpret=interpret)

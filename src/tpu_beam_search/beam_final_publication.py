@@ -1,7 +1,7 @@
 """Single-host completed-result publication boundary for the beam caller.
 
 Device coverage/collective error and DMA ordering remain producer obligations.
-This module waits actual returned arrays and stages host history; it does not
+This module waits actual returned arrays and stages accepted history; it does not
 infer remote DMA completion from an error flag or invent a device barrier.
 """
 from dataclasses import dataclass
@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .beam_history import RankHistoryStore, decode_history_soa
+from .beam_history import RankHistoryStore
 from .beam_final_history_consumer import pallas_history_tiles_to_soa
 from .beam_final_materialization_round import FinalMaterializationState
 
@@ -23,9 +23,33 @@ class PublishedBeamDepth:
     history: RankHistoryStore
 
 
+def _stack_rank_local_arrays(values, mesh):
+    """Assemble device-local rank records into one rank-sharded array."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    values = tuple(values)
+    if not values or len(values) != mesh.size:
+        raise ValueError('one rank-local array per mesh device is required')
+    shape, dtype = values[0].shape, values[0].dtype
+    devices = tuple(np.asarray(mesh.devices, dtype=object).reshape(-1))
+    if len(devices) != mesh.size:
+        raise ValueError('rank-local assembly requires one device per mesh rank')
+    for rank, (value, device) in enumerate(zip(values, devices, strict=True)):
+        if (not isinstance(value, jax.Array) or value.shape != shape
+                or value.dtype != dtype):
+            raise ValueError('rank-local arrays must have equal JAX shape and dtype')
+        shards = value.addressable_shards
+        if len(shards) != 1 or shards[0].device != device:
+            raise ValueError(f'rank-local array {rank} is not on its mesh device')
+    spec = P('core', *([None] * len(shape)))
+    rank_slices = tuple(value[None, ...] for value in values)
+    return jax.make_array_from_single_device_arrays(
+        (mesh.size,) + shape, NamedSharding(mesh, spec), rank_slices)
+
+
 def commit_final_publication(current, *, frontier_by_rank, history_by_rank,
                              target_counts, common_error, completed_work,
-                             move_count):
+                             move_count, history_validation_error=None):
     """Prepare one frontier/history handle, retaining ``current`` on device error.
 
     All frontier candidates must be private and the old frontier must remain
@@ -34,8 +58,9 @@ def commit_final_publication(current, *, frontier_by_rank, history_by_rank,
     leaves does not cover unregistered asynchronous work. Coverage and clean
     frontier padding must already be included in the device acceptance gate.
 
-    Only counts, errors and history records are copied to the host. A malformed
-    late history entry raises before any public layer or frontier is changed.
+    The checked device path returns after starting an asynchronous history
+    copy. The wire-SoA path still validates the copied records synchronously.
+    Either path rejects malformed history before the public layer advances.
     The single-host caller publishes by replacing its enclosing state handle
     with this return value; this is not a multi-host distributed commit.
     """
@@ -54,8 +79,10 @@ def commit_final_publication(current, *, frontier_by_rank, history_by_rank,
 
     # Wait success and failure paths alike before releasing private results.
     jax.block_until_ready((frontier_by_rank, history_by_rank, target_counts,
-                           common_error, completed_work))
-    host_counts, host_error = map(np.asarray, jax.device_get((target_counts, common_error)))
+                           common_error, completed_work, history_validation_error))
+    counts_out, error_out, checked_out = jax.device_get(
+        (target_counts, common_error, history_validation_error))
+    host_counts, host_error = np.asarray(counts_out), np.asarray(error_out)
     if (host_counts.shape != (world_size,) or host_counts.dtype != np.uint32
             or host_error.shape != (world_size, 1, 128) or host_error.dtype != np.uint32):
         raise ValueError('invalid publication count/error controls')
@@ -64,41 +91,58 @@ def commit_final_publication(current, *, frontier_by_rank, history_by_rank,
     counts = tuple(int(value) for value in host_counts)
     if any(count > frontier.shape[0] for count, frontier in zip(counts, frontier_by_rank, strict=True)):
         raise ValueError('published count exceeds frontier capacity')
-    host_history = jax.device_get(history_by_rank)
-
-    def checked_records(records):
-        for target, entry in decode_history_soa(np.asarray(records), world_size=world_size,
-                                                move_count=move_count):
-            source = entry.route_packed >> 16
-            if entry.parent_idx >= current.counts[source]:
-                raise ValueError('history parent exceeds previous logical frontier')
-            yield target, entry
-
-    history = current.history.stage_all_rank_layer(
-        (checked_records(records) for records in host_history),
-        target_counts=counts, depth=current.depth,
-    )
+    if checked_out is None:
+        history = current.history.stage_all_rank_soa_layer(
+            jax.device_get(history_by_rank), target_counts=counts, depth=current.depth,
+            previous_counts=current.counts, move_count=move_count,
+        )
+    else:
+        invalid = np.asarray(checked_out)
+        if invalid.shape != () or invalid.dtype != np.bool_:
+            raise ValueError('invalid checked history status')
+        if bool(invalid):
+            raise ValueError('invalid completed device history')
+        history = current.history._stage_checked_device_layer(
+            history_by_rank, target_counts=counts, depth=current.depth,
+            previous_counts=current.counts, move_count=move_count)
     return PublishedBeamDepth(current.depth + 1, frontier_by_rank, counts, history)
 
 
 def commit_final_epoch_states(current, *, states_by_rank, target_counts,
-                              move_count, interpret=False):
+                              move_count, history_by_rank=None,
+                              interpret=False, mesh=None, history_validation_error=None):
     """Publish fully checked private epoch results through one host handle.
 
     Each state must be the completed output of the paired epoch loop, whose
     common error includes both response and history coverage. The old frontier
-    remains live. The history tile export is a dependent Pallas call; the
-    underlying publication waits that export and every private result before
-    installing a new depth.
+    remains live. Publication waits the device history export, its optional
+    validation, and all private results before installing a new depth.
     """
     states=tuple(states_by_rank)
     if len(states)!=len(current.frontiers) or not all(
             isinstance(state,FinalMaterializationState) for state in states):
         raise ValueError('one final epoch state per rank is required')
-    history=tuple(pallas_history_tiles_to_soa(state.history,
-                    interpret=interpret) for state in states)
+    if history_by_rank is None:
+        if history_validation_error is not None:
+            raise ValueError('checked history requires a packed device export')
+        history=tuple(pallas_history_tiles_to_soa(state.history,
+                        interpret=interpret) for state in states)
+    else:
+        history=tuple(history_by_rank)
+        if len(history)!=len(states):
+            raise ValueError('one exported history array per rank is required')
+        for state,records in zip(states,history,strict=True):
+            fields = (5 if history_validation_error is None else
+                      1 if state.history.shape[1] == 1 else 3)
+            if (not isinstance(records,jax.Array) or records.dtype!=jnp.uint32
+                    or records.shape!=(fields,state.history.shape[0]*128)):
+                raise ValueError('invalid rank-sharded history export')
+    local_errors = tuple(state.error for state in states)
+    common_error = (jnp.stack(local_errors) if mesh is None else
+                    _stack_rank_local_arrays(local_errors, mesh))
     return commit_final_publication(current,
         frontier_by_rank=tuple(state.frontier for state in states),
         history_by_rank=history,target_counts=target_counts,
-        common_error=jnp.stack(tuple(state.error for state in states)),
-        completed_work=(states,history),move_count=move_count)
+        common_error=common_error,
+        completed_work=(states,history),move_count=move_count,
+        history_validation_error=history_validation_error)

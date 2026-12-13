@@ -1,8 +1,4 @@
-"""Physical eight-TPU Pallas remote-DMA ring probe.
-
-This is the first transport gate only: one push to the right neighbor with
-separate send/receive waits. Slot reuse and zero-count epochs are later gates.
-"""
+"""Physical Pallas remote-DMA probes for the S3 peer exchange."""
 import argparse
 import hashlib
 import importlib.metadata
@@ -68,7 +64,7 @@ def evaluate_variable_exchange(actual, actual_counts, source, send_counts):
     send_counts = np.asarray(send_counts)
     if source.ndim != 4 or source.shape[1] != source.shape[0] - 1:
         raise ValueError('source must be [rank, rank-1, plane, capacity]')
-    if send_counts.shape != source.shape[:2]:
+    if send_counts.shape not in (source.shape[:2], (*source.shape[:2], 128)):
         raise ValueError('send_counts must match rank and peer-offset axes')
     expected = np.empty_like(source)
     expected_counts = np.empty_like(send_counts)
@@ -313,8 +309,9 @@ def make_epoch_ring(mesh, *, epochs, zero_alternate):
 from tpu_beam_search.beam_remote_exchange import make_variable_exchange_call
 
 
-def make_variable_exchange(mesh, *, capacity=128):
-    call = make_variable_exchange_call(mesh, capacity=capacity)
+def make_variable_exchange(mesh, *, capacity=128, direct_snapshots=False):
+    call = make_variable_exchange_call(
+        mesh, capacity=capacity, direct_snapshots=direct_snapshots)
     payload_partition = jax.sharding.PartitionSpec(None, None, 'core')
     count_partition = jax.sharding.PartitionSpec(None, 'core')
     neutral_partition = jax.sharding.PartitionSpec(None, 'core')
@@ -370,6 +367,28 @@ def build_variable_exchange_inputs(ranks=8, capacity=128):
                     rank, epoch + 1, index, rank * 1000 + epoch * 128 + index,
                     index * 17, rank * 31, index + epoch, (rank << 16) | index,
                 ], np.uint32)
+    return payload, counts, neutral
+
+
+def build_asymmetric_variable_exchange_inputs():
+    """Four ranks, peer offsets +1/+2/+3, and up to three 128-record tiles."""
+    live_counts = np.array([
+        [129, 0, 257],
+        [0, 1, 256],
+        [128, 0, 127],
+        [1, 0, 255],
+    ], dtype=np.uint32)
+    capacity = 512
+    neutral = np.zeros((8, capacity), dtype=np.uint32)
+    neutral[6] = np.uint32(0xffffffff)
+    payload = np.broadcast_to(neutral, (*live_counts.shape, *neutral.shape)).copy()
+    planes = np.arange(1, 9, dtype=np.uint32)[:, None] << np.uint32(16)
+    for (rank, epoch), count in np.ndenumerate(live_counts):
+        marker = np.uint32(((rank + 1) << 28) | ((epoch + 1) << 24))
+        records = np.arange(1, int(count) + 1, dtype=np.uint32)
+        payload[rank, epoch, :, :count] = marker | planes | records
+    counts = np.zeros((*live_counts.shape, 128), dtype=np.uint32)
+    counts[..., 0] = live_counts
     return payload, counts, neutral
 
 
@@ -435,9 +454,13 @@ def run_integrated_stream3_exchange(args, devices, mesh):
     return result, executable, placed
 
 
-def run_variable_exchange(args, devices, mesh):
-    ranks, capacity = len(devices), 128
-    payload, counts, neutral = build_variable_exchange_inputs(ranks, capacity)
+def run_variable_exchange(args, devices, mesh, *, direct_snapshots=False):
+    ranks = len(devices)
+    if direct_snapshots:
+        payload, counts, neutral = build_asymmetric_variable_exchange_inputs()
+    else:
+        payload, counts, neutral = build_variable_exchange_inputs(ranks)
+    capacity = payload.shape[-1]
     payload_global = payload.transpose(1, 2, 0, 3).reshape(ranks - 1, 8, ranks * capacity)
     counts_global = counts.transpose(1, 0, 2).reshape(ranks - 1, ranks * 128)
     neutral_global = np.tile(neutral, (1, ranks))
@@ -450,19 +473,27 @@ def run_variable_exchange(args, devices, mesh):
               jax.device_put(payload_global, payload_sharding),
               placed_counts,
               jax.device_put(neutral_global, count_sharding))
-    fn = make_variable_exchange(mesh, capacity=capacity)
+    fn = make_variable_exchange(
+        mesh, capacity=capacity, direct_snapshots=direct_snapshots)
     started = time.perf_counter()
     executable = fn.lower(*placed).compile()
     compile_seconds = time.perf_counter() - started
     (args.output / 'variable_exchange.hlo.txt').write_text(
         executable.as_text(), encoding='utf-8')
     payload_result, count_result = jax.block_until_ready(executable(*placed))
-    payload_global_out = np.asarray(payload_result)[2:]
+    payload_global_out = np.asarray(payload_result)
+    if not direct_snapshots:
+        payload_global_out = payload_global_out[2:]
     actual = payload_global_out.reshape(ranks - 1, 8, ranks, capacity).transpose(2, 0, 1, 3)
-    actual_counts = np.asarray(count_result).reshape(ranks - 1, ranks, 128).transpose(1, 0, 2)[:, :, 0]
-    result = evaluate_variable_exchange(actual, actual_counts, payload, counts[:, :, 0])
+    actual_counts = np.asarray(count_result).reshape(ranks - 1, ranks, 128).transpose(1, 0, 2)
+    if direct_snapshots:
+        result = evaluate_variable_exchange(actual, actual_counts, payload, counts)
+        result['receive_counts'] = actual_counts[..., 0].tolist()
+    else:
+        result = evaluate_variable_exchange(actual, actual_counts[..., 0], payload, counts[..., 0])
     result.update(ranks=ranks, epochs=ranks - 1, capacity=capacity,
-                  send_counts=counts[:, :, 0].tolist(),
+                  direct_snapshots=direct_snapshots,
+                  send_counts=counts[..., 0].tolist(),
                   compile_seconds=compile_seconds)
     return result, executable, placed
 
@@ -496,22 +527,26 @@ def run_epoch_ring(args, devices, mesh):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--mode', choices=('one-hop', 'slots', 'variable', 'integrated'),
+    parser.add_argument('--mode', choices=(
+        'one-hop', 'slots', 'variable', 'variable-direct', 'integrated'),
                         default='one-hop')
     parser.add_argument('--zero-alternate', action='store_true')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     devices = jax.devices()
-    if len(devices) != 8 or any(d.platform != 'tpu' for d in devices):
-        raise RuntimeError('requires exactly eight real TPU devices')
+    direct_snapshots = args.mode == 'variable-direct'
+    required_devices = 4 if direct_snapshots else 8
+    if len(devices) != required_devices or any(d.platform != 'tpu' for d in devices):
+        raise RuntimeError(f'requires exactly {required_devices} real TPU devices')
 
     mesh = jax.sharding.Mesh(np.asarray(devices), ('core',))
     if args.mode == 'integrated':
         result, executable, placed = run_integrated_stream3_exchange(
             args, devices, mesh)
         compile_seconds = result['compile_seconds']
-    elif args.mode == 'variable':
-        result, executable, placed = run_variable_exchange(args, devices, mesh)
+    elif args.mode in ('variable', 'variable-direct'):
+        result, executable, placed = run_variable_exchange(
+            args, devices, mesh, direct_snapshots=direct_snapshots)
         compile_seconds = result['compile_seconds']
     elif args.mode == 'slots':
         result, executable, placed = run_epoch_ring(args, devices, mesh)
@@ -540,14 +575,15 @@ def main():
         start = time.perf_counter_ns()
         jax.block_until_ready(call_compiled(executable, placed))
         samples.append((time.perf_counter_ns() - start) / 1e6)
+    scopes = {
+        'integrated': 'compiled Stream3 split-to-wire-to-RDMA correctness gate',
+        'variable': 'bounded Stream3 variable-count RDMA diagnostic',
+        'variable-direct': 'four-device S3 direct receive-snapshot DMA with asymmetric tiles',
+        'slots': 'two-slot multi-epoch eight-device Pallas RDMA diagnostic; not Stream3 exchange',
+        'one-hop': 'one-hop eight-device Pallas RDMA correctness and diagnostic timing; not S5 ring completion',
+    }
     result.update(
-        scope=('compiled Stream3 split-to-wire-to-RDMA correctness gate'
-               if args.mode == 'integrated' else
-               ('bounded Stream3 variable-count RDMA diagnostic'
-               if args.mode == 'variable' else
-               ('two-slot multi-epoch eight-device Pallas RDMA diagnostic; not Stream3 exchange'
-                if args.mode == 'slots' else
-                'one-hop eight-device Pallas RDMA correctness and diagnostic timing; not S5 ring completion'))),
+        scope=scopes[args.mode],
         source_sha=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
         jax=jax.__version__, jaxlib=importlib.metadata.version('jaxlib'),
         libtpu=importlib.metadata.version('libtpu'),
@@ -563,7 +599,7 @@ def main():
         json.dumps(result, indent=2), encoding='utf-8')
     print(json.dumps(result, indent=2), flush=True)
     if not result['exact']:
-        raise RuntimeError('right-permute RDMA mismatch')
+        raise RuntimeError(f'{args.mode} RDMA mismatch')
 
 
 if __name__ == '__main__':

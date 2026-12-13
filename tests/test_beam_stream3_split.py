@@ -58,8 +58,9 @@ def test_stream3_split_rejects_invalid_static_topology(kwargs):
 
 
 @pytest.mark.parametrize('rank', range(8))
-def test_stream3_wire_slots_follow_ring_offsets_and_keep_neutral_tails(rank):
-    world, capacity = 8, 128
+@pytest.mark.parametrize('capacity',[128,256])
+def test_stream3_wire_slots_follow_ring_offsets_and_keep_neutral_tails(rank,capacity):
+    world = 8
     neutral = np.zeros((8, capacity), np.uint32)
     neutral[6] = 0xffffffff
     remote = neutral.copy()
@@ -92,3 +93,56 @@ def test_stream3_wire_slots_follow_ring_offsets_and_keep_neutral_tails(rank):
                                       remote[:, start:start + amount])
         np.testing.assert_array_equal(slots[epoch, :, amount:],
                                       neutral[:, amount:])
+
+
+@pytest.mark.parametrize('capacity',[256,2048,16384])
+def test_large_stream3_wire_keeps_the_aligned_128_lane_count_abi(capacity):
+    import jax
+    world = 8
+    traced = jax.make_jaxpr(lambda remote, counts, offsets:
+        pallas_stream3_wire_slots(remote,counts,offsets,local_rank=None,
+            world_size=world,interpret=False),axis_env=[('core',world)])(
+                jax.ShapeDtypeStruct((8,capacity),jnp.uint32),
+                jax.ShapeDtypeStruct((1,128),jnp.uint32),
+                jax.ShapeDtypeStruct((1,128),jnp.uint32))
+    assert tuple(x.shape for x in traced.out_avals) == (
+        (world-1,8,capacity),(world-1,128))
+    if capacity == 2048:
+        assert all(eq.primitive.name != 'pallas_call' for eq in traced.jaxpr.eqns)
+
+
+def test_full_capacity_stream3_wire_preserves_all_peer_bytes_and_tails():
+    world,rank,capacity = 8,3,16384
+    neutral = np.zeros((8,capacity),np.uint32)
+    neutral[6] = np.uint32(0xffffffff)
+    remote = neutral.copy()
+    positions = np.arange(capacity,dtype=np.uint32)
+    remote[0] = positions ^ np.uint32(0xA51C39D7)
+    remote[1] = positions * np.uint32(0x01010101)
+    remote[2] = np.uint32(0xFFFFFFFF)-positions
+    counts = np.zeros((1,128),np.uint32)
+    offsets = np.zeros((1,128),np.uint32)
+    per_peer = [0 if peer == rank else 2194 for peer in range(world)]
+    cursor = 0
+    for peer,amount in enumerate(per_peer):
+        counts[0,peer] = amount
+        offsets[0,peer] = cursor
+        remote[3,cursor:cursor+amount] = np.uint32(peer)
+        cursor += amount
+    offsets[0,world] = cursor
+    assert cursor <= capacity
+
+    slots,wire_counts = pallas_stream3_wire_slots(
+        jnp.asarray(remote),jnp.asarray(counts),jnp.asarray(offsets),
+        local_rank=rank,world_size=world,interpret=True)
+    slots,wire_counts = np.asarray(slots),np.asarray(wire_counts)
+    assert slots.shape == (world-1,8,capacity)
+    assert wire_counts.shape == (world-1,128)
+    for epoch in range(world-1):
+        peer = (rank+epoch+1)%world
+        amount = per_peer[peer]
+        start = int(offsets[0,peer])
+        assert int(wire_counts[epoch,0]) == amount
+        assert np.all(wire_counts[epoch,1:] == 0)
+        np.testing.assert_array_equal(slots[epoch,:,:amount],remote[:,start:start+amount])
+        np.testing.assert_array_equal(slots[epoch,:,amount:],neutral[:,amount:])

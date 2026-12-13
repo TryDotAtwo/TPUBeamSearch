@@ -98,7 +98,8 @@ def main():
     save()
 
     def group(x, r, v):
-        return pallas_group_final_records(x[0], r[0], v[0])[None]
+        return pallas_group_final_records(
+            x[0], r[0], v[0], world_size=8)[None]
     call = jax.jit(jax.shard_map(group, mesh=mesh, in_specs=(spec, spec, spec),
                                 out_specs=spec, check_vma=False))
     args = tuple(jax.device_put(x, sharding) for x in (planes, ranks, valid))

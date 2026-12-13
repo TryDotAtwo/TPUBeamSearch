@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import math
 from typing import Any, Callable, Mapping, Sequence
 
+import jax.numpy as jnp
+
 from .sharding import make_sharded_inference
 from .stream1_architecture import (
     LayerNormStream1Weights,
@@ -37,7 +39,12 @@ ARTGOR_Q_CONTRACT = (150, 150, 24, 1024, 1024, 10, 30)
 
 @dataclass(frozen=True)
 class ArtgorExactConfig:
-    """Frozen production tiling plus smaller interpreter-test overrides."""
+    """Static tiling and arithmetic for the two-dispatch Artgor scorer.
+
+    ``cuda_fp16_reference`` emulates FP16 checkpoints and body boundaries with
+    FP32 math. Its FP32 readout mirrors the native model contract. Reduction
+    order and speed can differ across backends.
+    """
 
     prefix_bm: int = 4096
     head_bm: int = 256
@@ -46,6 +53,7 @@ class ArtgorExactConfig:
     dense_rounding: str = "late"
     inference_chunk: int = 32768
     parent_chunk: int = 131072
+    precision: str = "bf16"
 
     def validate(self) -> None:
         integer_fields = (
@@ -68,9 +76,9 @@ class ArtgorExactConfig:
                 "parent_chunk must divide into whole inference chunks"
             )
         if self.dense_rounding != "late":
-            raise ValueError(
-                "the published exact Artgor head requires late BF16 rounding"
-            )
+            raise ValueError("the exact Artgor head requires late bias addition")
+        if self.precision not in ("bf16", "cuda_fp16_reference"):
+            raise ValueError("precision must be 'bf16' or 'cuda_fp16_reference'")
 
 
 @dataclass(frozen=True)
@@ -88,6 +96,12 @@ class ArtgorExactInference:
     head: Callable
 
     def __call__(self, states, weights):
+        """Score a global ``[parents, STATE_STORAGE_LEN]`` batch on the device mesh.
+
+        Keep this Python call outside a containing producer JIT when the
+        prefix/head compiled boundary is part of the validated numeric path.
+        It can be supplied as the donor scheduler's ``score_ring`` callback.
+        """
         hidden = self.prefix(states, weights)
         return self.head(hidden, weights)
 
@@ -173,7 +187,10 @@ def prepare_artgor_exact_inference_from_weights(
     """Prepare weights and compile the selected prefix and Pallas head."""
 
     config.validate()
-    prepared = prepare_exact_layernorm_inference_weights(weights, architecture)
+    fp16_reference = config.precision == "cuda_fp16_reference"
+    dtype = jnp.float32 if fp16_reference else jnp.bfloat16
+    prepared = prepare_exact_layernorm_inference_weights(
+        weights, architecture, cuda_fp16_reference=fp16_reference)
 
     def prefix_local(states, runtime_weights):
         return stream1_layernorm_exact_prefix(
@@ -182,6 +199,7 @@ def prepare_artgor_exact_inference_from_weights(
             architecture,
             bm=config.prefix_bm,
             interpret=interpret,
+            cuda_fp16_reference=fp16_reference,
         )
 
     def head_local(hidden, runtime_weights):
@@ -193,6 +211,8 @@ def prepare_artgor_exact_inference_from_weights(
             bk=config.head_bk,
             bn=config.head_bn,
             dense_rounding=config.dense_rounding,
+            operand_dtype=dtype,
+            output_dtype=dtype,
             interpret=interpret,
         )
 
@@ -219,8 +239,9 @@ def prepare_artgor_exact_inference(
     ExactLayerNormInferenceWeights,
     Stream1Architecture,
 ]:
-    """Convert one Artgor checkpoint and build the validated exact engine."""
+    """Convert one Artgor checkpoint and build the selected scorer."""
 
+    config.validate()
     architecture = Stream1Architecture.from_artgor_params(
         params, STATE_STORAGE_LEN=state_storage_len
     )
@@ -238,9 +259,8 @@ def prepare_artgor_exact_inference(
             f"checkpoint contract {contract} is not the published "
             f"Artgor Q contract {ARTGOR_Q_CONTRACT}"
         )
-    weights = layernorm_stream1_weights_from_artgor_params(
-        params, architecture
-    )
+    dtype = jnp.float32 if config.precision == "cuda_fp16_reference" else jnp.bfloat16
+    weights = layernorm_stream1_weights_from_artgor_params(params, architecture, dtype=dtype)
     engine, prepared = prepare_artgor_exact_inference_from_weights(
         weights,
         architecture,

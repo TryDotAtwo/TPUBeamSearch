@@ -45,7 +45,7 @@ def test_service_claims_dedups_commits_then_counts_completed_job(selected):
     np.testing.assert_array_equal(job[:,0],[1,selected])
 
 
-@pytest.mark.parametrize('fault',['fatal','busy','counter_full'])
+@pytest.mark.parametrize('fault',['fatal','busy','counter_full','receive_credit'])
 def test_service_does_not_publish_work_when_admission_is_blocked(fault):
     from tpu_beam_search.beam_s4_service import pallas_service_s4_pair
     abc,ha,hb,active,epoch = fixture()
@@ -53,8 +53,10 @@ def test_service_does_not_publish_work_when_admission_is_blocked(fault):
     if fault == 'fatal': controls = controls.at[7,0].set(1)
     if fault == 'busy': controls = controls.at[5,0].set(1)
     if fault == 'counter_full': epoch = epoch.at[0,0].set(0xffffffff)
+    if fault == 'receive_credit': controls = controls.at[1,0].set(49)
     result = pallas_service_s4_pair(a,b,controls,ha,hb,active,epoch,jnp.array([7],jnp.uint32),
-        bins=8,clean_ready_threshold=120,dirty_trigger=1,interpret=True)
+        bins=8,clean_ready_threshold=120,dirty_trigger=1,
+        receive_reserve=80 if fault == 'receive_credit' else 0,interpret=True)
     want_control = controls.at[7,0].set(1) if fault == 'counter_full' else controls
     expected = (a,b,want_control,ha,hb,active,epoch,jnp.zeros((2,128),jnp.uint32))
     import jax

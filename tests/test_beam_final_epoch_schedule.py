@@ -15,6 +15,19 @@ def test_schedule_covers_both_channels_including_partial_tail(request_count,hist
     assert int(rounds[0])==want and not np.asarray(error).any()
 
 
+def test_schedule_uses_4096_record_chunks_for_both_streams():
+    from tpu_beam_search.beam_final_epoch_schedule import make_final_epoch_schedule
+
+    requests=jnp.zeros((3,128),jnp.uint32).at[1,0].set(4097)
+    history=jnp.zeros((3,128),jnp.uint32).at[1,0].set(8193)
+    rounds,error=make_final_epoch_schedule(
+        SimpleNamespace(size=1),request_capacity=16384,
+        history_capacity=16384,chunk_width=4096,interpret=True)(
+            requests,history,jnp.zeros((1,128),jnp.uint32))
+    assert int(rounds[0]) == 3
+    assert not np.asarray(error).any()
+
+
 @pytest.mark.parametrize('fault',['offset','count','route','prior'])
 def test_bad_interval_rejects_schedule_instead_of_running_unbounded_epochs(fault):
     from tpu_beam_search.beam_final_epoch_schedule import make_final_epoch_schedule
@@ -38,4 +51,17 @@ def test_eight_rank_schedule_traces_two_uniform_agreements():
     trace=jax.make_jaxpr(call,axis_env=[('core',8)])(
         shape,shape,jax.ShapeDtypeStruct((1,128),jnp.uint32))
     assert [value.shape for value in trace.out_avals]==[(1,),(1,128)]
-    assert str(trace).count('beam_s5_request_exchange')>=2
+    assert sum(eqn.primitive.name == 'pmax' for eqn in trace.jaxpr.eqns) == 2
+
+
+def test_epoch_count_control_stays_out_of_small_pallas_kernels():
+    from tpu_beam_search.beam_final_epoch_schedule import make_final_epoch_schedule
+    call=make_final_epoch_schedule(SimpleNamespace(size=1),
+        request_capacity=256,history_capacity=512)
+    shape=jax.ShapeDtypeStruct((3,128),jnp.uint32)
+    trace=jax.make_jaxpr(call)(shape,shape,
+        jax.ShapeDtypeStruct((1,128),jnp.uint32))
+    pallas_names={eq.params.get('name') for eq in trace.jaxpr.eqns
+        if eq.primitive.name=='pallas_call'}
+    assert 'beam_final_epoch_local' not in pallas_names
+    assert 'beam_final_epoch_gate' not in pallas_names

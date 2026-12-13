@@ -1,0 +1,24 @@
+{
+  "deleted_logical_bytes": 238295837,
+  "transparent_compression_saved_bytes": 392725439,
+  "accounted_reclaimed_estimate_bytes": 633844044,
+  "current_c_free_bytes": 2651492352,
+  "deleted_worktree_files": 6,
+  "compressed_worktree_files": 27,
+  "all_compressed_contents_exact": true,
+  "provider": {
+    "owned_tpu_vm": "NOT_FOUND",
+    "owned_queue": "NOT_FOUND",
+    "name": "tpubs-v5e8-bank1m-20261213",
+    "project": "tpubeamsearch",
+    "zone": "us-west4-a"
+  },
+  "protected": [
+    "source and Git/worktrees",
+    "SDK, auth and environments",
+    "models and inputs",
+    "unique results, raw profiles and receipts",
+    "verified K100M/S32 Kaggle notebook and persistent cache",
+    "sole remaining incomplete 66404352-byte candidate XPlane"
+  ]
+}

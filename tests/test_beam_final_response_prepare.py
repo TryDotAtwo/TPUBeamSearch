@@ -38,8 +38,20 @@ def test_destination_validation_reaches_every_response_chunk_control(bound):
 
 
 @pytest.mark.parametrize('failed',[False,True])
-def test_response_prepare_groups_exact_wire_and_zeroes_send_counts_on_failure(failed):
+def test_response_prepare_groups_exact_wire_and_zeroes_send_counts_on_failure(
+    failed, monkeypatch
+):
+    import tpu_beam_search.beam_final_group as grouping
     from tpu_beam_search.beam_final_response_routing import pallas_prepare_final_response_exchange
+
+    real_group = grouping.pallas_group_final_records
+    observed = {}
+
+    def record_world_size(*args, **kwargs):
+        observed['world_size'] = kwargs.get('world_size')
+        return real_group(*args, **kwargs)
+
+    monkeypatch.setattr(grouping, 'pallas_group_final_records', record_world_size)
     wire=np.arange(128*128,dtype=np.uint8).reshape(128,128)
     requests=np.zeros((4,128),np.uint32)
     requests[3,:5]=[2,0,2,1,0]
@@ -49,6 +61,7 @@ def test_response_prepare_groups_exact_wire_and_zeroes_send_counts_on_failure(fa
     validation[0,0]=int(failed)
     grouped,intervals,error=map(np.asarray,pallas_prepare_final_response_exchange(
         *map(jnp.asarray,(wire,requests,control,validation)),world_size=3,interpret=True))
+    assert observed['world_size'] == 3
     # Exercise the actual transport control consumer, not just zero intervals.
     from tpu_beam_search.beam_final_chunk import pallas_pack_final_chunk
     packets,controls=map(np.asarray,pallas_pack_final_chunk(

@@ -1,4 +1,4 @@
-"""Serialized histogram all-gather plus exact pair sum; no overlap claim."""
+"""TPU collective histogram all-gather plus exact pair sum."""
 import jax
 from jax import lax
 import jax.numpy as jnp
@@ -10,11 +10,13 @@ from .beam_histogram_pair_sum import pallas_sum_histogram_pairs
 def make_s5_histogram_call(mesh,*,width,interpret=False,return_wire=False,own_only=False,local_replicate=False,initialize_wire=False,explicit_hbm_output=False):
     """All ranks enter after the common request decision with frozen local sums.
 
-    Uses 2*ranks*width uint32 HBM scratch, not a ring reduce-scatter. The local
-    input stays immutable until all sends complete. Each offset owns a distinct
-    destination; no receive-slot reuse. Physical multi-rank validation pending.
-    own_only isolates the unchanged local tile loop and returns [2,width],
-    without remote transfers or reduction; diagnostic only.
+    The production multi-rank path uses JAX's TPU collective all_gather, which
+    keeps the exchange on device and returns every rank's immutable pair to
+    each rank. The result is reduced exactly after transport. The Pallas DMA
+    path below remains available only for low-level diagnostics and explicit
+    output-placement experiments; it is not the production transport.
+    own_only isolates the local tile loop and returns [2,width], without
+    remote transfers or reduction; diagnostic only.
     local_replicate retains full output shape and writes the local source to
     every pair slot, without remote DMA; all output regions are initialized.
     """
@@ -69,7 +71,13 @@ def make_s5_histogram_call(mesh,*,width,interpret=False,return_wire=False,own_on
     def call(histogram):
         if histogram.shape != (2,width) or histogram.dtype != jnp.uint32:
             raise ValueError('local histogram must be uint32 low/high [2,width]')
-        wire = wire_call(histogram)
+        if own_only or local_replicate or explicit_hbm_output or ranks == 1:
+            wire = wire_call(histogram)
+        else:
+            # `tiled=True` preserves the wire layout expected by the pair-sum
+            # kernel: rank-major [low, high] planes, shape [2*ranks,width].
+            # This collective is device-side and has no host synchronization.
+            wire = lax.all_gather(histogram,'core',axis=0,tiled=True)
         # Diagnostic-only exposure distinguishes transport from reduction.
         return wire if return_wire or own_only or local_replicate else pallas_sum_histogram_pairs(wire,interpret=interpret)
     return call

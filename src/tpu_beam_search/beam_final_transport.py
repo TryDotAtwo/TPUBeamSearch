@@ -13,18 +13,11 @@ def pallas_wire_to_planes(wire, *, interpret=False):
             or wire.shape[0] % 128 or not wire.shape[1] or wire.shape[1] % 128):
         raise ValueError('expected aligned uint8 response rows')
     n, width = wire.shape
-
-    def kernel(src, dst):
-        for word in range(width // 4):
-            value = jnp.zeros((128,), jnp.uint32)
-            for byte in range(4):
-                value |= src[:, word * 4 + byte].astype(jnp.uint32) << jnp.uint32(byte * 8)
-            dst[word, :] = value
-
-    return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((width // 4, n), jnp.uint32),
-        in_specs=(pl.BlockSpec((128, width), lambda i: (i, 0)),),
-        out_specs=pl.BlockSpec((width // 4, 128), lambda i: (0, i)),
-        grid=(n // 128,), interpret=interpret, name='beam_final_wire_to_planes')(wire)
+    # Mosaic Pallas rejects width-changing bitcasts. Keep this reinterpretation
+    # in ordinary JAX/XLA; it stays device-side and avoids numeric byte casts.
+    byte_groups = wire.reshape((n, width // 4, 4))
+    packed = jax.lax.bitcast_convert_type(byte_groups, jnp.uint32)
+    return jnp.transpose(packed, (1, 0))
 
 
 def pallas_planes_to_wire(planes, *, interpret=False):
@@ -34,15 +27,12 @@ def pallas_planes_to_wire(planes, *, interpret=False):
     words, n = planes.shape
 
     def kernel(src, dst):
-        # Keep byte extraction in uint32 and narrow only a complete rectangle.
-        # Narrow column stores require an unsupported TPU rank-changing cast.
-        columns = jnp.arange(128, dtype=jnp.uint32)[None, :]
-        shifts = (columns % 4) * 8
-        tile = jnp.zeros((128,128), jnp.uint32)
-        for word in range(32):
-            values = src[word:word+1, :].T
-            extracted = (values >> shifts) & jnp.uint32(255)
-            tile |= jnp.where(columns // 4 == word, extracted, jnp.uint32(0))
+        # Read each complete uint32 tile before splitting its byte lanes.
+        values = src[...]
+        byte_words = jnp.stack(tuple(
+            (values >> jnp.uint32(byte * 8)) & jnp.uint32(255)
+            for byte in range(4)), axis=1)
+        tile = jnp.transpose(byte_words, (2, 0, 1)).reshape((128, 128))
         dst[...] = tile.astype(jnp.uint8)
 
     return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((n, words * 4), jnp.uint8),

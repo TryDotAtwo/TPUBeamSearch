@@ -1,0 +1,236 @@
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from tpu_beam_search.beam_cube555_frontier_codec import (
+    pack_cube555_frontier,
+    prepare_cube555_frontier_codec,
+    prepare_cube555_packed_move_plan,
+    unpack_cube555_frontier,
+)
+from tpu_beam_search.beam_final_paged_arena import (
+    _create_tpu_initial_frontier,
+    append_paged_balance,
+    create_paged_frontier,
+    gather_paged_frontier,
+    materialize_paged_locals,
+    materialize_paged_rows,
+    prepare_paged_local_schedule,
+)
+
+
+@pytest.mark.parametrize(('page_size', 'active'), [(128, True), (384, True), (384, False)])
+def test_tiled_initial_frontier_matches_packed_layout(page_size, active):
+    capacity = 2 * page_size
+    packed = jnp.arange(1, 97, dtype=jnp.uint8)[None, :]
+    expected = create_paged_frontier(capacity, page_size=page_size,
+                                    packed=packed if active else None)
+    actual = jax.jit(lambda root, is_root: _create_tpu_initial_frontier(
+        capacity, page_size=page_size, packed=root, active=is_root, interpret=True))(packed, active)
+    for wanted, received in zip(expected, actual, strict=True):
+        assert received.dtype == wanted.dtype
+        np.testing.assert_array_equal(received, wanted)
+
+
+def _fixture(count):
+    rng = np.random.default_rng(555)
+    positions = rng.permutation(150)
+    orbits = np.split(positions, (6, 30, 54, 78, 102, 126))
+    initial = np.pad(rng.choice(256, size=150, replace=False).astype(np.uint8), (0, 10))
+    moves = np.tile(np.arange(160, dtype=np.int32), (30, 1))
+    raw = np.broadcast_to(initial, (count, 160)).copy()
+    for orbit in orbits:
+        for move in moves:
+            move[orbit] = np.roll(orbit, rng.integers(len(orbit)))
+        for row in raw:
+            row[orbit] = rng.permutation(initial[orbit])
+    codec = prepare_cube555_frontier_codec(moves, initial)
+    return rng, raw, jnp.asarray(moves), codec
+
+
+def test_full_arena_retires_shrinking_pages_before_fanout_and_appends_partial_tile():
+    capacity = 384
+    rng, raw, generators, codec = _fixture(capacity)
+    packed = pack_cube555_frontier(raw, codec)
+    arena = create_paged_frontier(capacity, packed=packed)
+    assert arena.arena.size * arena.arena.dtype.itemsize == capacity * 96
+
+    parents = np.concatenate([rng.integers(page * 128, (page + 1) * 128, size=count)
+                              for page, count in enumerate((180, 40, 50))]).astype(np.int32)
+    rng.shuffle(parents)
+    moves = rng.integers(len(generators), size=capacity, dtype=np.int32)
+    targets = rng.permutation(capacity).astype(np.int32)
+    local_count = len(parents)
+    schedule = jax.jit(prepare_paged_local_schedule)(
+        arena, capacity, parents, moves[:local_count], targets[:local_count], local_count, capacity)
+    assert not bool(schedule.error)
+    np.testing.assert_array_equal(schedule.retiring, [1, 2, 0])
+    np.testing.assert_array_equal(schedule.counts, [40, 50, 180])
+
+    remote_parents = rng.integers(capacity, size=capacity - local_count, dtype=np.int32)
+    remote_packed = jax.jit(materialize_paged_rows)(arena, remote_parents, moves[local_count:], generators)
+    moved = jax.jit(materialize_paged_locals, donate_argnums=(0,))(arena, schedule, generators)
+    np.testing.assert_array_equal(moved.page_ids, [1, 2, 0])
+    assert np.all(np.asarray(moved.locator)[targets[local_count:]] < 0)
+    result, error = jax.jit(append_paged_balance, donate_argnums=(0,))(
+        moved, remote_packed, targets[local_count:], capacity - local_count, local_count,
+        target_count=capacity)
+    assert not bool(error)
+    output = unpack_cube555_frontier(gather_paged_frontier(result, jnp.arange(capacity)), codec)
+    expected = np.empty_like(raw)
+    expected[targets] = raw[np.concatenate([parents, remote_parents])[:, None], np.asarray(generators)[moves]]
+    np.testing.assert_array_equal(output, expected)
+    assert np.unique(result.locator).size == capacity
+
+    # A second generation must use physical page IDs from the first writer's
+    # locator instead of assuming that logical neighbors share an old page.
+    last_page_parents = jnp.nonzero(result.locator // 128 == 0, size=3)[0]
+    second = jax.jit(prepare_paged_local_schedule)(
+        result, capacity, last_page_parents, moves[:3], jnp.asarray([2, 0, 1]), 3, 3)
+    np.testing.assert_array_equal(second.retiring, [1, 2, 0])
+    reused = jax.jit(materialize_paged_locals, donate_argnums=(0,))(result, second, generators)
+    grandchildren = expected[np.asarray(last_page_parents)[:, None], np.asarray(generators)[moves[:3]]]
+    np.testing.assert_array_equal(
+        unpack_cube555_frontier(gather_paged_frontier(reused, jnp.asarray([2, 0, 1])), codec),
+        grandchildren)
+
+
+def test_root_padding_zero_edges_and_duplicate_append_leave_old_bytes_intact():
+    _, raw, generators, codec = _fixture(1)
+    packed = pack_cube555_frontier(raw, codec)
+    arena = create_paged_frontier(256, packed=packed)
+    parent = jnp.asarray([0, 999], jnp.int32)
+    moves = jnp.asarray([0, 999], jnp.int32)
+    targets = jnp.asarray([1, 999], jnp.int32)
+    no_edges = jax.jit(prepare_paged_local_schedule)(arena, 1, parent, moves, targets, 0, 1)
+    empty = jax.jit(materialize_paged_locals)(arena, no_edges, generators)
+    assert not bool(no_edges.error)
+    assert np.all(np.asarray(empty.locator) == -1)
+
+    valid = jax.jit(prepare_paged_local_schedule)(arena, 1, parent, moves, targets, 1, 2)
+    assert not bool(valid.error)
+    moved = jax.jit(materialize_paged_locals)(arena, valid, generators)
+    np.testing.assert_array_equal(unpack_cube555_frontier(gather_paged_frontier(moved, [1]), codec),
+                                  raw[:, np.asarray(generators[0])])
+    rejected, error = jax.jit(append_paged_balance)(moved, packed, jnp.asarray([1]), 1, 1,
+                                                   target_count=2)
+    assert bool(error)
+    np.testing.assert_array_equal(rejected.arena, moved.arena)
+    np.testing.assert_array_equal(rejected.locator, moved.locator)
+
+    duplicate = jax.jit(prepare_paged_local_schedule)(arena, 1, jnp.asarray([0, 0]),
+                                                       moves[:1].repeat(2), targets[:1].repeat(2), 2, 2)
+    assert bool(duplicate.error)
+    np.testing.assert_array_equal(jax.jit(materialize_paged_locals)(arena, duplicate, generators).arena,
+                                  arena.arena)
+
+
+@pytest.mark.parametrize('packed_moves', [False, True])
+def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packed_moves):
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from tpu_beam_search.beam_final_delivery import pallas_final_delivery_plan
+    from tpu_beam_search.beam_final_delivery_exchange import pallas_prepare_delivery_exchange
+    from tpu_beam_search.beam_final_paged_delivery import make_paged_final_delivery
+
+    devices = jax.devices('cpu')[:2]
+    if len(devices) != 2:
+        pytest.skip('requires two CPU devices to interpret the rank exchange')
+    mesh = Mesh(np.asarray(devices), ('core',))
+    sharding = NamedSharding(mesh, P('core'))
+    capacity = 256
+    _, raw, generators, codec = _fixture(2 * capacity)
+    raw = raw.reshape(2, capacity, 160)
+    old_counts = np.array([130, 127], np.uint32)
+    local_arenas = [create_paged_frontier(capacity, packed=pack_cube555_frontier(rank, codec))
+                    for rank in raw]
+    frontier = jax.tree.map(lambda *arrays: jax.device_put(jnp.stack(arrays), sharding),
+                            *local_arenas)
+
+    # Owner 1's only birth interval starts with 130 locally retained rows
+    # (129 below cutoff, then the first tie). The final three ties go to
+    # rank 1, whose 127 local writes leave a partially filled page.
+    packed = np.zeros((2, 11, capacity), np.uint32)
+    owners = ((1, 125, 127, 0, 254), (0, 129, 133, 125, 256))
+    for owner, (birth, less, total, less_start, equal_start) in enumerate(owners):
+        lanes = np.arange(total, dtype=np.uint32)
+        packed[owner, 4, :total] = lanes % old_counts[birth]
+        packed[owner, 7, :total] = (birth << 16) | (owner << 8) | (lanes % 30)
+        packed[owner, 8, :total] = np.r_[less_start + np.arange(less),
+                                         equal_start + np.arange(total - less)]
+        packed[owner, 10, :total] = 1
+    counts = jnp.zeros((2, 128), jnp.uint32).at[:, :2].set(
+        jnp.asarray([[125, 129], [2, 4]], jnp.uint32))
+    keep = jnp.zeros((2, 128), jnp.uint32).at[0, 0].set(260)
+    interpret = pltpu.InterpretParams(detect_races=True)
+
+    @jax.jit
+    @jax.shard_map(mesh=mesh, in_specs=P('core'), out_specs=(P('core'), P()),
+                   check_vma=False)
+    def prepare(packed):
+        prior = jnp.zeros((1, 128), jnp.uint32)
+        plan = pallas_final_delivery_plan(packed[0], keep, prior, world_size=2,
+            birth_counts=counts, history_from_requests=True, interpret=interpret)
+        prepared = pallas_prepare_delivery_exchange(plan, world_size=2,
+            include_balance_intervals=True, interpret=interpret)
+        return jax.tree.map(lambda value: value[None], prepared), plan.target_counts
+
+    prepared, targets = prepare(jax.device_put(packed, sharding))
+    np.testing.assert_array_equal(targets[0, :2], [130, 130])
+    np.testing.assert_array_equal(prepared[1][:, 1, :2], [[0, 127], [133, 0]])
+    np.testing.assert_array_equal(prepared[5][:, 1, :2], [[0, 0], [3, 0]])
+    assert int(prepared[5][1, 0, 0]) == 130
+    move_plan = (jax.device_put(prepare_cube555_packed_move_plan(generators), NamedSharding(mesh, P()))
+                 if packed_moves else None)
+    stage, apply = make_paged_final_delivery(mesh, capacity=capacity, final_chunk_width=128,
+        move_count=30, include_balance_intervals=True, interpret=interpret, packed_move_plan=move_plan)
+    stage_plan = stage(frontier, prepared, targets, old_counts)
+    np.testing.assert_array_equal(stage_plan.error, [False, False])
+    np.testing.assert_array_equal(stage_plan.local_count, [130, 127])
+    np.testing.assert_array_equal(stage_plan.outgoing, [3, 0])
+
+    # A bad parent in a local-only chunk still fails the immutable stage.
+    payload = prepared[0]
+    bad_payload = payload._replace(words=payload.words.at[1, 0, 1].set(old_counts[0]))
+    rejected = stage(frontier, (bad_payload, *prepared[1:]), targets, old_counts)
+    np.testing.assert_array_equal(rejected.error, [True, True])
+
+    # Apply must consume the balance table after a successful immutable stage.
+    # Marking the discarded full table invalid also catches replaying all epochs.
+    unused = prepared[1].at[:, 2, 0].set(1)
+    witness = {}
+    if packed_moves:
+        from benchmarks.beam_cube555_scale_physical_gate import _fail_after_paged_apply
+
+        apply = _fail_after_paged_apply(apply, witness)
+    arena, history, error = apply(frontier, stage_plan, (prepared[0], unused, *prepared[2:]),
+                                 targets, old_counts, generators)
+    np.testing.assert_array_equal(error, [packed_moves, packed_moves])
+    if packed_moves:
+        assert frontier.arena.is_deleted() and witness['counts'] == (130, 130)
+    for rank, (owner, rows) in enumerate((
+        (1, np.arange(130)), (0, np.arange(127)),
+    )):
+        birth = owners[owner][0]
+        parent = rows % old_counts[birth]
+        move = rows % 30
+        expected = raw[birth, parent[:, None], np.asarray(generators)[move]]
+        expected_history = np.stack((parent, np.zeros_like(parent),
+                                     (birth << 16) | (owner << 8) | move))
+        if rank == 1:
+            remote_rows = np.arange(130, 133)
+            remote_parent = remote_rows % old_counts[0]
+            remote_move = remote_rows % 30
+            expected = np.concatenate((expected,
+                raw[0, remote_parent[:, None], np.asarray(generators)[remote_move]]))
+            expected_history = np.concatenate((expected_history, np.stack((remote_parent,
+                np.zeros_like(remote_parent), (1 << 8) | remote_move))), axis=1)
+        rank_arena = jax.tree.map(lambda value: value[rank], arena)
+        packed_rows = gather_paged_frontier(rank_arena, jnp.arange(130))
+        np.testing.assert_array_equal(unpack_cube555_frontier(packed_rows, codec), expected)
+        np.testing.assert_array_equal(packed_rows, pack_cube555_frontier(expected, codec))
+        np.testing.assert_array_equal(history[rank, :, :130], expected_history)
+        if packed_moves:
+            np.testing.assert_array_equal(witness['packed'][rank], packed_rows)
+            np.testing.assert_array_equal(witness['history'][rank], expected_history)

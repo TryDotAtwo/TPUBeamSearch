@@ -37,6 +37,27 @@ def test_staged_history_retry_does_not_inherit_failed_depth():
         first.read_entry(0, 1, 0)
 
 
+def test_rank_local_errors_are_assembled_on_the_same_four_device_mesh():
+    import jax
+    from jax.sharding import Mesh
+    from tpu_beam_search.beam_final_publication import _stack_rank_local_arrays
+
+    devices = tuple(jax.devices()[:4])
+    if len(devices) != 4:
+        pytest.skip("requires four devices to exercise rank-local publication controls")
+    mesh = Mesh(np.asarray(devices, dtype=object), ("core",))
+    local = tuple(
+        jax.device_put(np.full((1, 128), rank, np.uint32), device)
+        for rank, device in enumerate(devices)
+    )
+
+    assembled = _stack_rank_local_arrays(local, mesh)
+
+    assert assembled.shape == (4, 1, 128)
+    assert len(assembled.addressable_shards) == 4
+    np.testing.assert_array_equal(np.asarray(assembled[:, 0, 0]), [0, 1, 2, 3])
+
+
 def _fixture():
     from tpu_beam_search.beam_final_publication import PublishedBeamDepth
     from tpu_beam_search.beam_history import RankHistoryStore
@@ -55,6 +76,8 @@ def test_completed_frontier_and_history_are_returned_as_one_new_snapshot():
     from tpu_beam_search.beam_final_publication import commit_final_publication
     from tpu_beam_search.beam_history import HistoryEntry
     current, candidate, records, counts = _fixture()
+    records[0][:, (0, 1)] = records[0][:, (1, 0)]
+    records[0][:, 7] = [0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0]
     result = commit_final_publication(
         current, frontier_by_rank=candidate,
         history_by_rank=tuple(map(jnp.asarray, records)), target_counts=counts,
@@ -63,6 +86,7 @@ def test_completed_frontier_and_history_are_returned_as_one_new_snapshot():
     )
     assert result.depth == 1 and result.counts == (2, 0, 1)
     assert all(a is b for a, b in zip(result.frontiers, candidate))
+    assert result.history.read_entry(0, 0, 0) == HistoryEntry(3, (2 << 16) | 4)
     assert result.history.read_entry(0, 0, 1) == HistoryEntry(5, 7)
     assert result.history.read_entry(2, 0, 0) == HistoryEntry(6, (1 << 16) | 2)
     with pytest.raises(IndexError):
@@ -70,8 +94,18 @@ def test_completed_frontier_and_history_are_returned_as_one_new_snapshot():
     assert current.depth == 0 and current.counts == (8, 8, 8)
 
 
-@pytest.mark.parametrize('fault', ['empty_rank_error', 'duplicate', 'missing', 'source', 'parent'])
-def test_late_failure_preserves_all_old_frontiers_and_history(fault):
+@pytest.mark.parametrize('fault,message', [
+    ('empty_rank_error', None),
+    ('duplicate', 'duplicate history target'),
+    ('missing', 'missing history target'),
+    ('validity', 'invalid history validity'),
+    ('target', 'history target out of range'),
+    ('source', 'invalid history source rank or move'),
+    ('move', 'invalid history source rank or move'),
+    ('parent', 'history parent exceeds previous logical frontier'),
+    ('parent_high', 'history parent exceeds previous logical frontier'),
+])
+def test_late_failure_preserves_all_old_frontiers_and_history(fault, message):
     from tpu_beam_search.beam_final_publication import commit_final_publication
     current, candidate, records, counts = _fixture()
     errors = np.zeros((3, 1, 128), np.uint32)
@@ -81,17 +115,26 @@ def test_late_failure_preserves_all_old_frontiers_and_history(fault):
         records[2][:, 1] = records[2][:, 0]
     elif fault == 'missing':
         records[2][4, 0] = 0
+    elif fault == 'validity':
+        records[2][4, 0] = 2
+    elif fault == 'target':
+        records[2][3, 0] = 0xffffffff
     elif fault == 'source':
         records[2][2, 0] = 3 << 16
-    else:
-        records[2][0, 0] = 8  # source rank 1 has only eight logical parents
+    elif fault == 'move':
+        records[2][2, 0] = (1 << 16) | 30
+    elif fault == 'parent':
+        from dataclasses import replace
+        current = replace(current, counts=(8, 6, 8))
+    elif fault == 'parent_high':
+        records[2][1, 0] = 1
     kwargs = dict(frontier_by_rank=candidate, history_by_rank=tuple(map(jnp.asarray, records)),
                   target_counts=counts, common_error=jnp.asarray(errors),
                   completed_work=candidate, move_count=30)
     if fault == 'empty_rank_error':
         assert commit_final_publication(current, **kwargs) is current
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=message):
             commit_final_publication(current, **kwargs)
     for rank in range(3):
         np.testing.assert_array_equal(current.frontiers[rank], 0)

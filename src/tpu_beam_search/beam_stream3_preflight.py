@@ -1,0 +1,536 @@
+"""Coordinated donor-style capacity admission immediately before Stream3."""
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+
+from .beam_histogram_snapshot import (
+    compact_periodic_threshold,
+    conservative_score_prefix_histogram,
+    histogram_version_width,
+    pallas_conservative_union_histogram,
+    pallas_exact_bank_union_histogram,
+)
+from .beam_s4_commit import s4_batch_merge_widths
+from .beam_s4_histogram import score_histogram_width
+from .beam_s4_merge import clean_prefix_is_sorted
+from .beam_s4_s5_service import (
+    _prepare_s4_batch_updates, _prepare_s4_merge_batch, _writeback_s4_shards,
+)
+from .beam_s4_service import pallas_service_s4_pair
+from .beam_s5_histogram_exchange import make_s5_histogram_call
+from .beam_s5_request import make_s5_request_call
+from .beam_s5_epoch_state import pallas_s5_local_request, pallas_s5_complete_epoch
+from .beam_stream3_admission import (
+    pallas_stream3_has_writable_buffer,
+    pallas_stream3_reserve_writable_buffer,
+)
+from .beam_stream3_capacity import MAX_LOGICAL_SHARDS, make_stream3_capacity_plan
+from .beam_threshold import distributed_exact_threshold, pallas_periodic_threshold
+from .beam_threshold_publish import pallas_publish_periodic_threshold
+
+
+def _capture_threshold(a,b,active,*,interpret):
+    def capture(aa,bb,index,out):
+        selected = jnp.where(index[0,0] == 0,aa[...],bb[...])
+        value = jnp.where(selected[1,0] != 0,selected[0,0],jnp.uint32(0xffffffff))
+        out[...] = jnp.where(jnp.arange(128)[None] == 0,
+                             value,jnp.uint32(0))
+    captured = pl.pallas_call(capture,
+        out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
+        interpret=interpret,name='beam_stream3_pressure_threshold')(
+            a,b,active)
+    return captured[0,:1]
+
+
+def _capture_threshold_prior(a,b,active,*,interpret):
+    def capture(aa,bb,index,out):
+        selected = jnp.where(index[0,0] == 0,aa[...],bb[...])
+        rows = jnp.arange(2,dtype=jnp.int32)[:,None]
+        lane = jnp.arange(128,dtype=jnp.int32)[None,:] == 0
+        value = jnp.where(rows == 0,selected[0,0],
+                          (selected[1,0] != 0).astype(jnp.uint32))
+        out[...] = jnp.where(lane,value,jnp.uint32(0))
+    return pl.pallas_call(capture,
+        out_shape=jax.ShapeDtypeStruct((2,128),jnp.uint32),
+        interpret=interpret,name='beam_stream3_pressure_threshold_prior')(
+            a,b,active)
+
+
+def _drain_pair_buffers(state,threshold,*,bins,clean_ready_threshold,
+                        dirty_trigger,mode,interpret,compact_histograms=False,
+                        canonical_bank_tail=False):
+    """Drain both A/B siblings per shard in one staged device loop."""
+    shards = state.controls.shape[0]
+    if not 1 <= shards <= MAX_LOGICAL_SHARDS:
+        raise ValueError(f'pressure drain requires 1..{MAX_LOGICAL_SHARDS} logical shards')
+
+    def drain_pair(carry,shard):
+        a,b,controls,hist_a,hist_b,hist_active,epoch = carry
+        start = shard*jnp.int32(2)
+        pair_active = jnp.zeros((1,128),jnp.uint32)
+        pair_active = pair_active.at[0,0].set(hist_active[0,start])
+        pair_active = pair_active.at[0,1].set(hist_active[0,start+1])
+        pair = (
+            jax.lax.dynamic_index_in_dim(a,shard,axis=0,keepdims=False),
+            jax.lax.dynamic_index_in_dim(b,shard,axis=0,keepdims=False),
+            jax.lax.dynamic_index_in_dim(controls,shard,axis=0,keepdims=False),
+            (jax.lax.dynamic_slice_in_dim(hist_a,start,1,axis=0),
+             jax.lax.dynamic_slice_in_dim(hist_a,start+1,1,axis=0)),
+            (jax.lax.dynamic_slice_in_dim(hist_b,start,1,axis=0),
+             jax.lax.dynamic_slice_in_dim(hist_b,start+1,1,axis=0)),
+            pair_active,
+        )
+        jobs = []
+        for physical_buffer in (0,1):
+            result = pallas_service_s4_pair(
+                *pair,epoch,threshold,bins=bins,
+                clean_ready_threshold=clean_ready_threshold,
+                dirty_trigger=dirty_trigger,
+                force_dirty=(mode in ('dirty','final')),force_clean=(mode in ('clean','final')),
+                force_buffer=physical_buffer,compact_histograms=compact_histograms,
+                canonical_bank_tail=canonical_bank_tail,
+                interpret=interpret)
+            pair,epoch = result[:6],result[6]
+            jobs.append(result[7][0, 0])
+        return pair,epoch,jnp.stack(jobs)
+
+    def drain_shard(carry,shard):
+        a,b,controls,hist_a,hist_b,hist_active,_ = carry
+        pair,epoch,_ = drain_pair(carry,shard)
+        start = shard*jnp.int32(2)
+        pair_hist_a = jnp.concatenate(pair[3],axis=0)
+        pair_hist_b = jnp.concatenate(pair[4],axis=0)
+        pair_versions = pair[5][:,:2]
+        zero = jnp.int32(0)
+        next_carry = (
+            jax.lax.dynamic_update_slice(
+                a,pair[0][None,:,:],(shard,zero,zero)),
+            jax.lax.dynamic_update_slice(
+                b,pair[1][None,:,:],(shard,zero,zero)),
+            jax.lax.dynamic_update_slice(
+                controls,pair[2][None,:,:],(shard,zero,zero)),
+            jax.lax.dynamic_update_slice(
+                hist_a,pair_hist_a,(start,zero)),
+            jax.lax.dynamic_update_slice(
+                hist_b,pair_hist_b,(start,zero)),
+            jax.lax.dynamic_update_slice(
+                hist_active,pair_versions,(zero,start)),
+            epoch,
+        )
+        return next_carry,None
+
+    values = (state.a,state.b,state.controls,state.hist_a,state.hist_b,
+              state.hist_active,state.epoch)
+    batch_size = 4
+    widths = s4_batch_merge_widths(state.a.shape[2])
+    if (mode == 'dirty' and canonical_bank_tail and compact_histograms
+            and shards >= batch_size and len(widths) == 2):
+        dirty_width, width = widths
+        capacity = state.a.shape[2]
+        stage_jobs = 2 * batch_size
+        stage_width = max(2 * capacity, stage_jobs * width)
+        drain_serial = jax.jit(drain_pair)
+        prepare_merge = jax.jit(_prepare_s4_merge_batch,
+                                static_argnames=('dirty_width','interpret'))
+
+        def stage_writes(records, histogram, transfers):
+            jobs, _, span = records.shape
+            used = jobs * span
+            records = records.transpose(1, 0, 2).reshape(1, 8, used)
+            records = jnp.pad(records, ((0, 0), (0, 0), (0, stage_width - used)))
+            keys = histogram[..., :span].reshape(1, 1, used)
+            keys = jnp.pad(keys, ((0, 0), (0, 0), (0, stage_width - used)))
+            counts = histogram[..., span:].reshape(1, 1, jobs * 128)
+            counts = jnp.pad(counts, ((0, 0), (0, 0), (0, (stage_jobs - jobs) * 128)))
+            histogram = jnp.concatenate((keys, counts), axis=2)
+            offsets = (jnp.arange(jobs, dtype=jnp.uint32) * (span // 128))[:, None, None]
+            offsets = jnp.pad(offsets, ((0, 0), (0, 0), (0, 127)))
+            transfers = jnp.concatenate((transfers, offsets), axis=1)
+            transfers = jnp.pad(transfers, ((0, stage_jobs - jobs), (0, 0), (0, 0)))
+            return records, histogram, transfers
+
+        def drain_next(carry):
+            start, values = carry
+            group = start + jnp.arange(batch_size,dtype=jnp.int32)
+            control = jax.lax.dynamic_slice_in_dim(values[2],start,batch_size)
+            clean, dirty = control[:,:2,0], control[:,2:4,0]
+            live = clean + dirty
+            group_ready = ((start + batch_size <= shards)
+                           & jnp.all(control[:,4:6,0] == 0)
+                           & jnp.all(control[:,7,0] == 0))
+            merge_fits = ((clean != 0) & (dirty != 0) & (dirty <= dirty_width)
+                          & (live > dirty_width) & (live <= width)
+                          & (clean <= width))
+            can_batch = (group_ready & jnp.all(merge_fits)
+                         & (values[-1][0,0] <= jnp.uint32(0xffffffff - 2 * batch_size)))
+
+            slots = (dirty[:, 1] != 0).astype(jnp.int32)
+            rows = jnp.arange(batch_size, dtype=jnp.int32)
+            opposite = slots ^ 1
+            can_batch_one = (group_ready
+                             & jnp.all(merge_fits[rows, slots] & (dirty[rows, opposite] == 0)
+                                       & (clean[rows, opposite] < clean_ready_threshold))
+                             & (values[-1][0,0] <= jnp.uint32(0xffffffff - batch_size)))
+
+            def serial():
+                pair, epoch, jobs = drain_serial(values,start)
+                versions = pair[5][0, :2]
+                histogram = jnp.where(versions[:, None, None] == 0,
+                                      jnp.stack(pair[3]), jnp.stack(pair[4]))
+                prior = values[2][start, :, 0]
+                old_live = prior[:2] + prior[2:4]
+                live = jnp.minimum(jnp.maximum(old_live, pair[2][:2, 0]), capacity)
+                fields = jnp.stack((jnp.broadcast_to(start, (2,)).astype(jnp.uint32),
+                                    jnp.arange(2, dtype=jnp.uint32), versions, live, jobs), axis=1)
+                transfers = jnp.pad(fields[:, :, None], ((0, 0), (0, 0), (0, 127)))
+                staged = stage_writes(jnp.stack(pair[:2]), histogram, transfers)
+                controls = jax.lax.dynamic_update_slice_in_dim(values[2], pair[2][None], start, axis=0)
+                active = jax.lax.dynamic_update_slice_in_dim(values[5], versions[None], 2 * start, axis=1)
+                return start + 1, staged, (controls, active, epoch)
+
+            def merge_ready(fallback):
+                records = tuple(bank[group,:,:width] for bank in values[:2])
+                ordered = jax.vmap(clean_prefix_is_sorted)
+                both_ordered = jnp.all(ordered(records[0],clean[:,0])
+                                       & ordered(records[1],clean[:,1]))
+
+                def prepare():
+                    controls, active, epoch = values[2], values[5], values[6]
+                    staged = []
+                    # Each sibling fits below capacity even before cleaning.
+                    # A hands writes to B, then B hands them back to A.
+                    with jax.named_scope('request2_dirty_s4_batch'):
+                        for slot, rows in enumerate(records):
+                            siblings = jnp.full((batch_size,),slot,jnp.int32)
+                            write = jnp.full((batch_size,),slot ^ 1,jnp.uint32)
+                            merged, unique = prepare_merge(rows,clean[:,slot],dirty[:,slot],
+                                threshold,dirty_width=dirty_width,interpret=interpret)
+                            histogram,transfers,controls,active,epoch = _prepare_s4_batch_updates(
+                                controls,active,epoch,group,siblings,write,merged,unique,
+                                live[:,slot],bins=bins)
+                            staged.append((merged, histogram, transfers))
+                    writes = tuple(jnp.concatenate(parts, axis=0) for parts in zip(*staged, strict=True))
+                    return start + batch_size, stage_writes(*writes), (controls, active, epoch)
+
+                return jax.lax.cond(both_ordered, prepare, fallback)
+
+            def merge_single_ready():
+                records = jnp.where(slots[:, None, None] == 0,
+                                    values[0][group, :, :width], values[1][group, :, :width])
+                clean_count = clean[rows, slots]
+                dirty_count = dirty[rows, slots]
+                ordered = jnp.all(jax.vmap(clean_prefix_is_sorted)(records, clean_count))
+
+                def prepare():
+                    with jax.named_scope('request2_dirty_s4_single_sibling_batch'):
+                        merged, unique = prepare_merge(records, clean_count, dirty_count,
+                            threshold, dirty_width=dirty_width, interpret=interpret)
+                        histogram, transfers, controls, active, epoch = _prepare_s4_batch_updates(
+                            values[2], values[5], values[6], group, slots, opposite.astype(jnp.uint32),
+                            merged, unique, live[rows, slots], bins=bins)
+                        return (start + batch_size, stage_writes(merged, histogram, transfers),
+                                (controls, active, epoch))
+
+                return jax.lax.cond(ordered, prepare, serial)
+
+            # Branches yield private rows. Keep the resident arenas out of
+            # conditional results and update them through one aliased writer.
+            def remaining():
+                return jax.lax.cond(can_batch_one, merge_single_ready, serial)
+
+            next_shard, writes, (controls, active, epoch) = jax.lax.cond(
+                can_batch, lambda: merge_ready(serial), remaining)
+            a,b,_,hist_a,hist_b,_,_ = values
+            a,b,hist_a,hist_b = _writeback_s4_shards(
+                a,b,hist_a,hist_b,*writes,canonical_bank_tail=True,
+                compact_histograms=True,interpret=interpret,packed_staging=True)
+            return next_shard, (a,b,controls,hist_a,hist_b,active,epoch)
+
+        _, next_values = jax.lax.while_loop(
+            lambda carry: carry[0] < shards,drain_next,(jnp.int32(0),values))
+    else:
+        next_values,_ = jax.lax.scan(drain_shard,values,jnp.arange(shards,dtype=jnp.int32))
+    a,b,controls,hist_a,hist_b,hist_active,epoch = next_values
+    next_state = state._replace(
+        a=a,b=b,controls=controls,hist_a=hist_a,hist_b=hist_b,
+        hist_active=hist_active,epoch=epoch)
+    fatal = jnp.any(controls[:,7,0] != 0).astype(jnp.uint32)
+    error = jnp.where(jnp.arange(128,dtype=jnp.int32)[None] == 0,
+                      fatal,jnp.uint32(0))
+    return next_state,error
+
+
+def _mark_fatal(state,*,interpret):
+    def mark(controls,error,out):
+        current = controls[...]
+        row = jnp.arange(8,dtype=jnp.int32)[None,:,None]
+        lane = jnp.arange(128,dtype=jnp.int32)[None,None,:]
+        fatal_lane = (row == 7)&(lane == 0)&(error[0,0] != 0)
+        out[...] = jnp.where(fatal_lane,current | jnp.uint32(1),current)
+    controls = pl.pallas_call(mark,
+        out_shape=jax.ShapeDtypeStruct(state.controls.shape,jnp.uint32),
+        interpret=interpret,name='beam_stream3_pressure_sticky_error')(
+            state.controls,jnp.ones((1,128),jnp.uint32))
+    error = jnp.zeros((1,128),jnp.uint32).at[0,0].set(jnp.uint32(1))
+    return state._replace(controls=controls),error
+
+
+def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
+                                clean_ready_threshold,dirty_trigger,period=1,interpret=False,
+                                explicit_hbm_output=False,required_capacity=None,
+                                max_live_candidates=None,bank_capacity=None,
+                                resident_reserve=0,
+                                force_request2=False,reserve_after_update=True,
+                                compact_histograms=False,canonical_bank_tail=False,
+                                pin_write_buffer=True,shard_count=64):
+    """Reserve local plus incoming capacity, flushing and retrying on request2.
+
+    Request 0/1/2 is reduced by the existing peer-offset MAX schedule. A
+    periodic request updates the conservative committed A/B lower-bound before
+    S3. Pressure request 2 drains dirty A/B, computes an exact Hash128 union
+    threshold, publishes it, drains clean A/B under the new threshold, resets
+    the completed-job counter, then repeats the same reservation. Every rank
+    follows the same collective schedule; no candidate count is read on the
+    host. A failed retry is returned as a common sticky error.
+    Canonical bank tails allow the drains to overwrite only tiles covering
+    the old and new live records. With donor staged collection the capacity
+    check grants round credit and leaves the selector for the actual append.
+    """
+    ranks = mesh.size
+    if type(ranks) is not int or not 1 <= ranks <= 128:
+        raise ValueError('preflight requires 1..128 ranks')
+    if type(period) is not int or not 1 <= period <= 0xffffffff:
+        raise ValueError('period must fit a positive uint32')
+    capacity_plan = make_stream3_capacity_plan(
+        rank_count=ranks,
+        candidate_capacity=candidate_capacity,
+        max_live_candidates=max_live_candidates,
+        receive_capacity=receive_capacity,
+        bank_capacity=bank_capacity,
+        resident_reserve=resident_reserve,
+        shard_count=shard_count,
+    )
+    required = capacity_plan.required_capacity
+    if required_capacity is not None:
+        if (type(required_capacity) is not int
+                or not 0 <= required_capacity <= required):
+            raise ValueError('required_capacity must be within the checked capacity plan')
+        required = required_capacity
+    if not reserve_after_update and not force_request2:
+        raise ValueError('reservation-free preflight requires an explicit request2 flush')
+    width = ((bins+127)//128)*128
+    agree = make_s5_request_call(mesh,interpret=interpret)
+    histogram_exchange = make_s5_histogram_call(
+        mesh,width=width,interpret=interpret,
+        explicit_hbm_output=explicit_hbm_output)
+
+    def capacity_request(controls,capacity):
+        available = pallas_stream3_has_writable_buffer(
+            controls,capacity=capacity,required=required,interpret=interpret)
+        def encode(fit,out):
+            out[...] = jnp.where(jnp.arange(128)[None] == 0,
+                jnp.where(fit[0,0] == 0,jnp.uint32(2),jnp.uint32(0)),jnp.uint32(0))
+        return pl.pallas_call(encode,
+            out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
+            interpret=interpret,name='beam_stream3_pressure_request')(available)
+
+    def call(state,beam,terminal_stop=None,*,force=None):
+        shards = state.controls.shape[0]
+        if terminal_stop is None:
+            terminal_stop = jnp.zeros((1,128),jnp.uint32)
+        if (terminal_stop.shape != (1,128)
+                or terminal_stop.dtype != jnp.uint32):
+            raise ValueError('terminal_stop must be uint32 [1,128]')
+        if (not 1 <= shards <= MAX_LOGICAL_SHARDS or state.a.ndim != 3
+                or state.a.shape[:2] != (shards, 8)
+                or state.b.shape != state.a.shape
+                or state.controls.shape != (shards,8,128)
+                or state.hist_a.shape != (2*shards,score_histogram_width(
+                    bins=bins,bank_capacity=state.a.shape[2],compact=compact_histograms))
+                or state.hist_b.shape != state.hist_a.shape
+                or state.hist_active.shape != (1, histogram_version_width(2 * shards))
+                or state.epoch.shape != (4,128)
+                or state.threshold_a.shape != (2,128)
+                or state.threshold_b.shape != (2,128)
+                or state.threshold_active.shape != (1,128)
+                or beam.shape != (2,128) or beam.dtype != jnp.uint32):
+            raise ValueError('invalid Stream3 pressure state geometry')
+        capacity = state.a.shape[2]
+        capacity_plan.validate_bank(capacity, shard_count=shards)
+        capacity_level = capacity_request(state.controls,capacity)
+        if force is None:
+            force = jnp.zeros((1,),jnp.uint32)
+        periodic_level = pallas_s5_local_request(
+            state.epoch,force,period=period,interpret=interpret)
+        def combine_request(capacity_request,periodic_request,stop_control,out):
+            pressure = capacity_request[0,0] != 0
+            periodic = periodic_request[0,0] != 0
+            stopped = stop_control[0,0] != 0
+            level = (jnp.uint32(2) if force_request2 else
+                     jnp.where(stopped,jnp.uint32(3),
+                               jnp.where(pressure,jnp.uint32(2),
+                                         jnp.where(periodic,jnp.uint32(1),
+                                                   jnp.uint32(0)))))
+            out[...] = jnp.where(jnp.arange(128)[None] == 0,
+                                 level,jnp.uint32(0))
+        local_request = pl.pallas_call(combine_request,
+            out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
+            interpret=interpret,name='beam_stream3_common_request')(
+                capacity_level,periodic_level,terminal_stop)
+        common_request = agree(local_request)
+
+        def admit(state):
+            if not pin_write_buffer:
+                return state,jnp.uint32(1),jnp.zeros((1,128),jnp.uint32)
+            reserved,fit = pallas_stream3_reserve_writable_buffer(
+                state.controls,capacity=capacity,required=required,
+                interpret=interpret)
+            return state._replace(controls=reserved),fit[0,0],jnp.zeros((1,128),jnp.uint32)
+
+        def periodic_update(state):
+            prior = _capture_threshold_prior(
+                state.threshold_a,state.threshold_b,state.threshold_active,
+                interpret=interpret)
+            if compact_histograms and not explicit_hbm_output:
+                candidate = compact_periodic_threshold(
+                    state.hist_a,state.hist_b,state.hist_active,beam,prior,bins=bins,
+                    axis_name='core' if ranks > 1 else None)
+            else:
+                if compact_histograms:
+                    local_hist = conservative_score_prefix_histogram(
+                        state.hist_a,state.hist_b,state.hist_active,bins=bins)
+                else:
+                    local_hist = pallas_conservative_union_histogram(
+                        state.hist_a,state.hist_b,state.hist_active,interpret=interpret)
+                candidate = pallas_periodic_threshold(
+                    histogram_exchange(local_hist),beam,prior,bins=bins,interpret=interpret)
+            a,b,active = pallas_publish_periodic_threshold(
+                state.threshold_a,state.threshold_b,state.threshold_active,
+                candidate,interpret=interpret)
+            epoch = pallas_s5_complete_epoch(
+                state.epoch,jnp.ones((1,),jnp.uint32),interpret=interpret)
+            updated_state = state._replace(
+                threshold_a=a,threshold_b=b,threshold_active=active,epoch=epoch)
+            return admit(updated_state)
+
+        def restore_selector(drained, previous):
+            if pin_write_buffer:
+                return drained
+            return drained._replace(controls=drained.controls.at[:,6,0].set(
+                previous.controls[:,6,0]))
+
+        def pressure(state):
+            old_threshold = _capture_threshold(
+                state.threshold_a,state.threshold_b,state.threshold_active,
+                interpret=interpret)
+            dirty_state,dirty_error = _drain_pair_buffers(
+                state,old_threshold,bins=bins,
+                clean_ready_threshold=clean_ready_threshold,
+                dirty_trigger=dirty_trigger,mode='dirty',compact_histograms=compact_histograms,
+                canonical_bank_tail=canonical_bank_tail,
+                interpret=interpret)
+            dirty_state = restore_selector(dirty_state,state)
+            common_dirty_error = agree(dirty_error)
+
+            def exact_update(_):
+                local_hist,exact_error = pallas_exact_bank_union_histogram(
+                    dirty_state.a,dirty_state.b,dirty_state.controls,
+                    bins=bins,interpret=interpret)
+                common_exact_error = agree(exact_error)
+
+                def publish(_):
+                    prior = _capture_threshold_prior(
+                        dirty_state.threshold_a,dirty_state.threshold_b,
+                        dirty_state.threshold_active,interpret=interpret)
+                    if explicit_hbm_output:
+                        candidate = pallas_periodic_threshold(
+                            histogram_exchange(local_hist),beam,prior,bins=bins,interpret=interpret)
+                    else:
+                        candidate = distributed_exact_threshold(
+                            local_hist,beam,prior,bins=bins,ranks=ranks)
+                    a,b,active = pallas_publish_periodic_threshold(
+                        dirty_state.threshold_a,dirty_state.threshold_b,
+                        dirty_state.threshold_active,candidate,interpret=interpret)
+                    published_state = dirty_state._replace(
+                        threshold_a=a,threshold_b=b,threshold_active=active)
+                    next_threshold = _capture_threshold(a,b,active,interpret=interpret)
+                    clean_state,clean_error = _drain_pair_buffers(
+                        published_state,next_threshold,bins=bins,
+                        clean_ready_threshold=clean_ready_threshold,
+                        dirty_trigger=dirty_trigger,mode='clean',
+                        compact_histograms=compact_histograms,canonical_bank_tail=canonical_bank_tail,
+                        interpret=interpret)
+                    clean_state = restore_selector(clean_state,published_state)
+                    common_clean_error = agree(clean_error)
+
+                    def recheck(_):
+                        epoch = pallas_s5_complete_epoch(
+                            clean_state.epoch,jnp.ones((1,),jnp.uint32),
+                            interpret=interpret)
+                        threshold_state = clean_state._replace(epoch=epoch)
+                        if not reserve_after_update:
+                            return (threshold_state,jnp.uint32(0),
+                                    jnp.zeros((1,128),jnp.uint32))
+                        retry_request = capacity_request(threshold_state.controls,capacity)
+                        common_retry = agree(retry_request)
+                        def failed(_):
+                            failed_state,error = _mark_fatal(threshold_state,interpret=interpret)
+                            return failed_state,jnp.uint32(0),error
+                        return jax.lax.cond(common_retry[0,0] == 0,
+                                            lambda _: admit(threshold_state),failed,None)
+
+                    def failed_clean(_):
+                        failed_state,error = _mark_fatal(clean_state,interpret=interpret)
+                        return failed_state,jnp.uint32(0),error
+                    return jax.lax.cond(common_clean_error[0,0] == 0,
+                                        recheck,failed_clean,None)
+
+                def failed_exact(_):
+                    failed_state,error = _mark_fatal(dirty_state,interpret=interpret)
+                    return failed_state,jnp.uint32(0),error
+                return jax.lax.cond(common_exact_error[0,0] == 0,
+                                    publish,failed_exact,None)
+
+            def failed_dirty(_):
+                failed_state,error = _mark_fatal(dirty_state,interpret=interpret)
+                return failed_state,jnp.uint32(0),error
+            return jax.lax.cond(common_dirty_error[0,0] == 0,
+                                exact_update,failed_dirty,None)
+
+        request = common_request[0,0]
+        no_error = jnp.zeros((1,128),jnp.uint32)
+        not_admitted = jnp.uint32(0)
+
+        def pressure_pending(carry):
+            pending, _, _, _ = carry
+            return pending
+
+        def run_pressure(carry):
+            _, current, _, _ = carry
+            return jnp.bool_(False), *pressure(current)
+
+        # All ranks enter zero or one pressure iteration together. Keep the
+        # banks and histogram arenas out of the normal request branches.
+        _, resident, admitted, error = jax.lax.while_loop(
+            pressure_pending,run_pressure,
+            (request == 2,state,not_admitted,no_error))
+
+        def small_state(updated,fit,fatal):
+            return (updated.controls,updated.epoch,updated.threshold_a,
+                    updated.threshold_b,updated.threshold_active,fit,fatal)
+
+        def terminal_exit():
+            # Keep the caller's ordinary all-rank empty round on common stop.
+            return small_state(resident,not_admitted,no_error)
+
+        controls,epoch,ta,tb,active,admitted,error = jax.lax.switch(
+            request.astype(jnp.int32),
+            (lambda: small_state(*admit(resident)),
+             lambda: small_state(*periodic_update(resident)),
+             lambda: small_state(resident,admitted,error),
+             terminal_exit))
+        updated = resident._replace(controls=controls,epoch=epoch,
+                                     threshold_a=ta,threshold_b=tb,
+                                     threshold_active=active)
+        return updated,admitted,error
+    return call

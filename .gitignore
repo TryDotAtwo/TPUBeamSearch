@@ -16,3 +16,4 @@ kaggle_stream1_ab/
 kaggle_stream1_hidden/
 kaggle_stream1_fused_hidden/
 kaggle_stream1_full_mlp/
+/.tmp/

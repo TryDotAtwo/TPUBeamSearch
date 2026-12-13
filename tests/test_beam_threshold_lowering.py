@@ -25,6 +25,28 @@ def test_periodic_threshold_scan_contains_no_empty_vector_outputs():
     inspect(traced)
 
 
+def test_wide_threshold_has_no_cross_program_pallas_scratch():
+    from tpu_beam_search.beam_threshold import pallas_periodic_threshold
+    traced=jax.make_jaxpr(lambda h,b,p:pallas_periodic_threshold(
+        h,b,p,bins=16384))(jax.ShapeDtypeStruct((2,16384),jnp.uint32),
+            jax.ShapeDtypeStruct((2,128),jnp.uint32),
+            jax.ShapeDtypeStruct((2,128),jnp.uint32))
+    assert 'pallas_call[' not in str(traced)
+
+
+def test_threshold_accumulates_exactly_across_128_bin_tiles():
+    from tpu_beam_search.beam_threshold import pallas_periodic_threshold
+    histogram=np.zeros((2,16384),np.uint32)
+    histogram[0,:]=1
+    beam=np.zeros((2,128),np.uint32)
+    beam[0,0]=8192
+    prior=np.zeros((2,128),np.uint32)
+    result=np.asarray(pallas_periodic_threshold(*map(jnp.asarray,
+        (histogram,beam,prior)),bins=16384,interpret=True))
+    np.testing.assert_array_equal(result[:,0],[8191,1])
+    assert not result[:,1:].any()
+
+
 @pytest.mark.parametrize('bins',[1,128,129,256])
 def test_fixed_width_scan_matches_uint64_prefix_at_bin_boundaries(bins):
     from tpu_beam_search.beam_threshold import pallas_periodic_threshold

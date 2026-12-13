@@ -1,6 +1,7 @@
 import numpy as np
 
 from benchmarks.beam_rdma_ring_probe import (
+    build_asymmetric_variable_exchange_inputs,
     call_compiled,
     evaluate_epoch_ring,
     evaluate_integrated_stream3_exchange,
@@ -86,6 +87,33 @@ def test_variable_exchange_oracle_routes_each_offset_and_preserves_zero_count():
     received[1, 0, 0, 0] ^= 1
     assert not evaluate_variable_exchange(
         received, received_counts, sends, counts)['exact']
+
+
+def test_asymmetric_direct_snapshot_oracle_checks_live_words_and_all_padding():
+    sends, counts, neutral = build_asymmetric_variable_exchange_inputs()
+    received = np.stack([
+        np.roll(sends[:, epoch], epoch + 1, axis=0) for epoch in range(3)
+    ], axis=1)
+    received_counts = np.zeros_like(counts)
+    received_counts[..., 0] = [
+        [1, 0, 256], [129, 0, 127], [0, 0, 255], [128, 1, 257],
+    ]
+    assert sends.shape == (4, 3, 8, 512)
+    assert received[3, 2, 5, 256] == 0x13060101
+    np.testing.assert_array_equal(received[3, 2, :, 257:], neutral[:, 257:])
+    np.testing.assert_array_equal(received[2, 0], neutral)
+    assert evaluate_variable_exchange(received, received_counts, sends, counts)['exact']
+
+    for index in ((3, 2, 5, 256), (3, 2, 6, 257), (3, 2, 0, 384), (2, 0, 7, 0)):
+        received[index] ^= np.uint32(1 << 16)
+        assert evaluate_variable_exchange(
+            received, received_counts, sends, counts)['mismatched_elements'] == 1
+        received[index] ^= np.uint32(1 << 16)
+    for index in ((3, 2, 0), (2, 1, 127)):
+        received_counts[index] ^= np.uint32(1)
+        assert evaluate_variable_exchange(
+            received, received_counts, sends, counts)['mismatched_elements'] == 1
+        received_counts[index] ^= np.uint32(1)
 
 
 def test_integrated_stream3_oracle_checks_local_remote_routes_and_neutral_tails():

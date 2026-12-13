@@ -11,8 +11,8 @@ import pytest
     ((0,0),(63,0),(0,0),0,None,0),
     ((0,0),(64,64),(1,0),0,None,0),
     ((240,0),(0,64),(0,0),0,1,0),
-    ((256,256),(0,0),(0,0),0,0,0),
-    ((256,256),(0,0),(0,0),1,1,1),
+    ((256,256),(0,0),(0,0),0,1,0),
+    ((256,256),(0,0),(0,0),1,0,1),
     ((0,0),(64,64),(0,0),1,0,1),
     ((0,0),(64,64),(0,1),1,None,1),
     ((0,0),(80,64),(0,0),0,0,1),
@@ -35,6 +35,36 @@ def test_ready_claim_preserves_source_priority_and_sibling_exclusion(clean,dirty
     np.testing.assert_array_equal(job,want_job)
 
 
+@pytest.mark.parametrize('bank', [0, 1])
+@pytest.mark.parametrize('sibling_total,force_dirty,force_clean,enabled', [
+    (177, False, False, False),
+    (176, False, False, True),
+    (177, True, False, True),
+    (177, False, True, True),
+])
+def test_ready_claim_keeps_receive_credit_on_the_other_bank(
+        bank, sibling_total, force_dirty, force_clean, enabled):
+    from tpu_beam_search.beam_s4_ready import pallas_claim_ready
+
+    controls = np.zeros((8, 128), np.uint32)
+    controls[bank ^ 1, 0] = sibling_total
+    controls[2 + bank, 0] = 64
+    controls[6, 0] = bank
+    actual, job = pallas_claim_ready(
+        jnp.asarray(controls), capacity=256, clean_ready_threshold=240,
+        dirty_trigger=64, receive_reserve=80, force_dirty=force_dirty,
+        force_clean=force_clean, interpret=True)
+
+    expected = controls.copy()
+    expected_job = np.zeros((2, 128), np.uint32)
+    if enabled:
+        expected[4 + bank, 0] = 1
+        expected[6, 0] = bank ^ 1
+        expected_job[:, 0] = (1, bank)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(job, expected_job)
+
+
 @pytest.mark.parametrize('clean,dirty,force_dirty,force_clean,enabled',[
     (0,1,True,False,1),(1,0,False,True,1),
     (0,1,False,True,0),(1,0,True,False,0),(0,0,True,True,0),
@@ -50,6 +80,20 @@ def test_force_drain_respects_dirty_vs_clean_and_never_claims_empty(clean,dirty,
     want[4,0],want[6,0] = enabled,enabled
     np.testing.assert_array_equal(actual,want)
     assert int(job[0,0]) == enabled
+
+
+@pytest.mark.parametrize('forced,expected,write',[(0,0,1),(1,1,0)])
+def test_forced_buffer_drain_selects_the_requested_physical_sibling(forced,expected,write):
+    from tpu_beam_search.beam_s4_ready import pallas_claim_ready
+    controls = np.zeros((8,128),np.uint32)
+    controls[2:4,0] = [80,64]
+    actual,job = pallas_claim_ready(jnp.asarray(controls),capacity=256,
+        clean_ready_threshold=240,dirty_trigger=64,force_dirty=True,
+        force_buffer=forced,interpret=True)
+    want = controls.copy()
+    want[4+expected,0],want[6,0] = 1,write
+    np.testing.assert_array_equal(actual,want)
+    np.testing.assert_array_equal(job[:,0],[1,expected])
 
 
 @pytest.mark.parametrize('capacity,shards,batch,want',[

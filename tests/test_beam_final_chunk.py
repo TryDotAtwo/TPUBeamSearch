@@ -45,43 +45,97 @@ def test_chunk_preserves_unaligned_ranges_and_zero_tail(chunk):
         assert not control[rank,1].any()
 
 
-@pytest.mark.parametrize('bad', ['bounds','rank'])
+@pytest.mark.parametrize('indexed', [False, True])
+def test_pack_final_chunk_supports_multi_tile_width(indexed):
+    from tpu_beam_search.beam_final_chunk import IndexedFinalPayload, pallas_pack_final_chunk
+
+    payload = np.arange(4 * 512, dtype=np.uint32).reshape(4,512)
+    intervals = np.zeros((3,128),np.uint32)
+    intervals[0,:4] = [3,127,200,400]
+    intervals[1,:4] = [300,260,312,112]
+    grouped = jnp.asarray(payload)
+    if indexed:
+        order = np.random.default_rng(721).permutation(payload.shape[1])
+        grouped = IndexedFinalPayload(jnp.asarray(payload[:, order]),
+                                      jnp.asarray(np.argsort(order)[None], jnp.uint32))
+    received = [[] for _ in range(4)]
+    for chunk in range(3):
+        wire,control = map(np.asarray,pallas_pack_final_chunk(
+            grouped,jnp.asarray(intervals),
+            jnp.asarray([chunk],jnp.uint32),world_size=4,
+            chunk_width=256,interpret=True))
+        assert wire.shape == (4,4,256)
+        for rank in range(4):
+            start,count = map(int,intervals[:2,rank])
+            offset = min(chunk * 256,count)
+            length = min(256,max(0,count-offset))
+            expected = np.zeros((4,256),np.uint32)
+            expected[:,:length] = payload[:,start+offset:start+offset+length]
+            np.testing.assert_array_equal(wire[rank],expected)
+            assert int(control[rank,0,0]) == length
+            assert not control[rank,1].any()
+            received[rank].append(wire[rank,:,:length])
+    for rank in range(4):
+        expected = payload[:,int(intervals[0,rank]):
+                           int(intervals[0,rank]+intervals[1,rank])]
+        np.testing.assert_array_equal(np.concatenate(received[rank],axis=1),expected)
+
+
+@pytest.mark.parametrize('bad', ['bounds','rank','ordinal'])
 def test_bad_interval_blocks_all_payload_reads(bad):
-    from tpu_beam_search.beam_final_chunk import pallas_pack_final_chunk
+    from tpu_beam_search.beam_final_chunk import IndexedFinalPayload, pallas_pack_final_chunk
     intervals=np.zeros((3,128),np.uint32)
     intervals[1,0]=1
+    payload=jnp.ones((4,128),jnp.uint32)
     if bad=='bounds':
         intervals[0,1],intervals[1,1]=0xffffffff,2
-    else:
+    elif bad=='rank':
         intervals[2,0]=1
-    wire,control=map(np.asarray,pallas_pack_final_chunk(jnp.ones((4,128),jnp.uint32),jnp.asarray(intervals),
+    else:
+        intervals[0,1],intervals[1,1]=1,1
+        ordinals=jnp.arange(128,dtype=jnp.uint32)[None,:].at[0,1].set(128)
+        payload=IndexedFinalPayload(payload,ordinals)
+    wire,control=map(np.asarray,pallas_pack_final_chunk(payload,jnp.asarray(intervals),
         jnp.array([0],jnp.uint32),world_size=2,interpret=True))
     assert not wire.any()
     assert not control[:,0].any()
     np.testing.assert_array_equal(control[:,1,0],[1,1])
 
 
-def test_group_intervals_and_chunks_preserve_every_valid_record():
-    from tpu_beam_search.beam_final_group import pallas_group_final_records
-    from tpu_beam_search.beam_final_intervals import pallas_final_rank_intervals
+@pytest.mark.parametrize('bad_route', [False, True])
+def test_group_intervals_and_chunks_preserve_every_valid_record(bad_route):
+    from types import SimpleNamespace
+    from tpu_beam_search.beam_final_delivery_exchange import pallas_prepare_delivery_exchange
     from tpu_beam_search.beam_final_chunk import pallas_pack_final_chunk
     payload=np.arange(4*256,dtype=np.uint32).reshape(4,256)
-    ranks=np.full((1,256),3,np.uint32)
-    ranks[0,::17]=1
-    valid=np.ones((1,256),np.uint32)
+    ranks=np.full((1,256),2,np.uint32)
+    ranks[0,::17]=0
+    ranks[0,0]=0xffffffff
+    valid=np.full((1,256),7,np.uint32)
     valid[0,::31]=0
-    grouped=pallas_group_final_records(*map(jnp.asarray,(payload,ranks,valid)),interpret=True)
-    intervals=pallas_final_rank_intervals(grouped[4:5],grouped[6:7],world_size=4,interpret=True)
-    received=[[] for _ in range(4)]
+    if bad_route:
+        ranks[0,129]=0xffffffff
+    plan=SimpleNamespace(requests=jnp.asarray(payload),sources=jnp.asarray(ranks),
+        valid=jnp.asarray(valid),history=None,error=jnp.zeros((1,128),jnp.uint32))
+    grouped,intervals,_,_,error=pallas_prepare_delivery_exchange(
+        plan,world_size=3,interpret=True)
+    expected=[payload[:,(valid[0]!=0)&(ranks[0]==rank)] for rank in range(3)]
+    counts=np.array([row.shape[1] for row in expected])
+    np.testing.assert_array_equal(intervals[:2,:3],[counts.cumsum()-counts,counts])
+    np.testing.assert_array_equal(intervals[:2,3:],0)
+    assert int(intervals[2,0]) == int(bad_route)
+    assert int(error[0,0]) == int(bad_route)
+    received=[[] for _ in range(3)]
     for index in range(3):
-        wire,control=map(np.asarray,pallas_pack_final_chunk(grouped[:4],intervals,
-            jnp.array([index],jnp.uint32),world_size=4,interpret=True))
-        assert not control[:,1].any()
-        for rank in range(4):
+        wire,control=map(np.asarray,pallas_pack_final_chunk(grouped,intervals,
+            jnp.array([index],jnp.uint32),world_size=3,prior_error=error,interpret=True))
+        np.testing.assert_array_equal(control[:,1,0],int(bad_route))
+        for rank in range(3):
+            assert not wire[rank,:,int(control[rank,0,0]):].any()
             received[rank].append(wire[rank,:,:int(control[rank,0,0])])
-    for rank in range(4):
-        expected=payload[:,(valid[0]!=0)&(ranks[0]==rank)]
-        np.testing.assert_array_equal(np.concatenate(received[rank],axis=1),expected)
+    for rank in range(3):
+        accepted=expected[rank][:,:0] if bad_route else expected[rank]
+        np.testing.assert_array_equal(np.concatenate(received[rank],axis=1),accepted)
 
 
 def test_cross_tile_dma_with_interpreter_race_detection():

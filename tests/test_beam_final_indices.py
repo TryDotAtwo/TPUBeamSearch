@@ -1,4 +1,5 @@
 import numpy as np
+import jax
 import jax.numpy as jnp
 
 
@@ -25,3 +26,16 @@ def test_indices_carry_cap_sentinel_and_error_gate():
                     mask[phase,0,lane] = 1
         np.testing.assert_array_equal(index,want)
         np.testing.assert_array_equal(valid,mask)
+
+
+def test_capped_index_arithmetic_uses_jax_not_scalar_pallas_reads():
+    from tpu_beam_search.beam_final_indices import pallas_final_indices
+    traced = jax.make_jaxpr(
+        lambda ordinal,bases,keep,error: pallas_final_indices(
+            ordinal,bases,keep,error,rank=3,interpret=True))(
+                jnp.zeros((2,1,128),jnp.uint32),
+                jnp.zeros((4,128),jnp.uint32),
+                jnp.zeros((2,128),jnp.uint32),
+                jnp.zeros((1,128),jnp.uint32))
+    assert all(eq.primitive.name != 'pallas_call'
+               for eq in traced.jaxpr.eqns)

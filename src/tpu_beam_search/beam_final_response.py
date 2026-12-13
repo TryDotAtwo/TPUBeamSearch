@@ -2,6 +2,12 @@
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from .beam_final_transport import pallas_wire_to_planes
+
+
+def final_response_history_offset(state_len):
+    """First whole uint32 after state bytes and the existing target index."""
+    return (state_len + 7) // 4
 
 
 def _check(states,state_len):
@@ -33,15 +39,25 @@ def pallas_pack_response(states,targets,*,state_len,interpret=False):
 def pallas_unpack_response(wire,*,state_len,interpret=False):
     _check(wire,state_len)
     width = wire.shape[1]
-    def kernel(s,out,target):
-        decoded = jnp.zeros((128,),jnp.uint32)
-        for byte in range(4):
-            decoded |= s[:,state_len+byte].astype(jnp.uint32)<<jnp.uint32(byte*8)
-        target[...] = decoded[None,:]
+    # Read the packed target from complete uint32 words. TPU Pallas scalar
+    # column extracts at the unaligned STATE_LEN=150 boundary dropped byte 2
+    # on physical v5e, even though the byte adapter and interpreter were exact.
+    planes = pallas_wire_to_planes(wire,interpret=interpret)
+    word_index, byte_offset = divmod(state_len,4)
+    first = planes[word_index,:]
+    if byte_offset:
+        second = planes[word_index+1,:]
+        targets = ((first >> jnp.uint32(byte_offset*8))
+                   | (second << jnp.uint32((4-byte_offset)*8)))[None,:]
+    else:
+        targets = first[None,:]
+
+    def kernel(s,out):
         out[...] = jnp.where(jnp.arange(width)[None,:] < state_len,s[...],jnp.uint8(0))
     tile = pl.BlockSpec((128,width),lambda i:(i,0))
-    return pl.pallas_call(kernel,
-        out_shape=(jax.ShapeDtypeStruct(wire.shape,jnp.uint8),
-                   jax.ShapeDtypeStruct((1,wire.shape[0]),jnp.uint32)),
-        in_specs=(tile,),out_specs=(tile,pl.BlockSpec((1,128),lambda i:(0,i))),
-        grid=(wire.shape[0]//128,),interpret=interpret,name='beam_final_response_unpack')(wire)
+    clean = pl.pallas_call(kernel,
+        out_shape=jax.ShapeDtypeStruct(wire.shape,jnp.uint8),
+        in_specs=(tile,),out_specs=tile,
+        grid=(wire.shape[0]//128,),interpret=interpret,
+        name='beam_final_response_unpack')(wire)
+    return clean,targets

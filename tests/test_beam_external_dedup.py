@@ -72,6 +72,40 @@ def test_external_stream3_threshold_winner_compaction_and_neutral_tail():
     np.testing.assert_array_equal(actual_count, expected_count)
 
 
+@pytest.mark.parametrize('admitted', [0, 128, 129, 257])
+def test_external_stream3_compact_spans_preserve_full_unsigned_keys(admitted):
+    n = 512
+    maximum = np.uint32(0xffffffff)
+    rng = np.random.default_rng(4118)
+    words = rng.integers(0, 1 << 32, (8, n), dtype=np.uint32)
+    payload = rng.integers(0, 1 << 32, (1, n), dtype=np.uint32)
+    indices = sorted(rng.permutation(n - 1)[:admitted])
+    valid = np.zeros((1, n), np.uint32)
+    valid[:, indices] = 1
+    valid[0, -1] = 1  # excluded by the logical count
+    if admitted:
+        tie = [indices[0], indices[-1]]
+        words[:4, tie] = maximum
+        words[6, tie] = maximum
+        payload[0, tie] = maximum
+        words[:4, -1] = maximum
+        words[6, -1] = 0
+
+    order = sorted(indices, key=lambda i: (
+        tuple(words[:4, i][::-1]), words[6, i], payload[0, i], i))
+    winners = {}
+    for i in order:
+        winners.setdefault(tuple(words[:4, i]), i)
+    expected = np.zeros_like(words)
+    expected[6] = maximum
+    expected[:, :len(winners)] = words[:, list(winners.values())]
+    actual, counts = pallas_external_stream3_dedup(
+        jnp.asarray(words), jnp.asarray(payload), jnp.array([n - 1], jnp.uint32),
+        jnp.array([maximum], jnp.uint32), valid_mask=jnp.asarray(valid), interpret=True)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(counts[0, :2], [len(winners), 0])
+
+
 @pytest.mark.skipif(not os.environ.get('BEAM_SOURCE_ORACLE'),
                     reason='original C++ oracle not configured')
 def test_external_dedup_matches_original_stream3_cpp_at_256():

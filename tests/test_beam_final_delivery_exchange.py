@@ -39,7 +39,7 @@ def test_eight_rank_delivery_chunk_traces_both_routes():
     fn = make_delivery_chunk_call(SimpleNamespace(size=8))
     shape = lambda s:jax.ShapeDtypeStruct(s,jnp.uint32)
     trace = jax.make_jaxpr(fn,axis_env=[('core',8)])(
-        shape((7,1024)),shape((3,128)),shape((8,1024)),shape((3,128)),
+        shape((4,1024)),shape((3,128)),shape((5,1024)),shape((3,128)),
         shape((1,128)),shape((1,)))
     assert tuple(x.shape for x in trace.out_avals) == (
         (8,4,128),(8,1,128),(5,1024),(2,128),(1,128))
@@ -47,9 +47,9 @@ def test_eight_rank_delivery_chunk_traces_both_routes():
 
 def test_late_history_error_invalidates_already_received_requests():
     from tpu_beam_search.beam_final_delivery_exchange import make_delivery_chunk_call
-    requests = jnp.zeros((7,128),jnp.uint32).at[0,0].set(41)
+    requests = jnp.zeros((4,128),jnp.uint32).at[0,0].set(41)
     intervals = jnp.zeros((3,128),jnp.uint32).at[1,0].set(1)
-    history = jnp.zeros((8,128),jnp.uint32)
+    history = jnp.zeros((5,128),jnp.uint32)
     bad_history = intervals.at[2,0].set(1)
     received,counts,hist,status,error = make_delivery_chunk_call(
         SimpleNamespace(size=1),interpret=True)(requests,intervals,history,

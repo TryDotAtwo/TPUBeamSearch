@@ -3,7 +3,6 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from .beam_final_error_summary import pallas_final_error_summary
 from .beam_s5_request import make_s5_request_call
 from .beam_solved_collect import pallas_collect_solved
 
@@ -12,11 +11,13 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
     """Every rank participates, including empty, rejected and already-stop ranks.
 
     Consumes checked Stream2Batch identities, not a second parent-base input.
+    Immediate goal batches can omit both solution planes. Their accepted
+    hits use the candidate Hash128 and suffix zero.
     Completed/inflight work may still append after a stop request, matching
     the source attempted-count semantics. Caller prevents new job admission.
     Storage overflow remains an observable sticky solved-overflow flag, not
     silently promoted to a different source policy. Counter wrap is rejected
-    before append and becomes common fatal. Both agreements are unconditional.
+    before append and becomes common fatal. Every rank votes after local append.
 
     The underlying solved arena is still the small VMEM diagnostic collector;
     this does not establish scalable HBM residency or a scratch/DMA barrier.
@@ -27,52 +28,60 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
 
     def call(arena, control, batch, depth, prior_error):
         n = batch.words.shape[1]
-        if (batch.words.shape != (8,n) or batch.solution_hashes.shape != (4,n)
-                or batch.suffix_ids.shape != (1,n) or batch.found.shape != (1,n)
+        immediate = batch.solution_hashes is None
+        if immediate != (batch.suffix_ids is None):
+            raise ValueError('solution hashes and suffix IDs must be supplied together')
+        solution_args = () if immediate else (batch.solution_hashes, batch.suffix_ids)
+        if (not 0 < n <= 0x7fffffff or n % 128
+                or batch.words.shape != (8,n) or batch.found.shape != (1,n)
+                or (not immediate and (batch.solution_hashes.shape != (4,n)
+                                       or batch.suffix_ids.shape != (1,n)))
                 or batch.error.shape != (2,128) or control.shape != (4,128)
                 or depth.shape != (1,) or prior_error.shape != (1,128)
-                or any(x.dtype != jnp.uint32 for x in (batch.words,
-                    batch.solution_hashes,batch.suffix_ids,batch.found,
-                    batch.error,control,depth,prior_error))):
+                or any(x.dtype != jnp.uint32 for x in (batch.words, batch.found,
+                    batch.error,control,depth,prior_error,*solution_args))):
             raise ValueError('invalid solved service ABI')
-        hits = pallas_final_error_summary(batch.found, interpret=interpret)
-        def admission(c,h,e,p,out):
-            bad = ((e[0,0] != 0) | (p[0,0] != 0)
-                   | (h[0,0] > jnp.uint32(0xffffffff)-c[0,0]))
-            out[...] = jnp.where(jnp.arange(128)[None] == 0,
-                                 bad.astype(jnp.uint32),jnp.uint32(0))
-        local_error = pl.pallas_call(admission,
-            out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
-            interpret=interpret,name='beam_solved_append_admission')(
-                control,hits,batch.error,prior_error)
+        hits = jnp.sum(batch.found != 0, dtype=jnp.int32).astype(jnp.uint32)
+        local_error = ((batch.error[0, 0] != 0) | (prior_error[0, 0] != 0)
+                       | (hits > jnp.uint32(0xffffffff) - control[0, 0]))
 
-        def records(w,h,s,d,f,e,out,flags):
+        def records(w,d,*refs):
+            if immediate:
+                (out,) = refs
+                hashes = w[:4,:]
+                suffix_ids = jnp.zeros((128,),jnp.uint32)
+            else:
+                h,s,out = refs
+                hashes = h[...]
+                suffix_ids = s[0,:]
             rank = (jax.lax.axis_index('core').astype(jnp.uint32)
                     if local_rank is None else jnp.uint32(local_rank))
-            out[:4,:] = h[...]
+            out[:4,:] = hashes
             out[4:6,:] = w[4:6,:]
             out[6,:] = jnp.zeros((128,),jnp.uint32)
             out[7,:] = (w[7,:] & jnp.uint32(255)) | (rank<<jnp.uint32(16)) | (rank<<jnp.uint32(8))
             out[8,:] = jnp.full((128,),d[0],jnp.uint32)
-            out[9,:] = s[0,:]
-            flags[...] = jnp.where(e[0,0] == 0,f[...],jnp.uint32(0))
+            out[9,:] = suffix_ids
         tile = lambda rows: pl.BlockSpec((rows,128),lambda i:(0,i))
-        rec,flags = pl.pallas_call(records,
-            out_shape=(jax.ShapeDtypeStruct((10,n),jnp.uint32),
-                       jax.ShapeDtypeStruct((1,n),jnp.uint32)),
-            in_specs=(tile(8),tile(4),tile(1),pl.BlockSpec((1,)),tile(1),pl.BlockSpec((1,128))),
-            out_specs=(tile(10),tile(1)),grid=(n//128,),interpret=interpret,
-            name='beam_solved_batch_records')(batch.words,batch.solution_hashes,
-                batch.suffix_ids,depth,batch.found,local_error)
-        arena,control = pallas_collect_solved(arena,control,rec,flags,
-            stop_on_found=stop_on_found,interpret=interpret)
-        common_error = agree(local_error)
-        def stop_request(c,e,out):
-            out[...] = jnp.where(jnp.arange(128)[None] == 0,
-                ((c[3,0] != 0) | (e[0,0] != 0)).astype(jnp.uint32),jnp.uint32(0))
-        request = pl.pallas_call(stop_request,
-            out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
-            interpret=interpret,name='beam_solved_stop_request')(control,common_error)
-        common_stop = agree(request)
+        def append(values):
+            arena, control = values
+            rec = pl.pallas_call(records,
+                out_shape=jax.ShapeDtypeStruct((10,n),jnp.uint32),
+                in_specs=(tile(8),pl.BlockSpec((1,)),
+                          *(() if immediate else (tile(4),tile(1)))),
+                out_specs=tile(10),grid=(n//128,),interpret=interpret,
+                name='beam_solved_batch_records')(batch.words,depth,*solution_args)
+            return pallas_collect_solved(arena,control,rec,batch.found,
+                stop_on_found=stop_on_found,interpret=interpret)
+
+        has_accepted_hits = (hits != 0) & ~local_error
+        arena,control = jax.lax.cond(has_accepted_hits,append,lambda values: values,
+                                     (arena,control))
+        # Fatal implies stop and takes priority over a peer's accepted hit.
+        level = jnp.where(local_error, jnp.uint32(2), (control[3, 0] != 0).astype(jnp.uint32))
+        request = jnp.where(jnp.arange(128)[None] == 0, level, jnp.uint32(0))
+        decision = agree(request)
+        common_error = (decision == 2).astype(jnp.uint32)
+        common_stop = (decision != 0).astype(jnp.uint32)
         return arena,control,common_error,common_stop
     return call

@@ -39,10 +39,13 @@ def test_epoch_reads_selected_histogram_version_and_never_relaxes_threshold():
     from tpu_beam_search.beam_s5_epoch import make_s5_epoch_call
     fn = make_s5_epoch_call(SimpleNamespace(size=1),bins=128,period=1,
         interpret=pltpu.InterpretParams(detect_races=True))
-    hist_a,hist_b = np.zeros((2,128),np.uint32),np.zeros((2,128),np.uint32)
-    # Combining both selected shards requires a low-word carry for beam2**32.
-    hist_a[:,20] = 0xffffffff
-    hist_b[:,3] = 0xffffffff
+    hist_a,hist_b = np.zeros((4,128),np.uint32),np.zeros((4,128),np.uint32)
+    # Two logical shards require a low-word carry for beam2**32. The unused
+    # sibling banks stay empty so the conservative A/B union remains exact.
+    hist_a[0,20] = 0xffffffff
+    hist_a[2,3] = 0xffffffff
+    hist_b[0,3] = 0xffffffff
+    hist_b[2,3] = 1
     versions = np.zeros((1,128),np.uint32)
     beam = np.zeros((2,128),np.uint32)
     beam[1,0] = 1
@@ -50,7 +53,7 @@ def test_epoch_reads_selected_histogram_version_and_never_relaxes_threshold():
              jnp.zeros((1,128),jnp.uint32))
     state = jnp.zeros((4,128),jnp.uint32)
     for epoch,(selected,expected) in enumerate(((0,20),(1,3),(0,3))):
-        versions[0,:2] = selected
+        versions[0,:4] = selected
         result = fn(jnp.asarray(hist_a),jnp.asarray(hist_b),jnp.asarray(versions),
             *slots,jnp.asarray(beam),state,jnp.array([1],jnp.uint32))
         slots,state = result[:3],result[3]

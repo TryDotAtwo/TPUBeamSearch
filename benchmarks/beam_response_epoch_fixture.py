@@ -48,6 +48,46 @@ def fixtures():
         yield name,(wire,requests,control,validation)
 
 
+def focused_four_rank_fixtures():
+    """One asymmetric 4-rank route control plus its collective-error twin."""
+    rank_count, capacity = 4, 2048
+    requests = np.full((rank_count, 4, capacity), 0xffffffff, np.uint32)
+    wire = np.zeros((rank_count, capacity, 128), np.uint8)
+    control = np.zeros((rank_count, 2, 128), np.uint32)
+    validation = np.zeros((rank_count, 2, 128), np.uint32)
+    source_counts = (129, 256, 0, 256)
+
+    for source, live_count in enumerate(source_counts):
+        control[source, 0, 0] = live_count
+        for slot in range(live_count):
+            if source == 0:
+                destination = 1 if slot % 2 == 0 else 3
+            elif source == 1:
+                destination = 3
+            else:
+                destination = 1
+            parent_tag = (source * 37 + slot * 11) & 0xff
+            requests[source, 0, slot] = np.uint32(slot)
+            requests[source, 1, slot] = np.uint32(source * 4096 + slot)
+            requests[source, 2, slot] = np.uint32((source << 24) | slot)
+            requests[source, 3, slot] = np.uint32(
+                destination | (parent_tag << 16))
+            byte_index = np.arange(128, dtype=np.uint32)
+            wire[source, slot] = (
+                source * 31 + slot * 7 + byte_index * 13
+            ).astype(np.uint8)
+            group_index = np.arange(32, dtype=np.uint32)
+            lane_two_tags = 1 + ((source * 53 + slot * 7 + group_index * 11) % 255)
+            wire[source, slot, 2::4] = lane_two_tags.astype(np.uint8)
+
+    yield "asymmetric", (wire, requests, control, validation)
+
+    bad_requests = requests.copy()
+    bad_requests[3, 3, 17] = np.uint32(4 | (0x6d << 16))
+    yield "invalid_route", (wire.copy(), bad_requests, control.copy(),
+                              validation.copy())
+
+
 def publication_fixtures():
     """Valid response corpus with destination-local indices; host fixture only.
 

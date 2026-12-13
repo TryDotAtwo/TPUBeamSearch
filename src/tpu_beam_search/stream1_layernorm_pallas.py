@@ -37,7 +37,7 @@ def _dense_bias(accumulator, bias, dense_rounding, output_dtype=jnp.bfloat16):
 
 def _layernorm_dense_kernel(
     input_ref, weight_ref, bias_ref, output_ref, accumulator_ref,
-    *, nsteps: int, dense_rounding: str, output_dtype=jnp.bfloat16,
+    *, nsteps: int, dense_rounding: str, output_dtype=jnp.bfloat16, fp32_operands=False,
 ):
     kstep = pl.program_id(2)
 
@@ -45,8 +45,9 @@ def _layernorm_dense_kernel(
     def initialize():
         accumulator_ref[...] = jnp.zeros_like(accumulator_ref[...])
 
+    dot_options = {"precision": jax.lax.Precision.HIGHEST} if fp32_operands else {}
     accumulator_ref[...] += jnp.dot(
-        input_ref[...], weight_ref[...], preferred_element_type=jnp.float32
+        input_ref[...], weight_ref[...], preferred_element_type=jnp.float32, **dot_options
     )
 
     @pl.when(kstep == nsteps - 1)
@@ -66,19 +67,24 @@ def pallas_layernorm_dense(
     bn: int = 512,
     dense_rounding: str = "late",
     output_dtype=jnp.bfloat16,
+    operand_dtype=jnp.bfloat16,
     interpret: bool = False,
 ):
     """LN-only Dense experiment; legacy and dot-before-bias BF16 boundaries.
 
-    Both modes use BF16 operands and FP32 tiled dot accumulation. The early
-    mode rounds the *completed* reduction before bias, never each K tile.
-    Interpreter matching does not establish TPU lowering equivalence.
-    The optional float32 output preserves bias-add preactivation for diagnostics;
-    default bfloat16 output and the existing fast path are unchanged.
+    BF16 operands use FP32 tiled accumulation. The early mode rounds the
+    completed reduction before bias. FP32 operands require late bias and
+    FP32 output and use highest-precision dot.
     """
     _validate_arithmetic(dense_rounding=dense_rounding)
     if output_dtype not in (jnp.bfloat16, jnp.float32):
         raise ValueError("output_dtype must be bfloat16 or float32")
+    if operand_dtype not in (jnp.bfloat16, jnp.float32):
+        raise ValueError("operand_dtype must be bfloat16 or float32")
+    fp32_operands = operand_dtype == jnp.float32
+    if fp32_operands and (dense_rounding != "late" or output_dtype != jnp.float32
+                          or any(a.dtype != jnp.float32 for a in (values, weight, bias))):
+        raise ValueError("FP32 operands require FP32 inputs, late bias and FP32 output")
     if dense_rounding == "late" and output_dtype == jnp.bfloat16:
         return pallas_dense_linear(
             values, weight, bias, bm=bm, bk=bk, bn=bn, relu=False, interpret=interpret
@@ -99,21 +105,21 @@ def pallas_layernorm_dense(
     padded_input = pad_to_multiple(input_width, bk)
     padded_output = pad_to_multiple(output_width, bn)
     values_padded = jnp.pad(
-        values.astype(jnp.bfloat16),
+        values.astype(operand_dtype),
         ((0, padded_rows - rows), (0, padded_input - input_width)),
     )
     weight_padded = jnp.pad(
-        weight.astype(jnp.bfloat16),
+        weight.astype(operand_dtype),
         ((0, padded_input - input_width), (0, padded_output - output_width)),
     )
     bias_padded = jnp.pad(
-        bias.astype(jnp.bfloat16), ((0, padded_output - output_width),)
+        bias.astype(operand_dtype), ((0, padded_output - output_width),)
     )
     nsteps = padded_input // bk
     call = pl.pallas_call(
         functools.partial(
             _layernorm_dense_kernel, nsteps=nsteps, dense_rounding=dense_rounding,
-            output_dtype=output_dtype,
+            output_dtype=output_dtype, fp32_operands=fp32_operands,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,

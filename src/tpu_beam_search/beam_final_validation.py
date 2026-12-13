@@ -19,7 +19,7 @@ def pallas_validate_final_requests(requests,count,frontier_size,target_count,*,
     if (requests.ndim != 2 or requests.shape[0] != 4 or not requests.shape[1]
             or requests.shape[1]%128 or count.shape != (1,)
             or frontier_size.shape != (2,) or target_count.shape != (1,)
-            or not isinstance(move_count,int) or not 1 <= move_count <= 32
+            or not isinstance(move_count,int) or not 1 <= move_count <= 256
             or any(x.dtype != jnp.uint32 for x in (requests,count,frontier_size,target_count))):
         raise ValueError('invalid final validation ABI')
     routed = return_counts is not None

@@ -60,6 +60,16 @@ def _mod(a, modulus):
     return jax.lax.fori_loop(0, 64, bit_step, jnp.zeros_like(a[0]))
 
 
+def hash128_owner(words, world_size):
+    """Route four uint32 Hash128 planes with the donor owner salt."""
+    return _mod(_distribution(words, 0x243f6a8885a308d3), world_size)
+
+
+def hash128_shard(words, shard_count):
+    """Route four uint32 Hash128 planes with the donor shard salt."""
+    return _mod(_distribution(words, 0x13198a2e03707344), shard_count)
+
+
 def pallas_route_hashes(words, *, world_size, shard_count, tile_candidates=128, interpret=False):
     if words.ndim != 2 or words.shape[0] != 4 or words.dtype != jnp.uint32:
         raise ValueError('hash words must be uint32 [4,N]')
@@ -73,8 +83,8 @@ def pallas_route_hashes(words, *, world_size, shard_count, tile_candidates=128, 
         raise ValueError('tile must be a positive multiple of 128 dividing N')
     def kernel(h, out):
         values = h[...]
-        owner = _mod(_distribution(values, 0x243f6a8885a308d3), world_size)
-        shard = _mod(_distribution(values, 0x13198a2e03707344), shard_count)
+        owner = hash128_owner(values, world_size)
+        shard = hash128_shard(values, shard_count)
         out[...] = jnp.stack((owner, shard))
     return pl.pallas_call(
         kernel, out_shape=jax.ShapeDtypeStruct((2, n), jnp.uint32),

@@ -51,6 +51,77 @@ def test_empty_batch_ignores_padding_address_wrap():
     assert not np.asarray(payload).any()
 
 
+def test_live_fixed_score_keys_reject_bins_and_u32_max_but_accept_bins_minus_one():
+    from tpu_beam_search.beam_candidate_metadata import pallas_candidate_metadata
+
+    args = case(moves=4, count=1)
+    args[1] = jnp.asarray(
+        [[0, 307200, 307201, 0xFFFFFFFF] + [0xFFFFFFFF] * 124],
+        dtype=jnp.uint32,
+    )
+    words, payload, count, error = pallas_candidate_metadata(
+        *args, move_count=4, score_bins=307201, interpret=True)
+
+    assert int(count[0]) == 0
+    assert int(error[0, 0]) == 2
+    assert int(error[1, 0]) == 2
+    packed_keys = np.asarray(words)[6]
+    np.testing.assert_array_equal(packed_keys[:2], np.array([0, 307200], np.uint32))
+    assert np.all(packed_keys[2:] == 0xFFFFFFFF)
+    payload_ids = np.asarray(payload)[0]
+    np.testing.assert_array_equal(payload_ids[:2], np.array([4096, 4097], np.uint32))
+    assert not payload_ids[2:].any()
+
+
+def test_out_of_range_scores_in_empty_padding_are_not_live_key_errors():
+    from tpu_beam_search.beam_candidate_metadata import pallas_candidate_metadata
+
+    args = case(moves=4, count=0)
+    args[1] = jnp.full((1, 128), 0xFFFFFFFF, jnp.uint32)
+    args[1] = args[1].at[0, 0].set(307201)
+    words, payload, count, error = pallas_candidate_metadata(
+        *args, move_count=4, score_bins=307201, interpret=True)
+
+    assert int(count[0]) == 0
+    assert int(error[0, 0]) == 0
+    assert int(error[1, 0]) == 0xFFFFFFFF
+    assert np.all(np.asarray(words)[6] == 0xFFFFFFFF)
+    assert not np.asarray(payload).any()
+
+
+@pytest.mark.parametrize('payload_base,bad_score,expected_count,expected_error', [
+    pytest.param(0xffffff7c, False, 132, (0, 0xffffffff), id='last-id-max'),
+    pytest.param(0xffffff7d, False, 0, (1, 131), id='live-id-wrap'),
+    pytest.param(0xffffff7d, True, 0, (2, 128), id='wrap-and-score'),
+])
+def test_metadata_can_omit_payload_without_changing_identity_or_errors(
+        payload_base, bad_score, expected_count, expected_error):
+    from tpu_beam_search.beam_candidate_metadata import pallas_candidate_metadata
+
+    capacity, live = 256, 132
+    lanes = np.arange(capacity, dtype=np.uint32)
+    scores = np.where(lanes < live, lanes, np.uint32(0xffffffff))[None]
+    if bad_score:
+        scores[0, 128] = 256
+    hashes = np.arange(4 * capacity, dtype=np.uint32).reshape(4, capacity)
+    args = tuple(map(jnp.asarray, (hashes, scores, (lanes < live)[None].astype(np.uint32),
+                 np.array([live], np.uint32), np.array([0xffffff7f, 21], np.uint32),
+                 np.array([payload_base], np.uint32))))
+    kwargs = dict(move_count=1, score_bins=256, interpret=True)
+    control_words, control_payload, control_count, control_error = pallas_candidate_metadata(
+        *args, **kwargs)
+    words, payload, count, error = pallas_candidate_metadata(*args, emit_payload=False, **kwargs)
+
+    assert payload is None
+    np.testing.assert_array_equal(words, control_words)
+    np.testing.assert_array_equal(count, control_count)
+    np.testing.assert_array_equal(error, control_error)
+    assert int(count[0]) == expected_count
+    assert tuple(map(int, error[:, 0])) == expected_error
+    if expected_count:
+        assert int(control_payload[0, live - 1]) == 0xffffffff
+
+
 @pytest.mark.parametrize('moves', [24, 30])
 def test_real_stream2_hashes_keep_global_identity_across_candidate_tiles(moves):
     # Catches resetting parent/move/payload at the second 128-candidate tile.

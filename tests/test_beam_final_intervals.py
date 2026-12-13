@@ -50,7 +50,7 @@ def test_intervals_index_actual_grouped_payload_without_losing_identity():
     slots = [0,1,127,128,129,255]
     ranks[0,slots] = [7,2,7,0,2,7]
     valid[0,slots] = 1
-    grouped = pallas_group_final_records(*map(jnp.asarray,(payload,ranks,valid)),interpret=True)
+    grouped = pallas_group_final_records(*map(jnp.asarray,(payload,ranks,valid)),world_size=8,interpret=True)
     intervals = np.asarray(pallas_final_rank_intervals(grouped[4:5],grouped[6:7],world_size=8,interpret=True))
     assert not intervals[2].any()
     output = np.asarray(grouped)

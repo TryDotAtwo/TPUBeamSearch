@@ -74,9 +74,10 @@ def test_history_entry_rejects_out_of_range_words(parent,route):
         HistoryEntry(parent,route)
 
 
-def test_store_reorders_target_slots_and_rejects_duplicate_missing_atomically():
+@pytest.mark.parametrize('storage', ['memory', 'disk'])
+def test_store_reorders_target_slots_and_rejects_duplicate_missing_atomically(storage, tmp_path):
     from tpu_beam_search.beam_history import HistoryEntry, RankHistoryStore
-    store = RankHistoryStore(world_size=2)
+    store = RankHistoryStore(world_size=2, directory=tmp_path if storage == 'disk' else None)
     a,b = HistoryEntry(9,3),HistoryEntry(4,7)
     with pytest.raises(ValueError,match='duplicate'):
         store.append_rank_layer(0,[(0,a),(0,b)],target_count=2)

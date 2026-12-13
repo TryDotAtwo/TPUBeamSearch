@@ -1,0 +1,356 @@
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from tpu_beam_search import (
+    BeamSearchResult, ReplayedSolution, plan_permutation_search_geometry, prepare_permutation_search,
+)
+
+
+def test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve():
+    def plan(ranks, beam):
+        return plan_permutation_search_geometry(
+            rank_count=ranks, beam_width=beam, move_count=30, state_width=160)
+
+    four = plan(4, 1 << 20)
+    assert (four.parents_per_slot, four.rings_per_consume, four.final_chunk_width) == (448, 16, 4096)
+    eight = plan(8, 1 << 23)
+    assert (eight.parents_per_slot, eight.frontier_capacity, eight.shard_count) == (192, 1 << 20, 64)
+    assert (eight.max_live_candidates, eight.receive_capacity, eight.resident_reserve) == (5760, 40320, 16384)
+    assert eight.bank_capacity == 65536
+    tail = plan(8, (1 << 23) + 1)
+    assert tail.frontier_capacity == (1 << 20) + 128
+    assert tail.parents_per_slot == 192
+    assert plan(8, 1 << 24).parents_per_slot == 128
+    assert plan(8, (1 << 24) + 1).bank_capacity == 65536
+
+
+@pytest.mark.parametrize('solution_mode,raw_capacity', [(None, 128), ('first', 1024)])
+def test_public_single_rank_uses_donor_s5_period(monkeypatch, solution_mode, raw_capacity):
+    from tpu_beam_search import beam_permutation_search
+
+    class SessionFactoryReached(Exception):
+        pass
+
+    def check_round_configuration(mesh, *, period, shard_count, **_):
+        assert (mesh.size, shard_count, period) == (1, 1, 64)
+        return object()
+
+    def check_session_configuration(_calls, *, round_state_template, **_):
+        assert round_state_template.solved.shape == (1, 10, raw_capacity)
+        raise SessionFactoryReached
+
+    monkeypatch.setattr(beam_permutation_search, 'make_sharded_search_calls', check_round_configuration)
+    monkeypatch.setattr(beam_permutation_search, 'prepare_sharded_search_session', check_session_configuration)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    with pytest.raises(SessionFactoryReached):
+        prepare_permutation_search(
+            [[1, 0]], [0, 1], lambda parents, _: jnp.zeros((parents.shape[0], 1)), (),
+            mesh=mesh, beam_width=4, max_steps=1, shard_count=1, score_scale=1, score_max_q=2,
+            solution_mode=solution_mode)
+
+
+def test_large_beam_is_checked_against_device_memory_before_ring_sizing():
+    with pytest.raises(ValueError, match='two padded frontiers'):
+        plan_permutation_search_geometry(
+            rank_count=8, beam_width=2_000_000_000, move_count=30, state_width=160,
+            hbm_budget_bytes=16 << 30)
+
+
+def test_public_maximum_beam_requires_full_step_verification_before_preparation(monkeypatch):
+    from tpu_beam_search import beam_permutation_search
+
+    def unexpected_preparation(*args, **kwargs):
+        pytest.fail('unverified maximum must fail before preparing device calls')
+
+    monkeypatch.setattr(beam_permutation_search, 'make_sharded_search_calls', unexpected_preparation)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    with pytest.raises(ValueError, match='requires full-step capacity verification'):
+        prepare_permutation_search(
+            [[1, 0]], [0, 1], lambda parents, _: jnp.zeros((parents.shape[0], 1)), (),
+            mesh=mesh, beam_width='max', max_steps=1, hbm_budget_bytes=1 << 30)
+
+
+def test_maximum_named_beam_fits_exactly_at_the_compact_history_limit():
+    options = dict(rank_count=8, move_count=30, state_width=160, shard_count=64, parents_per_slot=64)
+    with pytest.raises(ValueError, match='requires hbm_budget_bytes'):
+        plan_permutation_search_geometry(**options, beam_width='max')
+
+    # 1,048,576 compact rows per rank and 64 two-bank shards of 32,768 records.
+    budget = 784_465_920
+    result = plan_permutation_search_geometry(**options, beam_width='max', hbm_budget_bytes=budget)
+    assert (result.beam_width, result.known_device_bytes_per_rank) == (8_388_608, budget)
+    assert (result.shard_count, result.parents_per_slot) == (64, 64)
+    with pytest.raises(ValueError, match='cannot fit'):
+        plan_permutation_search_geometry(**options, beam_width=result.beam_width + 1, hbm_budget_bytes=budget)
+
+
+def test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary():
+    options = dict(rank_count=4, move_count=30, state_width=160, shard_count=64,
+                   parents_per_slot=64, hbm_budget_bytes=5 << 29)
+    boundary = 16_777_216
+    with pytest.raises(ValueError, match='cannot fit'):
+        plan_permutation_search_geometry(**options, beam_width=boundary)
+    indexed = plan_permutation_search_geometry(**options, beam_width=boundary + 1)
+    assert indexed.known_device_bytes_per_rank == 2_130_882_048
+
+    result = plan_permutation_search_geometry(**options, beam_width='max')
+    assert (result.beam_width, result.known_device_bytes_per_rank) == (23_139_328, 2_684_341_248)
+    assert (result.shard_count, result.parents_per_slot) == (64, 64)
+    with pytest.raises(ValueError, match='cannot fit'):
+        plan_permutation_search_geometry(**options, beam_width=result.beam_width + 1)
+
+
+@pytest.mark.parametrize('width, shards, bank, parents', [
+    (24_000_000, 8, 524288, 256),
+    (32_000_000, 16, 524288, 256),
+    (100_000_000, 32, 524288, 256),
+    (130_000_000, 64, 524288, 448),
+])
+def test_bulk_geometry_compares_larger_banks_with_more_shards(width, shards, bank, parents):
+    options = dict(rank_count=8, beam_width=width, move_count=30, state_width=160)
+    plan = plan_permutation_search_geometry(**options, hbm_budget_bytes=16 << 30)
+    assert (plan.shard_count, plan.bank_capacity, plan.parents_per_slot) == (shards, bank, parents)
+    assert plan.receive_capacity == 7 * parents * 30
+    assert plan.resident_reserve + plan.max_live_candidates + plan.receive_capacity <= bank
+    exact = plan_permutation_search_geometry(
+        **options, shard_count=shards, parents_per_slot=parents,
+        hbm_budget_bytes=plan.known_device_bytes_per_rank)
+    assert exact.known_device_bytes_per_rank == plan.known_device_bytes_per_rank
+    with pytest.raises(ValueError, match='resident A/B and an aligned local and peer ring'):
+        plan_permutation_search_geometry(
+            **options, shard_count=shards, parents_per_slot=parents,
+            hbm_budget_bytes=plan.known_device_bytes_per_rank - 1)
+    if shards == 64:
+        deeper = plan_permutation_search_geometry(**options, shard_count=32, hbm_budget_bytes=16 << 30)
+        assert deeper.bank_capacity == 2 * bank
+        assert deeper.parents_per_slot == parents
+
+
+def test_bulk_geometry_compares_deeper_banks_when_64_preferred_banks_are_full():
+    limit = (524288 - 8 * 64 * 30) * 64 * 8
+    options = dict(rank_count=8, move_count=30, state_width=160, hbm_budget_bytes=32 << 30)
+    at_limit = plan_permutation_search_geometry(**options, beam_width=limit)
+    assert (at_limit.shard_count, at_limit.bank_capacity, at_limit.parents_per_slot) == (64, 524288, 64)
+    explicit = plan_permutation_search_geometry(**options, beam_width=limit + 1, shard_count=64)
+    assert (explicit.shard_count, explicit.bank_capacity) == (64, 1048576)
+    above = plan_permutation_search_geometry(**options, beam_width=limit + 1)
+    assert (above.shard_count, above.bank_capacity) == (64, 1048576)
+    assert above.resident_reserve + above.max_live_candidates + above.receive_capacity <= above.bank_capacity
+
+
+@pytest.mark.parametrize('radius,disk,collect', [
+    pytest.param(0, False, False, id='False-0'),
+    pytest.param(1, False, False, id='False-1'),
+    pytest.param(0, True, False, id='True-0'),
+    pytest.param(1, True, False, id='True-1'),
+    pytest.param(1, True, True, id='k1-disk-collect'),
+])
+def test_public_permutation_search_reuses_preparation_and_replays_distinct_starts(radius, disk, collect, tmp_path,
+                                                                                monkeypatch):
+    wide_disk = disk and radius == 0
+    if wide_disk:
+        # Exercise the ordinary wide-device -> packed-disk publisher at a
+        # bounded test shape; the other disk cases retain uint32 compact history.
+        from tpu_beam_search import beam_history
+        monkeypatch.setattr(beam_history, 'COMPACT_HISTORY_PARENT_CAPACITY', 0)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    width = 9
+    goal = np.arange(width, dtype=np.uint8)
+    generators = np.tile(np.arange(width, dtype=np.int32), (4, 1))
+    for move in range(4):
+        left = 2 * move
+        generators[move, left:left + 2] = (left + 1, left)
+
+    @jax.jit
+    def score_ring(parents, weights):
+        assert parents.shape[1] == width
+        moves, target = weights
+        return jnp.sum(jnp.take(parents, moves, axis=1) != target, axis=2).astype(jnp.float32)
+
+    session = prepare_permutation_search(
+        generators, goal, score_ring, (generators, goal), mesh=mesh,
+        beam_width=7, max_steps=3, touch_bfs_radius=radius,
+        score_scale=1, score_max_q=width, sparse_s2=radius == 0,
+        stop_on_found=not collect, interpret=True)
+    expected_depth = 2 if collect else 2 - radius
+    expected_status = 'depth_limit' if collect else 'stop'
+    histories = []
+    for moves in ((0, 1, 2), (1, 2, 3)):
+        start = goal.copy()
+        for move in moves:
+            start = start[generators[move]]
+        result, solutions = session.search(start, history_directory=tmp_path / 'history' if disk else None)
+        assert isinstance(result, BeamSearchResult) and result.status == expected_status
+        assert result.published.depth == result.depths_completed == expected_depth
+        assert result.published.counts == ((4, 7)[expected_depth - 1],)
+        assert solutions and all(isinstance(solution, ReplayedSolution) for solution in solutions)
+        if collect:
+            assert len(solutions) == 6
+        for solution in solutions:
+            assert tuple(sorted(solution.path.moves)) == moves
+            assert len(solution.path.suffix_moves) == radius
+            assert solution.replay.reached_goal and solution.replay.final_state == tuple(goal)
+        history = result.published.history
+        histories.append(history)
+        previous = [start]
+        for depth in range(result.depths_completed):
+            count = (4, 7)[depth]
+            layer = []
+            for index in range(count):
+                entry = history.read_entry(0, depth, index)
+                layer.append(previous[entry.parent_idx][generators[entry.route_packed & 255]])
+            assert len({row.tobytes() for row in layer}) == count
+            previous = layer
+        np.testing.assert_array_equal(result.published.frontiers[0][:len(previous), :width], previous)
+    assert histories[0] is not histories[1]
+    if disk:
+        assert histories[0].directory != histories[1].directory
+        assert all(history.directory.is_dir() for history in histories)
+        if wide_disk:
+            for history in histories:
+                assert sorted(path.stat().st_size for path in history.directory.glob('layer-*/rank-*')) == [20, 35]
+                assert not list(history.directory.rglob('*.wide'))
+    else:
+        assert all(history.directory is None for history in histories)
+
+    epoch = session._session.pool.next_epoch
+    if disk:
+        invalid_directory = tmp_path / 'not-a-directory'
+        invalid_directory.write_text('occupied')
+        with pytest.raises(FileExistsError):
+            session.search(goal, history_directory=invalid_directory)
+        assert session._session.pool.next_epoch == epoch
+    with pytest.raises(ValueError, match='integer bytes'):
+        session.search([*goal[:-1], 256])
+    with pytest.raises(ValueError, match='multiset'):
+        session.search([*goal[:-1], 0])
+    solved, paths = session.search(goal.tolist())
+    assert solved.status == 'already_at_goal'
+    assert len(paths) == 1 and paths[0].path.moves == () and paths[0].replay.reached_goal
+    assert session._session.pool.next_epoch == epoch
+    assert all(state == 'Free' for _, state in session._session.pool.snapshot())
+
+
+def test_public_bounded_collection_stops_before_publishing_the_terminal_depth():
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    goal = np.arange(8, dtype=np.uint8)
+    generators = np.arange(8, dtype=np.int32).reshape(1, 8).repeat(4, axis=0)
+    for move in range(4):
+        left = 2 * move
+        generators[move, left:left + 2] = (left + 1, left)
+
+    @jax.jit
+    def score_ring(parents, weights):
+        moves, target = weights
+        return jnp.sum(jnp.take(parents, moves, axis=1) != target, axis=2).astype(jnp.float32)
+
+    session = prepare_permutation_search(
+        generators, goal, score_ring, (generators, goal), mesh=mesh,
+        beam_width=7, max_steps=5, touch_bfs_radius=1, score_scale=1,
+        score_max_q=8, interpret=True, solution_mode='collect', max_collected_solutions=3)
+    histories = []
+    for scramble, expected_status, raw_hits in (
+            ((0, 1), 'collection_window', 4), ((1, 2, 3), 'collection_capacity', 6)):
+        start = goal
+        for move in scramble:
+            start = start[generators[move]]
+        epoch = session._session.pool.next_epoch
+        result, solutions = session.search(start)
+        assert result.status == expected_status
+        assert result.depths_completed == result.published.depth == 1
+        assert result.published.counts == (4,)
+        assert result.round_state.solved.shape[-1] == 1024
+        assert result.solved.attempted_by_rank == (raw_hits,)
+        assert result.solved.overflow_by_rank == (False,)
+        assert result.solved.hits == tuple(solution.path.hit for solution in solutions)
+        history = result.published.history
+        histories.append(history)
+        prefix_moves = [history.read_entry(0, 0, parent).route_packed & 255 for parent in range(4)]
+        np.testing.assert_array_equal(result.published.frontiers[0][:4, :8], start[generators[prefix_moves]])
+        # The donor orders same-length hits by parent index and then move.
+        expected = [(0, 1), (1, 0)] if len(scramble) == 2 else [
+            (prefix, move, next(item for item in scramble if item not in (prefix, move)))
+            for prefix in prefix_moves if prefix in scramble
+            for move in scramble if move != prefix
+        ][:3]
+        assert [solution.path.moves for solution in solutions] == expected
+        assert all(solution.replay.reached_goal for solution in solutions)
+        assert session._session.pool.next_epoch == epoch + 2
+        assert all(state == 'Free' for _, state in session._session.pool.snapshot())
+    assert histories[0] is not histories[1]
+
+
+def test_public_scalar_child_search_uses_bn_keys_and_replays_both_paths():
+    from tpu_beam_search.stream1_architecture import Stream1Architecture
+    from tpu_beam_search.stream1_inference import (
+        make_jitted_stream1_inference, stream1_weights_from_pytorch_state_dict,
+    )
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    goal = np.arange(8, dtype=np.uint8)
+    moves = np.tile(np.arange(8, dtype=np.int32), (4, 1))
+    positions = np.arange(0, 8, 2)
+    moves[np.arange(4), positions], moves[np.arange(4), positions + 1] = positions + 1, positions
+    start = goal[moves[0]][moves[1]][moves[2]]
+
+    # Each active swap contributes a distinct bit to the regression score.
+    first = np.zeros((4, 64), np.float32)
+    first[np.arange(4), positions * 8 + positions + 1] = 1
+    identity = np.eye(4, dtype=np.float32)
+    checkpoint = {'output_layer.weight': np.array([[0.25, 0.5, 1, 2]], np.float32),
+                  'output_layer.bias': np.zeros(1, np.float32)}
+    for linear, bn, kernel, bias, mean, scale, shift in (
+            ('input_layer', 'bn1', first, 3, 3, 4, 1),
+            ('hidden_layer', 'bn2', identity, 2, 3, 2, 0),
+            ('residual_blocks.0.fc1', 'residual_blocks.0.bn1', identity, 5, 5, 2, 0),
+            ('residual_blocks.0.fc2', 'residual_blocks.0.bn2', identity, 7, 7, 2, 0)):
+        checkpoint[f'{linear}.weight'] = kernel
+        for key, value in ((f'{linear}.bias', bias), (f'{bn}.running_mean', mean),
+                           (f'{bn}.running_var', 4), (f'{bn}.weight', scale), (f'{bn}.bias', shift)):
+            checkpoint[key] = np.full(4, value, np.float32)
+    architecture = Stream1Architecture.from_pytorch_state_dict(
+        checkpoint, STATE_LEN=8, STATE_STORAGE_LEN=8, NUM_CLASSES=8)
+    weights = stream1_weights_from_pytorch_state_dict(checkpoint, architecture, BN_EPSILON=0)
+    scorer = make_jitted_stream1_inference(
+        architecture, bm=128, bk_input=128, bn_input=128, bk_hidden=128, bn_hidden=128,
+        bk_residual=128, bn_residual=128, bk_output=128, bn_output=128, interpret=True)
+    session = prepare_permutation_search(
+        moves, goal, scorer, weights, mesh=mesh, beam_width=2, max_steps=3,
+        score_mode='scalar_children', score_scale=1, score_max_q=15, interpret=True,
+        rings_per_consume=2)
+    prepared = session._session
+    frontier = np.zeros(prepared.final_state_template.frontier.shape, np.uint8)
+    frontier[0, 0, :goal.size] = start
+    ring = prepared.calls.frontier_calls.producer(
+        jax.device_put(frontier, prepared.final_state_template.frontier.sharding),
+        jnp.array([1], jnp.uint32), jnp.array([0], jnp.uint32),
+        prepared.weights, prepared.generators, prepared.central, prepared.zobrist, None, None)
+    np.testing.assert_array_equal(ring.batch.words[0, 6, :4], [6, 5, 3, 15])
+    np.testing.assert_array_equal(ring.batch.words[0, 7, :4], np.arange(4))
+
+    result, solutions = session.search(start)
+    assert result.status == 'stop' and result.published.depth == result.depths_completed == 2
+    assert result.published.counts == (2,)
+    history = result.published.history
+    states = [start]
+    for depth, expected in enumerate(([3, 5], [1, 2])):
+        entries = [history.read_entry(0, depth, i) for i in range(2)]
+        states = [states[entry.parent_idx][moves[entry.route_packed & 255]] for entry in entries]
+        keys = (np.asarray(states)[:, positions] != goal[positions]) @ np.array([1, 2, 4, 8])
+        np.testing.assert_array_equal(np.sort(keys), expected)
+    np.testing.assert_array_equal(result.published.frontiers[0][:2, :goal.size], states)
+    assert {solution.path.moves for solution in solutions} == {(2, 0, 1), (2, 1, 0)}
+    assert all(solution.replay.reached_goal and solution.replay.final_state == tuple(goal)
+               for solution in solutions)
+
+
+def test_public_scalar_child_search_rejects_q_shaped_model_output():
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    session = prepare_permutation_search(
+        [[1, 0, 2], [0, 2, 1]], [0, 1, 2],
+        lambda rows, _: jnp.zeros((rows.shape[0], 2), jnp.float32), (),
+        mesh=mesh, beam_width=2, max_steps=2, score_mode='scalar_children', interpret=True)
+    with pytest.raises(ValueError, match='scalar child scorer must return'):
+        session.search([2, 0, 1])

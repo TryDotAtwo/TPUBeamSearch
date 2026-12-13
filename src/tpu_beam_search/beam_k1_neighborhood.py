@@ -10,6 +10,7 @@ import numpy as np
 class K1Neighborhood:
     table: K1Table
     suffix_by_hash: object
+    radius: int | None = None
 
 
 def prepare_k1_neighborhood(central,generators,zobrist,*,state_len,radius,max_entries,bucket_count):
@@ -66,4 +67,4 @@ def prepare_k1_neighborhood(central,generators,zobrist,*,state_len,radius,max_en
             break
     hashes = np.asarray(list(suffixes),np.uint32).reshape(-1,4).T
     table = prepare_k1_table(hashes,bucket_count=bucket_count)
-    return K1Neighborhood(table,MappingProxyType(suffixes))
+    return K1Neighborhood(table,MappingProxyType(suffixes),radius)

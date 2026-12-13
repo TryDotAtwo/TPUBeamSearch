@@ -1,0 +1,363 @@
+"""Prepare ordinary logical permutation graphs for the Pallas search driver."""
+
+from dataclasses import dataclass
+
+import jax
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+import numpy as np
+
+from .beam_depth_driver import (
+    BeamSearchResult,
+    ReplayedSolution,
+    ShardedSearchSession,
+    SolvedExtraction,
+    extract_solved_records,
+    make_sharded_search_calls,
+    make_sharded_search_state_templates,
+    plan_sharded_search_budget,
+    prepare_sharded_search_session,
+    replay_sharded_search_result,
+)
+from .beam_k1_neighborhood import prepare_k1_neighborhood
+from .beam_search_geometry import (
+    PermutationSearchGeometry,
+    next_power_of_two as _next_power_of_two,
+    plan_permutation_search_geometry,
+)
+from .beam_s4_histogram import score_histogram_width
+from .beam_s4_ready import clean_ready_threshold
+from .stream1_reference import apply_all_moves
+
+
+def _byte_state(values, name):
+    state = np.asarray(values)
+    if (state.ndim != 1 or not np.issubdtype(state.dtype, np.integer)
+            or np.any(state < 0) or np.any(state > 255)):
+        raise ValueError(f'{name} must be a one-dimensional state of integer bytes')
+    return state.astype(np.uint8)
+
+
+def _collected_solution_order(solution):
+    hit = solution.path.hit
+    lo0, lo1, hi0, hi1 = hit.solution_hash
+    return (len(solution.path.moves), hit.rank, hit.depth, hit.parent.parent_idx,
+            hit.parent.route_packed, lo0 | (lo1 << 32), hi0 | (hi1 << 32), hit.suffix_id)
+
+
+class _BoundedSolutionCollection:
+    """Host policy for one search. Hits from an uncommitted depth are staged."""
+
+    def __init__(self, *, extra_depths, max_solutions, rank_count, move_count, replay):
+        self.extra_depths = extra_depths
+        self.max_solutions = max_solutions
+        self.move_count = move_count
+        self.replay = replay
+        self.first_hit_depth = None
+        self.attempted = (0,) * rank_count
+        self.overflow = (False,) * rank_count
+        self.accepted = {}
+        self.pending = {}
+
+    def record_attempts(self, controls):
+        self.attempted = tuple(total + int(row[0]) for total, row in zip(self.attempted, controls, strict=True))
+        self.overflow = tuple(prior or bool(row[1]) for prior, row in zip(self.overflow, controls, strict=True))
+
+    def stage_depth(self, current, state, controls):
+        depth = current.depth + 1
+        if np.any(controls[:, 2]):
+            self.record_attempts(controls)
+            solved = extract_solved_records(state, max_solution_depth=depth, move_count=self.move_count)
+            result = BeamSearchResult(current, state, 'stop', current.depth, solved)
+            solutions = sorted(self.replay(result), key=_collected_solution_order)
+            if self.first_hit_depth is None:
+                self.first_hit_depth = depth
+            for solution in solutions:
+                moves = solution.path.moves
+                if moves not in self.accepted:
+                    self.pending.setdefault(moves, solution)
+                if len(self.accepted) + len(self.pending) == self.max_solutions:
+                    return 'collection_capacity'
+        if self.first_hit_depth is not None and depth - self.first_hit_depth >= self.extra_depths:
+            return 'collection_window'
+        return None
+
+    def finish_depth(self, status):
+        if status in ('published', 'exhausted', 'collection_capacity', 'collection_window'):
+            self.accepted.update(self.pending)
+        self.pending.clear()
+
+    @property
+    def solutions(self):
+        return tuple(self.accepted.values())
+
+    def extraction(self):
+        return SolvedExtraction(tuple(solution.path.hit for solution in self.accepted.values()),
+                                self.attempted, self.overflow)
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class PermutationSearchSession:
+    """Reusable preparation for serial searches from independent host states."""
+
+    _session: ShardedSearchSession
+    _generators: np.ndarray
+    _goal: np.ndarray
+    _max_steps: int
+    geometry: PermutationSearchGeometry
+    _collect_limits: tuple[int, int] | None = None
+
+    def search(self, start, *, history_directory=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
+        """Return the ordinary search result and byte-verified logical paths.
+
+        ``history_directory`` optionally retains accepted history in unique
+        file-backed storage beneath that directory, instead of accumulating
+        the preceding generations in anonymous host RAM. It is a runtime
+        storage choice and does not change compiled search shapes.
+        """
+        start = _byte_state(start, 'start')
+        if start.shape != self._goal.shape:
+            raise ValueError('start must match the logical goal width')
+        if not np.array_equal(np.sort(start), np.sort(self._goal)):
+            raise ValueError('start byte multiset must match the goal')
+        if self._session.frontier_codec is not None:
+            from .beam_cube555_frontier_codec import validate_cube555_frontier_state
+
+            validate_cube555_frontier_state(start, self._session.frontier_codec)
+        def replay(result):
+            solutions = replay_sharded_search_result(
+                result, start, self._generators, self._goal,
+                k1_neighborhood=self._session.k1_neighborhood)
+            if any(not item.replay.reached_goal or len(item.path.moves) > self._max_steps
+                   for item in solutions):
+                raise ValueError('solution failed exact logical replay or exceeded max_steps')
+            return solutions
+
+        collection = None
+        if self._collect_limits is not None:
+            extra_depths, max_solutions = self._collect_limits
+            collection = _BoundedSolutionCollection(
+                extra_depths=extra_depths, max_solutions=max_solutions, rank_count=self.geometry.rank_count,
+                move_count=self._generators.shape[0], replay=replay)
+        result = self._session._search_from_root(
+            start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
+            solution_collection=collection)
+        return result, (replay(result) if collection is None or result.status == 'already_at_goal'
+                        else collection.solutions)
+
+
+def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, beam_width,
+                               max_steps, score_scale=1024, score_max_q=300.0,
+                               touch_bfs_radius=0, touch_bfs_max_entries=1_048_576,
+                               parents_per_slot=None, shard_count=None, rings_per_consume=None,
+                               final_chunk_width=None, zobrist_seed=0x555E4,
+                               hbm_budget_bytes=None, stop_on_found=True,
+                               sparse_s2=False, interpret=False, reuse_frontier=False,
+                               s3_peer_batch_size=None, packed_frontier_moves=False,
+                               solution_mode=None, collect_extra_depths=1,
+                               max_collected_solutions=2000, solved_capacity=None,
+                               score_mode='parent_q'):
+    """Bind a logical graph, scorer and static search plan to one local mesh.
+
+    Row ``m`` of ``generators`` applies move ``m`` as ``state[generators[m]]``.
+    In ``score_mode='parent_q'``, ``score_ring(parents, weights)`` receives
+    logical parent rows and returns ``[padded_parents, move_count]`` scores.
+    In ``score_mode='scalar_children'``, it receives logical child rows for one
+    ring across the mesh, in parent-major and move-minor order, and returns
+    ``[children]`` or ``[children, 1]``. Both modes return floating scores or
+    prequantized uint32 keys, where smaller is better. Live keys must fit the
+    configured score range.
+    The total move budget and optional K1 radius are fixed across searches.
+    The K1 entry limit bounds the full inverse move tree. Sparse S2 is
+    available with direct goal checks.
+    Explicit ``solution_mode='first'`` or ``'collect'`` takes precedence over
+    ``stop_on_found``. Collect stops before publication when the number of
+    unique replayed paths reaches ``max_collected_solutions`` or the search
+    has processed ``collect_extra_depths`` forward depths after its first hit.
+    ``solved_capacity`` separately bounds the raw hits on each rank. In
+    bounded collect it applies per depth. Explicit solution modes default
+    to 1024 entries per rank. With ``solution_mode=None`` the default is 128.
+    Unspecified geometry is sized from the beam, mesh and local/peer reserve.
+    An optional per-device HBM budget checks the known buffers before allocation.
+    ``s3_peer_batch_size`` optionally sets the number of remote peers per S3 wave.
+    ``reuse_frontier`` enables one owned packed Cube555 arena. Gather rows from
+    the current published depth with ``read_rank``. Advancing the session
+    consumes its storage; the committed history remains available for recovery.
+    ``packed_frontier_moves`` applies moves directly to packed words in this arena.
+    """
+    if type(beam_width) is str and beam_width == 'max':
+        raise ValueError(
+            "beam_width='max' requires full-step capacity verification; "
+            'inspect plan_permutation_search_geometry for the named-array limit '
+            'and prepare a numeric beam_width')
+    goal = _byte_state(goal, 'goal')
+    state_len = goal.size
+    if not 1 <= state_len <= 256:
+        raise ValueError('goal must have a logical width in [1, 256]')
+    generators = np.asarray(generators)
+    if (generators.ndim != 2 or generators.shape[1] != state_len
+            or not 1 <= generators.shape[0] <= 256
+            or not np.issubdtype(generators.dtype, np.integer)
+            or not np.all(np.sort(generators, axis=1) == np.arange(state_len))):
+        raise ValueError('generators must be nonempty integer permutations of the logical positions')
+    generators = generators.astype(np.int32)
+    move_count = generators.shape[0]
+    if type(reuse_frontier) is not bool:
+        raise ValueError('reuse_frontier must be a boolean')
+    if type(packed_frontier_moves) is not bool:
+        raise ValueError('packed_frontier_moves must be a boolean')
+    if packed_frontier_moves and not reuse_frontier:
+        raise ValueError('packed_frontier_moves requires reuse_frontier')
+    codec = None
+    if reuse_frontier:
+        from .beam_cube555_frontier_codec import prepare_cube555_frontier_codec
+
+        if state_len != 150 or move_count != 30:
+            raise ValueError('reuse_frontier requires the labelled Cube555 graph')
+        codec = prepare_cube555_frontier_codec(generators, goal)
+    if not callable(score_ring):
+        raise TypeError('score_ring must be callable')
+    if not isinstance(score_mode, str) or score_mode not in ('parent_q', 'scalar_children'):
+        raise ValueError("score_mode must be 'parent_q' or 'scalar_children'")
+    if not isinstance(mesh, Mesh) or mesh.axis_names != ('core',) or mesh.is_multi_process:
+        raise ValueError('mesh must be a single-host JAX Mesh with the single axis core')
+    if type(stop_on_found) is not bool:
+        raise ValueError('stop_on_found must be a boolean')
+    if solution_mode is not None and solution_mode not in ('first', 'collect'):
+        raise ValueError("solution_mode must be 'first', 'collect', or None")
+    if type(collect_extra_depths) is not int or not 0 <= collect_extra_depths < 1 << 32:
+        raise ValueError('collect_extra_depths must be a nonnegative uint32')
+    if type(max_collected_solutions) is not int or not 1 <= max_collected_solutions <= 1_000_000:
+        raise ValueError('max_collected_solutions must be in [1, 1000000]')
+    collect = solution_mode == 'collect'
+    if solution_mode is not None:
+        stop_on_found = solution_mode == 'first'
+    if solved_capacity is None:
+        solved_capacity = 1024 if solution_mode is not None else 128
+    if (type(solved_capacity) is not int or not 128 <= solved_capacity < 1 << 31
+            or solved_capacity % 128):
+        raise ValueError('solved_capacity must be a positive multiple of 128 within signed32')
+    if type(zobrist_seed) is not int or not 0 <= zobrist_seed < 1 << 64:
+        raise ValueError('zobrist_seed must be a uint64 integer')
+    if (type(score_scale) is not int or not 1 <= score_scale < 1 << 32
+            or type(score_max_q) not in (float, int)
+            or not 0 <= score_max_q <= ((1 << 31) - 128) / score_scale):
+        raise ValueError('score_scale and score_max_q must define a bounded nonnegative score range')
+    max_key = max(round(float(score_max_q) * score_scale),
+                  int(np.rint(np.float32(score_scale) * np.float32(score_max_q))))
+    if max_key >= (1 << 31) - 128:
+        raise ValueError('the rounded score range exceeds the signed32 histogram size')
+    bins = max_key + 1
+
+    state_width = (state_len + 4 + 15) // 16 * 16
+    if hbm_budget_bytes is None and all(device.platform == 'tpu' for device in mesh.devices.flat):
+        stats = [device.memory_stats() or {} for device in mesh.devices.flat]
+        limits = [int(device['bytes_limit']) for device in stats if device.get('bytes_limit')]
+        hbm_budget_bytes = min(limits) if len(limits) == mesh.size else None
+    plan = plan_permutation_search_geometry(
+        rank_count=mesh.size, beam_width=beam_width, move_count=move_count,
+        state_width=state_width, parents_per_slot=parents_per_slot, shard_count=shard_count,
+        rings_per_consume=rings_per_consume, final_chunk_width=final_chunk_width,
+        hbm_budget_bytes=hbm_budget_bytes,
+        weights_bytes=sum(getattr(leaf, 'nbytes', 0) for leaf in jax.tree.leaves(weights)),
+        reuse_frontier=reuse_frontier)
+    ranks = plan.rank_count
+    shard_count = plan.shard_count
+    parents_per_slot = plan.parents_per_slot
+    rings_per_consume = plan.rings_per_consume
+    bank_capacity = plan.bank_capacity
+
+    _, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
+    if type(touch_bfs_max_entries) is not int or not 0 < touch_bfs_max_entries < 1 << 64:
+        raise ValueError('touch_bfs_max_entries must be a positive uint64 integer')
+    if sparse_s2 and radius:
+        raise ValueError('sparse S2 requires immediate-child goal checking')
+    device_generators = np.tile(np.arange(state_width, dtype=np.int32), (move_count, 1))
+    device_generators[:, :state_len] = generators
+    device_goal = np.pad(goal, (0, state_width - state_len))
+    class_count = int(goal.max()) + 1
+    zobrist = np.random.default_rng(zobrist_seed).integers(
+        0, 1 << 32, size=(4, state_width, class_count), dtype=np.uint32)
+    zobrist[:, state_len:] = 0
+    zobrist = zobrist.reshape(4, -1)
+
+    neighborhood = None
+    if radius:
+        entries = sum(move_count ** depth for depth in range(radius + 1))
+        if move_count > 32 or entries > touch_bfs_max_entries:
+            raise ValueError('effective K1 radius exceeds the touch-BFS generator or entry limit')
+        neighborhood = prepare_k1_neighborhood(
+            device_goal, device_generators, zobrist, state_len=state_len, radius=radius,
+            max_entries=touch_bfs_max_entries, bucket_count=max(32, _next_power_of_two(entries)))
+
+    replicated = NamedSharding(mesh, P())
+    weights = jax.device_put(weights, replicated)
+    packed_move_plan = None
+    if packed_frontier_moves:
+        from .beam_cube555_frontier_codec import prepare_cube555_packed_move_plan
+
+        packed_move_plan = jax.device_put(prepare_cube555_packed_move_plan(device_generators), replicated)
+
+    def score_logical_states(states, runtime_weights):
+        return score_ring(states[:, :state_len], runtime_weights)
+
+    if score_mode == 'scalar_children':
+        logical_generators = jax.device_put(generators, replicated)
+
+        def score_logical_children(states, runtime_weights, _ring_index):
+            children = apply_all_moves(states[:, :state_len], logical_generators)
+            scores = score_ring(children, runtime_weights)
+            child_count = children.shape[0]
+            if getattr(scores, 'shape', None) not in ((child_count,), (child_count, 1)):
+                raise ValueError(
+                    f'scalar child scorer must return ({child_count},) or ({child_count}, 1) scores')
+            return scores.reshape((states.shape[0], move_count))
+
+        # A scalar model evaluates one row per child. Keep its expansion to
+        # one logical ring even when S3–S5 consume multiple rings together.
+        score_options = {'score_ring_by_ring': score_logical_children}
+    else:
+        score_options = {'score_ring': score_logical_states}
+
+    shard_alignment = ranks * shard_count * 1024
+    logical_shard = (beam_width + shard_alignment - 1) // shard_alignment * 1024
+    batch_trigger = 1 << (max(logical_shard, plan.max_live_candidates).bit_length() - 2)
+    # CUDA defaults to 64 completed S4 jobs on one rank. Multi-rank counts both A/B banks.
+    s5_period = 64 if ranks == 1 else 2 * shard_count
+    calls = make_sharded_search_calls(
+        mesh, bins=bins, period=s5_period,
+        clean_ready_threshold=clean_ready_threshold(
+            capacity=bank_capacity, logical_shards=shard_count, stream3_batch=plan.max_live_candidates),
+        dirty_trigger=max(logical_shard, batch_trigger), stop_on_found=stop_on_found,
+        candidate_capacity=plan.candidate_capacity, receive_capacity=plan.receive_capacity,
+        bank_capacity=plan.bank_capacity, resident_reserve=plan.resident_reserve,
+        shard_count=shard_count,
+        parents_per_slot=parents_per_slot, slot_count=1,
+        move_count=move_count, state_len=state_len, max_beam_count=beam_width,
+        final_chunk_width=plan.final_chunk_width, weights_example=weights,
+        score_scale=score_scale, score_max_q=score_max_q, rings_per_consume=rings_per_consume,
+        k1_table_example=None if neighborhood is None else neighborhood.table.words,
+        bucket_count=0 if neighborhood is None else neighborhood.table.bucket_count,
+        canonical_bank_tail=True, compact_histograms=True, interpret=interpret,
+        frontier_codec=codec, paged_capacity=plan.frontier_capacity if reuse_frontier else None,
+        s3_peer_batch_size=s3_peer_batch_size, packed_move_plan=packed_move_plan, **score_options)
+    templates = make_sharded_search_state_templates(
+        mesh, shard_count=shard_count, bank_capacity=bank_capacity,
+        histogram_width=score_histogram_width(bins=bins, bank_capacity=bank_capacity, compact=True),
+        frontier_capacity=plan.frontier_capacity, state_width=state_width, move_count=move_count,
+        solved_capacity=solved_capacity, shape_only=True)
+    beam = np.zeros((2, 128), np.uint32)
+    beam[0, 0] = beam_width
+    neutral = np.zeros((8, plan.candidate_capacity), np.uint32)
+    neutral[6] = np.iinfo(np.uint32).max
+    device_generators, device_goal, zobrist, beam, force, neutral = jax.device_put(
+        (device_generators, device_goal, zobrist, beam, np.zeros((1,), np.uint32), neutral), replicated)
+    session = prepare_sharded_search_session(
+        calls, ring_count=2 * rings_per_consume, round_state_template=templates.round_state,
+        final_state_template=templates.final_state, weights=weights, generators=device_generators,
+        central=device_goal, zobrist=zobrist, beam=beam, force=force, neutral=neutral,
+        parents_per_slot=parents_per_slot, slot_count=1, max_steps=max_steps,
+        touch_bfs_radius=touch_bfs_radius, k1_neighborhood=neighborhood,
+        touch_bfs_max_entries=touch_bfs_max_entries, sparse_s2=sparse_s2, frontier_codec=codec)
+    generators.flags.writeable = goal.flags.writeable = False
+    collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
+    return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits)

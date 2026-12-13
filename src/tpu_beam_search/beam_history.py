@@ -1,7 +1,73 @@
-"""Host reconstruction over rank-local history; no TPU transfer implementation."""
-from dataclasses import dataclass
+"""Rank-local history staging and host reconstruction."""
 from array import array
+from contextlib import contextmanager
+from copy import copy
+from dataclasses import dataclass
+from functools import partial
+import os
+from pathlib import Path
+from shutil import rmtree
+from tempfile import mkdtemp
 from typing import Callable
+
+import jax
+import numpy as np
+
+
+# Compact history on up to four ranks keeps parent22, move5, owner2,
+# source2, valid1. Five through eight ranks use parent20 and two 3-bit ranks.
+COMPACT_HISTORY_PARENT_CAPACITY = 1 << 22
+COMPACT_HISTORY_VALID = 1 << 31
+_DISK_CHUNK_ROWS = 1 << 20
+_PACKED37_PARENT_CAPACITY = 1 << 26
+_PACKED37_DTYPE = np.dtype([('parent_move', '<u4'), ('ranks', 'u1')], align=False)
+
+
+def compact_final_history_parent_capacity(world_size):
+    """Return the compact parent limit for this mesh, or zero for wide history."""
+    if type(world_size) is not int or not 1 <= world_size <= 8:
+        return 0
+    return COMPACT_HISTORY_PARENT_CAPACITY if world_size <= 4 else 1 << 20
+
+
+def compact_final_history_allowed(world_size, move_count, parent_capacity):
+    return (type(move_count) is int and 1 <= move_count <= 32
+            and type(parent_capacity) is int
+            and 1 <= parent_capacity <= compact_final_history_parent_capacity(world_size))
+
+
+def packed_disk_history_allowed(world_size, move_count, parent_capacity):
+    """Whether three-word device history can use five-byte disk records."""
+    return (type(world_size) is int and 1 <= world_size <= 8
+            and type(move_count) is int and 1 <= move_count <= 32
+            and type(parent_capacity) is int and 0 <= parent_capacity <= _PACKED37_PARENT_CAPACITY)
+
+
+def _compact_history_layout(world_size):
+    capacity = compact_final_history_parent_capacity(world_size)
+    if not capacity:
+        raise ValueError('invalid compact history world size')
+    parent_bits = capacity.bit_length() - 1
+    rank_bits = (26 - parent_bits) // 2
+    return parent_bits, rank_bits
+
+
+def pack_final_history_word(parent_lo, route, *, world_size=4):
+    """Pack an already validated, live record with the original owner and source."""
+    parent_bits, rank_bits = _compact_history_layout(world_size)
+    valid = parent_lo.dtype.type(COMPACT_HISTORY_VALID)
+    return (parent_lo | ((route & 255) << parent_bits)
+            | ((route & 0xff00) << (parent_bits - 3))
+            | ((route >> 16) << (31 - rank_bits)) | valid)
+
+
+def unpack_final_history_word(word, *, world_size=4):
+    parent_bits, rank_bits = _compact_history_layout(world_size)
+    rank_mask = (1 << rank_bits) - 1
+    return (word & ((1 << parent_bits) - 1),
+            ((word >> parent_bits) & 31)
+            | (((word >> (parent_bits + 5)) & rank_mask) << 8)
+            | (((word >> (31 - rank_bits)) & rank_mask) << 16))
 
 
 @dataclass(frozen=True)
@@ -31,13 +97,8 @@ def decode_history_soa(records, *, world_size, move_count):
     before publication; a malformed late record must not publish a prefix.
     No destination/source substitution or narrowing of parent IDs is allowed.
     """
-    import numpy as np
-    if (not isinstance(records,np.ndarray) or records.ndim != 2
-            or records.shape[0] != 5 or records.dtype != np.uint32):
-        raise ValueError('history requires completed host uint32 [5,N]')
-    if (not isinstance(world_size,int) or not 1 <= world_size <= 65536
-            or not isinstance(move_count,int) or not 1 <= move_count <= 256):
-        raise ValueError('invalid history geometry')
+    _validate_soa(records)
+    _validate_history_geometry(world_size, move_count)
     for column in range(records.shape[1]):
         live = int(records[4,column])
         if live == 0:
@@ -51,20 +112,397 @@ def decode_history_soa(records, *, world_size, move_count):
         yield int(records[3,column]), HistoryEntry(parent,route)
 
 
-class RankHistoryStore:
-    """Append-only host SoA history: uint64 parents and uint32 routes.
+def _validate_soa(records):
+    import numpy as np
 
-    Not a distributed service or concurrent writer. The caller publishes each
-    rank's layer only after its transfer completes, and coordinates layer
-    readiness before reconstruction. Failed validation publishes no layer.
+    if (not isinstance(records, np.ndarray) or records.ndim != 2
+            or records.shape[0] != 5 or records.dtype != np.uint32):
+        raise ValueError('history requires completed host uint32 [5,N]')
+
+
+def _validate_history_geometry(world_size, move_count):
+    if (not isinstance(world_size, int) or not 1 <= world_size <= 65536
+            or not isinstance(move_count, int) or not 1 <= move_count <= 256):
+        raise ValueError('invalid history geometry')
+
+
+def _pack_history_soa(records, *, target_count, previous_counts, move_count):
+    """Validate one complete destination and return target-ordered host arrays."""
+    import numpy as np
+
+    records = np.asarray(records)
+    _validate_soa(records)
+    if not isinstance(target_count, int) or not 0 <= target_count < 1 << 32:
+        raise ValueError('invalid history target_count')
+    validity = records[4]
+    if np.any(validity > 1):
+        raise ValueError('invalid history validity')
+    if np.all(validity[:target_count]) and not np.any(validity[target_count:]):
+        planes = records[:4, :target_count]
+    else:
+        planes = records[:4, validity == 1]
+    parent_lo, parent_hi, routes, targets = planes
+    sources = routes >> np.uint32(16)
+    if np.any(sources >= len(previous_counts)) or np.any((routes & 255) >= move_count):
+        raise ValueError('invalid history source rank or move')
+
+    parents = parent_lo.astype(np.uint64)
+    parents |= parent_hi.astype(np.uint64) << np.uint64(32)
+    if np.any(parents >= previous_counts[sources]):
+        raise ValueError('history parent exceeds previous logical frontier')
+    # The device writes accepted history into destination order. Still accept
+    # arbitrary wire order after checking full coverage and uniqueness.
+    if targets.size == target_count and np.array_equal(
+        targets, np.arange(target_count, dtype=np.uint32)
+    ):
+        target_indices = slice(None)
+    else:
+        if np.any(targets >= target_count):
+            raise ValueError('history target out of range')
+        target_indices = targets.astype(np.intp)
+        if np.any(np.bincount(target_indices) > 1):
+            raise ValueError('duplicate history target')
+        if targets.size != target_count:
+            raise ValueError('missing history target')
+
+    stored_parents = array('Q', [0]) * target_count
+    stored_routes = array('I', [0]) * target_count
+    np.frombuffer(stored_parents, dtype=np.uint64)[target_indices] = parents
+    np.frombuffer(stored_routes, dtype=np.uint32)[target_indices] = routes
+    return stored_parents, stored_routes
+
+
+def _gather_history_arrays(parents, routes, indices):
+    # Index plain ndarray views so the result owns storage even for memmaps.
+    return np.asarray(parents)[indices], np.asarray(routes)[indices]
+
+
+def _gather_compact_history(words, indices, world_size):
+    parents, routes = unpack_final_history_word(words[indices], world_size=world_size)
+    return parents.astype(np.uint64), routes
+
+
+class _PackedDeviceHistory:
+    """One validated target-ordered layer, with an asynchronous host copy."""
+
+    def __init__(self, records, count, *, world_size):
+        self._records = records if count else None
+        self._count = count
+        self._world_size = world_size
+        self._host = None
+        self._compact = records.shape[0] == 1
+        self._words = None
+        if count:
+            records.copy_to_host_async()
+
+    def wait_for_transfer(self):
+        if self._compact:
+            self._retain_raw_words()
+        else:
+            self.resolve()
+
+    def _retain_raw_words(self):
+        if self._records is not None:
+            words = np.asarray(self._records)
+            if self._compact:
+                words = words[0]
+            self._words = (words if self._count == words.shape[-1]
+                           else words[..., :self._count].copy())
+            self._records = None
+        return self._words
+
+    def resolve(self):
+        import numpy as np
+
+        if self._host is None:
+            parents = array('Q', [0]) * self._count
+            routes = array('I', [0]) * self._count
+            if self._count:
+                parent_words = np.frombuffer(parents, dtype=np.uint64)
+                if self._compact:
+                    self.wait_for_transfer()
+                    low, route = unpack_final_history_word(self._words, world_size=self._world_size)
+                    parent_words[:] = low
+                else:
+                    low, high, route = (self._words if self._words is not None
+                                        else np.asarray(self._records)[:, :self._count])
+                    parent_words[:] = high
+                    parent_words <<= np.uint64(32)
+                    parent_words |= low
+                np.frombuffer(routes, dtype=np.uint32)[:] = route
+                self._words = None
+            self._host = parents, routes
+            self._records = None
+        return self._host
+
+    def read_entry(self, index):
+        if not isinstance(index, int) or not 0 <= index < self._count:
+            raise IndexError('history parent index out of range')
+        if self._compact and self._host is None:
+            self.wait_for_transfer()
+            return HistoryEntry(*unpack_final_history_word(
+                int(self._words[index]), world_size=self._world_size))
+        parents, routes = self.resolve()
+        return HistoryEntry(parents[index], routes[index])
+
+    def read_many(self, indices):
+        if self._host is not None:
+            return _gather_history_arrays(*self._host, indices)
+        records = self._retain_raw_words()
+        if self._compact:
+            return _gather_compact_history(records, indices, self._world_size)
+        parents = records[1, indices].astype(np.uint64)
+        parents <<= np.uint64(32)
+        parents |= records[0, indices]
+        return parents, records[2, indices]
+
+    def __iter__(self):
+        return iter(self.resolve())
+
+    def __getitem__(self, index):
+        return self.resolve()[index]
+
+
+def _pack_history_records(records, target_count):
+    if not isinstance(target_count, int) or not 0 <= target_count < 1 << 32:
+        raise ValueError('invalid history target_count')
+    parents = array('Q', [0]) * target_count
+    routes = array('I', [0]) * target_count
+    seen = bytearray(target_count)
+    count = 0
+    for target, entry in records:
+        if not isinstance(target, int) or not 0 <= target < target_count:
+            raise ValueError('history target out of range')
+        if seen[target]:
+            raise ValueError('duplicate history target')
+        if not isinstance(entry, HistoryEntry):
+            raise TypeError('history records require HistoryEntry')
+        parents[target], routes[target] = entry.parent_idx, entry.route_packed
+        seen[target] = 1
+        count += 1
+    if count != target_count:
+        raise ValueError('missing history target')
+    return parents, routes
+
+
+@partial(jax.jit, static_argnames='width')
+def _slice_device_history(records, start, *, width):
+    return jax.lax.dynamic_slice_in_dim(records, start, width, axis=1)
+
+
+def _device_history_chunks(records, count):
+    width = min(count, _DISK_CHUNK_ROWS)
+    for start in range(0, count, width):
+        # Keep the transfer shape constant for a partial last chunk.
+        first = min(start, records.shape[1] - width)
+        host = np.asarray(_slice_device_history(records, first, width=width))
+        yield host[:, start - first:min(start + width, count) - first]
+
+
+def _write_wide_history(path, count, chunks):
+    """Write a uint64 parent plane followed by a uint32 route plane."""
+    with path.open('wb') as stream:
+        start = 0
+        for parents, routes in chunks:
+            stream.seek(8 * start)
+            stream.write(memoryview(parents).cast('B'))
+            stream.seek(8 * count + 4 * start)
+            stream.write(memoryview(routes).cast('B'))
+            start += len(parents)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _write_disk_chunks(path, chunks):
+    with path.open('wb') as stream:
+        for records in chunks:
+            stream.write(memoryview(records).cast('B'))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _pack_disk_history37(low, high, routes, previous_counts, move_count):
+    source = routes >> 16
+    owner = (routes >> 8) & 255
+    move = routes & 255
+    # These three fields cover all route bits, including bits the file omits.
+    if (np.any(high) or np.any(low >= _PACKED37_PARENT_CAPACITY)
+            or np.any(source >= len(previous_counts)) or np.any(owner >= len(previous_counts))
+            or np.any(move >= move_count) or np.any(low >= previous_counts[source])):
+        raise ValueError('invalid packed disk history record')
+    packed = np.empty(low.size, dtype=_PACKED37_DTYPE)
+    packed['parent_move'] = low | (move << 26)
+    packed['ranks'] = (source << 3) | owner
+    return packed
+
+
+def _unpack_disk_history37(records):
+    words = records['parent_move']
+    ranks = records['ranks'].astype(np.uint32)
+    parents = (words & (_PACKED37_PARENT_CAPACITY - 1)).astype(np.uint64)
+    routes = (words >> 26) | ((ranks & 7) << 8) | ((ranks >> 3) << 16)
+    return parents, routes
+
+
+class _DiskHistoryLayer:
+    """Immutable file-backed history for a single rank and accepted depth."""
+
+    def __init__(self, directory, rank, count, *, compact_world_size=None, packed37=False):
+        self._path = directory / f'rank-{rank}'
+        self._count = count
+        self._compact_world_size = compact_world_size
+        self._packed37 = packed37
+
+    def _compact_words(self):
+        return np.memmap(self._path, np.uint32, mode='r', shape=(self._count,))
+
+    def _packed_records(self):
+        return np.memmap(self._path, _PACKED37_DTYPE, mode='r', shape=(self._count,))
+
+    def _wide_planes(self, path):
+        return (np.memmap(path, np.uint64, mode='r', shape=(self._count,)),
+                np.memmap(path, np.uint32, mode='r', offset=8 * self._count,
+                          shape=(self._count,)))
+
+    def resolve(self):
+        path = self._path
+        if self._packed37 or self._compact_world_size is not None:
+            path = path.with_suffix('.wide')
+            if not path.exists():
+                if self._packed37:
+                    records = self._packed_records()
+                    decode = _unpack_disk_history37
+                else:
+                    records = self._compact_words()
+
+                    def decode(words):
+                        parents, routes = unpack_final_history_word(
+                            words, world_size=self._compact_world_size)
+                        return parents.astype(np.uint64), routes
+
+                def chunks():
+                    for start in range(0, self._count, _DISK_CHUNK_ROWS):
+                        yield decode(records[start:start + _DISK_CHUNK_ROWS])
+
+                pending = path.with_suffix('.pending')
+                try:
+                    _write_wide_history(pending, self._count, chunks())
+                    pending.replace(path)
+                finally:
+                    pending.unlink(missing_ok=True)
+        return self._wide_planes(path)
+
+    def read_entry(self, index):
+        if not isinstance(index, int) or not 0 <= index < self._count:
+            raise IndexError('history parent index out of range')
+        if self._packed37:
+            parent, route = _unpack_disk_history37(self._packed_records()[index])
+            return HistoryEntry(int(parent), int(route))
+        if self._compact_world_size is not None:
+            return HistoryEntry(*unpack_final_history_word(
+                int(self._compact_words()[index]), world_size=self._compact_world_size))
+        parents, routes = self.resolve()
+        return HistoryEntry(int(parents[index]), int(routes[index]))
+
+    def read_many(self, indices):
+        if self._packed37:
+            return _unpack_disk_history37(self._packed_records()[indices])
+        if self._compact_world_size is not None:
+            return _gather_compact_history(self._compact_words(), indices, self._compact_world_size)
+        return _gather_history_arrays(*self._wide_planes(self._path), indices)
+
+    def __iter__(self):
+        return iter(self.resolve())
+
+    def __getitem__(self, index):
+        return self.resolve()[index]
+
+
+def _retain_host_history(directory, rank, parents, routes):
+    if directory is None or not len(parents):
+        return parents, routes
+    stored = _DiskHistoryLayer(directory, rank, len(parents))
+    _write_wide_history(stored._path, len(parents), ((parents, routes),))
+    return stored
+
+
+def _retain_device_history(directory, rank, records, count, *, world_size,
+                           packed_previous_counts=None, move_count=None):
+    if directory is None:
+        return _PackedDeviceHistory(records, count, world_size=world_size)
+    if not count:
+        return array('Q'), array('I')
+    if records.shape[0] == 1:
+        stored = _DiskHistoryLayer(directory, rank, count, compact_world_size=world_size)
+        _write_disk_chunks(stored._path, (words[0] for words in _device_history_chunks(records, count)))
+        return stored
+    if packed_previous_counts is not None:
+        stored = _DiskHistoryLayer(directory, rank, count, packed37=True)
+        _write_disk_chunks(stored._path, (
+            _pack_disk_history37(low, high, routes, packed_previous_counts, move_count)
+            for low, high, routes in _device_history_chunks(records, count)))
+        return stored
+
+    def chunks():
+        for lo, hi, route in _device_history_chunks(records, count):
+            parents = hi.astype(np.uint64)
+            parents <<= np.uint64(32)
+            parents |= lo
+            yield parents, route
+
+    stored = _DiskHistoryLayer(directory, rank, count)
+    _write_wide_history(stored._path, count, chunks())
+    return stored
+
+
+class RankHistoryStore:
+    """Append-only history of uint64 parents and uint32 routes.
+
+    A checked device layer can hold one pending host transfer across depths.
+    A compact layer stays packed for individual lookups until a caller asks
+    for the canonical parent and route arrays. Failed validation publishes no
+    layer. An optional directory backs each accepted layer with immutable
+    files and completes the writes before publication. The caller owns cleanup
+    of accepted files. The store has one host writer.
     """
 
-    def __init__(self, *, world_size: int):
+    def __init__(self, *, world_size: int, directory=None):
         if not isinstance(world_size,int) or not 1 <= world_size <= 65536:
             raise ValueError('invalid history world_size')
         if array('Q').itemsize != 8 or array('I').itemsize != 4:
             raise RuntimeError('host array word sizes do not match history ABI')
         self._layers = [[] for _ in range(world_size)]
+        self._directory = None
+        if directory is not None:
+            directory = Path(directory).resolve()
+            directory.mkdir(parents=True, exist_ok=True)
+            self._directory = Path(mkdtemp(prefix='tpubeam-history-', dir=directory))
+
+    @property
+    def directory(self):
+        """Return this search's unique persistent directory, if set."""
+        return self._directory
+
+    @contextmanager
+    def _layer_files(self, depth):
+        files = None
+        if self.directory is not None:
+            files = Path(mkdtemp(prefix=f'layer-{depth:06d}-', dir=self.directory))
+        try:
+            yield files
+        except BaseException as error:
+            if files is not None:
+                try:
+                    rmtree(files)
+                except OSError as cleanup_error:
+                    error.add_note(f'could not remove incomplete history layer: {cleanup_error}')
+            raise
+
+    def _with_layer(self, additions):
+        staged = copy(self)
+        staged._layers = [layers + [layer]
+                          for layers, layer in zip(self._layers, additions, strict=True)]
+        return staged
 
     def _rank(self, rank):
         if not isinstance(rank,int) or not 0 <= rank < len(self._layers):
@@ -73,25 +511,9 @@ class RankHistoryStore:
 
     def append_rank_layer(self, rank, records, *, target_count):
         layers = self._rank(rank)
-        if not isinstance(target_count,int) or not 0 <= target_count < 1 << 32:
-            raise ValueError('invalid history target_count')
-        parents = array('Q',[0]) * target_count
-        routes = array('I',[0]) * target_count
-        seen = bytearray(target_count)
-        count = 0
-        for target,entry in records:
-            if not isinstance(target,int) or not 0 <= target < target_count:
-                raise ValueError('history target out of range')
-            if seen[target]:
-                raise ValueError('duplicate history target')
-            if not isinstance(entry,HistoryEntry):
-                raise TypeError('history records require HistoryEntry')
-            parents[target],routes[target] = entry.parent_idx,entry.route_packed
-            seen[target] = 1
-            count += 1
-        if count != target_count:
-            raise ValueError('missing history target')
-        layers.append((parents,routes))
+        with self._layer_files(len(layers)) as files:
+            layers.append(_retain_host_history(
+                files, rank, *_pack_history_records(records, target_count)))
 
     def append_all_rank_layer(self, records_by_rank, *, target_counts, depth):
         """Publish one validated host depth across all ranks, or change nothing.
@@ -110,29 +532,134 @@ class RankHistoryStore:
         Used when frontier and history must be promoted through one enclosing
         state handle. Prior immutable layer arrays are shared, not recopied.
         """
-        if (not isinstance(depth,int) or depth < 0
+        records_by_rank, target_counts = self._publication_inputs(
+            records_by_rank, target_counts, depth)
+        with self._layer_files(depth) as files:
+            return self._with_layer(
+                _retain_host_history(files, rank, *_pack_history_records(records, count))
+                for rank, (records, count) in enumerate(zip(records_by_rank, target_counts, strict=True)))
+
+    def stage_all_rank_soa_layer(self, records_by_rank, *, target_counts, depth,
+                                 previous_counts, move_count):
+        """Stage the completed wire arrays without creating entries per record."""
+        import numpy as np
+
+        records_by_rank, target_counts = self._publication_inputs(
+            records_by_rank, target_counts, depth)
+        world_size = len(self._layers)
+        _validate_history_geometry(world_size, move_count)
+        previous_counts = tuple(previous_counts)
+        if len(previous_counts) != world_size or any(
+            not isinstance(count, int) or not 0 <= count < 1 << 64
+            for count in previous_counts
+        ):
+            raise ValueError('invalid previous logical frontier counts')
+        bounds = np.asarray(previous_counts, dtype=np.uint64)
+        with self._layer_files(depth) as files:
+            return self._with_layer(
+                _retain_host_history(files, rank, *_pack_history_soa(
+                    records, target_count=count, previous_counts=bounds, move_count=move_count))
+                for rank, (records, count) in enumerate(zip(records_by_rank, target_counts, strict=True)))
+
+    def _stage_checked_device_layer(self, records_by_rank, *, target_counts, depth,
+                                    previous_counts=None, move_count=None):
+        """Stage ordered compact words or [parent_lo, parent_hi, route].
+
+        Optional source bounds and move count allow five-byte disk storage
+        for a three-word input layer without changing device or RAM history.
+        """
+        import jax
+        import numpy as np
+
+        records_by_rank, target_counts = self._publication_inputs(
+            records_by_rank, target_counts, depth)
+        world_size = len(self._layers)
+        packed_previous_counts = None
+        if previous_counts is not None or move_count is not None:
+            try:
+                previous_counts = tuple(previous_counts)
+            except TypeError:
+                raise ValueError('invalid previous logical frontier counts') from None
+            if len(previous_counts) != world_size or any(
+                type(count) is not int or not 0 <= count < 1 << 64 for count in previous_counts
+            ):
+                raise ValueError('invalid previous logical frontier counts')
+            if type(move_count) is not int or not 1 <= move_count <= 256:
+                raise ValueError('invalid history move count')
+            if (self.directory is not None
+                    and packed_disk_history_allowed(world_size, move_count, max(previous_counts))):
+                packed_previous_counts = np.asarray(previous_counts, dtype=np.uint32)
+        for records, count in zip(records_by_rank, target_counts, strict=True):
+            if (not isinstance(records, jax.Array) or records.ndim != 2
+                    or records.shape[0] not in (1, 3) or records.dtype != np.uint32
+                    or not isinstance(count, int) or not 0 <= count <= records.shape[1]):
+                raise ValueError('invalid checked device history geometry')
+            if (records.shape[0] == 1
+                    and records.shape[1] > compact_final_history_parent_capacity(world_size)):
+                raise ValueError('invalid compact device history geometry')
+        # The previous depth's copy could run while this depth was computed.
+        # Resolve it before retaining a second layer of device buffers.
+        self.wait_for_transfers()
+        with self._layer_files(depth) as files:
+            return self._with_layer(
+                _retain_device_history(files, rank, records, count, world_size=world_size,
+                                       packed_previous_counts=packed_previous_counts,
+                                       move_count=move_count)
+                for rank, (records, count) in enumerate(zip(records_by_rank, target_counts, strict=True)))
+
+    def wait_for_transfers(self):
+        """Make every accepted history layer ready for host access."""
+        for layers in self._layers:
+            for layer in layers:
+                if isinstance(layer, _PackedDeviceHistory):
+                    layer.wait_for_transfer()
+
+    def _publication_inputs(self, records_by_rank, target_counts, depth):
+        if (not isinstance(depth, int) or depth < 0
                 or any(len(layers) != depth for layers in self._layers)):
             raise ValueError('history publication depth mismatch')
         records_by_rank, target_counts = tuple(records_by_rank), tuple(target_counts)
         if len(records_by_rank) != len(self._layers) or len(target_counts) != len(self._layers):
             raise ValueError('history publication must include every rank')
-        staged = RankHistoryStore(world_size=len(self._layers))
-        for rank,(records,count) in enumerate(zip(records_by_rank,target_counts,strict=True)):
-            staged.append_rank_layer(rank,records,target_count=count)
-        # Build the complete replacement before publishing, including any
-        # allocation failures. Do not append incrementally into live layers.
-        replacement = [layers + staged._layers[rank] for rank,layers in enumerate(self._layers)]
-        staged._layers = replacement
-        return staged
+        return records_by_rank, target_counts
 
-    def read_entry(self, rank, layer, index):
+    def _stored_layer(self, rank, layer):
         layers = self._rank(rank)
         if not isinstance(layer,int) or not 0 <= layer < len(layers):
             raise IndexError('history layer out of range')
-        parents,routes = layers[layer]
+        return layers[layer]
+
+    def read_entry(self, rank, layer, index):
+        stored = self._stored_layer(rank, layer)
+        if isinstance(stored, (_PackedDeviceHistory, _DiskHistoryLayer)):
+            return stored.read_entry(index)
+        parents,routes = stored
         if not isinstance(index,int) or not 0 <= index < len(parents):
             raise IndexError('history parent index out of range')
         return HistoryEntry(parents[index],routes[index])
+
+    def read_many(self, rank, layer, indices):
+        """Gather owned uint64 parents and uint32 routes in query order.
+
+        Indices are one-dimensional integers, with repeats allowed. An empty
+        one-dimensional request returns empty arrays without reading the layer.
+        """
+        stored = self._stored_layer(rank, layer)
+        indices = np.asarray(indices)
+        if indices.ndim != 1:
+            raise ValueError('history indices must be one-dimensional integers')
+        if not indices.size:
+            return np.empty(0, np.uint64), np.empty(0, np.uint32)
+        if indices.dtype.kind not in 'iu':
+            raise ValueError('history indices must be one-dimensional integers')
+        private = isinstance(stored, (_PackedDeviceHistory, _DiskHistoryLayer))
+        count = stored._count if private else len(stored[0])
+        if int(indices.min()) < 0 or int(indices.max()) >= count:
+            raise IndexError('history parent index out of range')
+        indices = indices.astype(np.intp, copy=False)
+        if private:
+            return stored.read_many(indices)
+        return _gather_history_arrays(*stored, indices)
 
 
 def reconstruct_history(solved: HistoryEntry, *, depth: int, world_size: int,

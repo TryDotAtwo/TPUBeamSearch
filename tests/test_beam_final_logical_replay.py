@@ -24,7 +24,7 @@ def test_final_plan_materialization_and_history_agree_after_relocation():
     boundaries[0,:3]=[0,2,3]
     plan=pallas_final_history_plan(*map(jnp.asarray,(meta,indices,boundaries)),world_size=2,interpret=True)
     requests,sources,valid,history,destinations=map(np.asarray,plan)
-    grouped=np.asarray(pallas_group_final_records(plan[0],plan[1],plan[2],interpret=True))
+    grouped=np.asarray(pallas_group_final_records(plan[0],plan[1],plan[2],world_size=2,interpret=True))
     received=[[],[]]
     # Explicit host routing is a fixture adapter, not the production data plane.
     for source in range(2):
