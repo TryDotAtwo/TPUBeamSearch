@@ -117,20 +117,25 @@ and a throughput comparison. The planner does not label an unexecuted width
 as that verified working maximum.
 
 On eight physical v5e ranks, K=470,253,568 completed an ordinary compile-free
-full K-to-K layer in 811.894 s with ready file-backed history and all 32 ring
-slots Free. One sampled state matched the baseline's exact nine-link replay.
-Both S64/P256/B1048576 runs use one 96-byte frontier and the four-word private
-selection/request carrier. The earlier build took 1027.245 s at the same
-geometry and input. The combined compact-comparator and sharded-bank-reset
-build reduced wall time by 20.96% (1.265× speedup) and maximum reported
-allocator high-water from 16,673,082,368 to 14,638,451,200 bytes. The two
-changes were measured together. This is the largest width verified so far.
-The earlier S127/B524288 profile at this width took 1179.404 s with a
-different geometry. The older S64 K=236,978,176 result was 385.514 s per warm
-full layer.
+full K-to-K layer in 622.544 s with ready file-backed history and all 32 ring
+slots Free. This is one untraced warm sample from source bundle `0264b2ad…`,
+using S64/P256/B1048576, one 96-byte frontier, T512 S4 sorting and the variable-tile
+balance-response endpoint. The maximum allocator high-water was 14,638,934,528
+bytes per rank. One sampled nine-link path exactly reconstructed the selected
+state; this is neither exhaustive replay nor a solved puzzle. This remains the
+largest verified width, not an absolute hardware maximum.
 
-The S64/K470M timing projects about 23.84 hours for 111 depths, so this capacity
-profile does not meet the 11.5-hour planning target. The current documented
+A separate earlier matched experiment reduced 1027.245 s to 811.894 s at the
+same geometry and input by combining the compact comparator and sharded bank
+reset (1.265×). Its maximum allocator high-water fell from 16,673,082,368 to
+14,638,451,200 bytes. The latest 622.544 s sample used a different depth and
+input, so it does not establish a paired speedup over those runs. The older
+S64 K=236,978,176 result was 385.514 s per warm full layer.
+
+The latest ordinary prefix plus the measured K470M layer projects about
+18 hours 22 minutes for 111 depths, so this capacity profile does not meet the
+11.5-hour planning target. This is an extrapolation from one saturated sample,
+not an executed 111-depth run or a demonstrated Cube555 diameter. The documented
 [Kaggle TPU session limit](https://www.kaggle.com/docs/notebooks) is separately
 nine hours. Execution on actual Kaggle remains unverified. These measurements
 and their exact scopes are recorded in [the port ledger](docs/TPU_PORT_LEDGER.md).
@@ -427,6 +432,9 @@ On the current same-VM comparison, both engines started each measured
 depth from identical frozen K1M parents. The medians through host-ready
 history were 0.716 s for Pallas and 1.651 s for Kaggle, a 2.30× throughput
 ratio. Pallas used the public preparation and ordinary depth executor.
+That comparison used the nonpaged 160-byte frontier with four-byte host
+history and surplus-only balancing. It does not establish a 2× ratio for
+the newer paged 96-byte frontier.
 See [the physical run details](docs/TPU_PORT_LEDGER.md#current-same-frontier-k1m-comparison).
 
 ```bash

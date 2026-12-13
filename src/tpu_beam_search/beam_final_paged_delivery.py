@@ -193,7 +193,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             def prepare():
                 parents = jnp.where(lanes < remote, outgoing[0], jnp.uint32(0))
                 moves = jnp.where(lanes < remote, outgoing[3] >> jnp.uint32(16), jnp.uint32(0))
-                packed = materialize_paged_rows(arena, parents, moves, generators, packed_move_plan=move_plan)
+                packed = materialize_paged_rows(arena, parents, moves, generators,
+                                                packed_move_plan=move_plan, count=remote)
                 return jnp.pad(packed, ((0, 0), (0, 32)))
 
             wire = lax.cond((remote != 0) & ~bad, prepare,

@@ -126,6 +126,45 @@ def test_root_padding_zero_edges_and_duplicate_append_leave_old_bytes_intact():
                                   arena.arena)
 
 
+def test_counted_balance_materialization_matches_dense_with_reordered_pages_and_zero_tail():
+    capacity, width = 384, 257
+    rng, raw, generators, codec = _fixture(capacity)
+    arena = create_paged_frontier(capacity, packed=pack_cube555_frontier(raw, codec))
+    page_order = np.array([2, 0, 1], np.int32)
+    logical = np.arange(capacity, dtype=np.int32)
+    locator = np.argsort(page_order)[logical // 128] * 128 + logical % 128
+    arena = arena._replace(arena=arena.arena[page_order], locator=jnp.asarray(locator, jnp.int32),
+                           page_ids=jnp.asarray([1, 2, 0], jnp.int32))
+    before = jax.tree.map(np.asarray, arena)
+    parents = rng.integers(capacity, size=width, dtype=np.int32)
+    parents[7] = capacity + 9  # Invalid locator lanes remain zero in both paths.
+    moves = rng.integers(30, size=width, dtype=np.int32)
+    plan = prepare_cube555_packed_move_plan(generators)
+    dense = np.asarray(jax.jit(lambda old, p, m, plan: materialize_paged_rows(
+        old, p, m, generators, packed_move_plan=plan))(arena, parents, moves, plan))
+    valid = parents < capacity
+    labelled = raw[parents[valid, None], np.asarray(generators)[moves[valid]]]
+    np.testing.assert_array_equal(dense[valid], pack_cube555_frontier(labelled, codec))
+    assert not dense[~valid].any()
+
+    counted = jax.jit(lambda old, p, m, plan, n: materialize_paged_rows(
+        old, p, m, generators, packed_move_plan=plan, count=n))
+    lowered = counted.lower(arena, parents, moves, plan, jnp.int32(129))
+    # One dynamic loop, rather than a whole-width packed-move intermediate
+    # or Python-unrolled work for every possible tile.
+    assert 'stablehlo.while' in lowered.as_text()
+    compiled = lowered.compile()
+    for count in (0, 128, 129, width):
+        masked_parents = np.where(logical[:width] < count, parents, capacity + 17)
+        masked_moves = np.where(logical[:width] < count, moves, 999)
+        actual = np.asarray(compiled(arena, masked_parents, masked_moves, plan, jnp.int32(count)))
+        assert actual.shape == (width, 96) and actual.dtype == np.uint8
+        np.testing.assert_array_equal(actual[:count], dense[:count])
+        assert not actual[count:].any()
+    for actual, expected in zip(arena, before, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize('packed_moves', [False, True])
 def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packed_moves):
     from jax.experimental.pallas import tpu as pltpu

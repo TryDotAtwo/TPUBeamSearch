@@ -289,7 +289,7 @@ def _device_profile(data, extent, sampled, leading, lookahead):
     }
 
 
-def _apply_metadata(data, metadata, stat_names):
+def _apply_metadata(data, metadata, stat_names, *, detail=False):
     fields = list(_fields(data, metadata))
     strings = {tag: _text(data, value) for tag, value in fields if tag in (2, 4)}
     instruction = strings.get(2, '')
@@ -307,7 +307,11 @@ def _apply_metadata(data, metadata, stat_names):
     shapes = set(_RESULT_SHAPE.findall(instruction.partition(' = ')[2]))
     if stats.get('shape_with_layout'):
         shapes.add(stats['shape_with_layout'])
-    return name, call, scopes, shapes
+    result = name, call, scopes, shapes
+    if detail:
+        return (*result, {'hlo_name': instruction.partition(' = ')[0] or None,
+                          'exact_tf_op': stats.get('tf_op') or None})
+    return result
 
 
 def _apply_observed(events):
@@ -318,9 +322,9 @@ def _apply_observed(events):
             'clipped_union_seconds': _seconds(_union(spans))}
 
 
-def _device_apply_profile(data, extent):
+def _device_apply_profile(data, extent, *, detail=False):
     lines, entries, stat_names = _plane_timelines(data, extent)
-    metadata = {metadata_id: _apply_metadata(data, entry, stat_names)
+    metadata = {metadata_id: _apply_metadata(data, entry, stat_names, detail=detail)
                 for metadata_id, entry in entries.items()}
     names = {metadata_id: values[0] for metadata_id, values in metadata.items()}
     modules = defaultdict(list)
@@ -330,9 +334,10 @@ def _device_apply_profile(data, extent):
     materialize = _union(modules.get('jit_materialize', []))
     ends = [end for _, end in materialize]
     observed, by_op, by_scope = [], defaultdict(list), defaultdict(list)
+    by_metadata = defaultdict(list) if detail else None
     shapes, calls, scope_metadata = defaultdict(set), defaultdict(set), Counter()
-    for _, _, scopes, _ in metadata.values():
-        for scope in scopes:
+    for values in metadata.values():
+        for scope in values[2]:
             scope_metadata[scope] += 1
     for line in lines['XLA Ops']:
         for metadata_id, name, start, end in _events(data, line, names):
@@ -340,9 +345,11 @@ def _device_apply_profile(data, extent):
             if not clipped:
                 continue
             observed.append(clipped)
+            if detail:
+                by_metadata[metadata_id].append(clipped)
             name = _OP_INSTANCE.sub('', name)
             by_op[name].append(clipped)
-            _, call, scopes, op_shapes = metadata[metadata_id]
+            _, call, scopes, op_shapes = metadata[metadata_id][:4]
             shapes[name].update(op_shapes)
             if call:
                 calls[name].add(call)
@@ -358,7 +365,7 @@ def _device_apply_profile(data, extent):
     op_ends = [end for _, end in ops_union]
     windows_with_ops = sum(bool(list(_intersections(start, end, ops_union, op_ends)))
                            for start, end in modules.get('jit_materialize', []))
-    return {
+    result = {
         'xla_module_timeline_count': len(lines['XLA Modules']),
         'xla_modules': module_rows,
         'xla_module_union_seconds': _seconds(_union(span for spans in modules.values() for span in spans))
@@ -382,6 +389,22 @@ def _device_apply_profile(data, extent):
             -row['clipped_union_seconds'], row['name']))[:8],
         'inner_event_coverage_verified': None,
     }
+    if detail:
+        raw_rows, by_path = [], defaultdict(list)
+        for metadata_id, events in by_metadata.items():
+            name, _, _, op_shapes, raw = metadata[metadata_id]
+            category = _OP_INSTANCE.sub('', name)
+            raw_rows.append(dict(metadata_id=metadata_id, display_name=name, op_category=category,
+                                 **raw, observed_shape_metadata=sorted(op_shapes) or None,
+                                 **_apply_observed(events)))
+            by_path[category, raw['exact_tf_op']].extend(events)
+        result['raw_device_ops'] = sorted(raw_rows, key=lambda row: (
+            -row['clipped_event_sum_seconds'], row['metadata_id']))
+        result['device_ops_by_exact_tf_op'] = sorted(
+            [dict(op_category=category, exact_tf_op=path, **_apply_observed(events))
+             for (category, path), events in by_path.items()],
+            key=lambda row: (-row['clipped_event_sum_seconds'], row['op_category'], row['exact_tf_op'] or ''))
+    return result
 
 
 def summarize_paged_apply_xplane(path, *, expected_ranks):

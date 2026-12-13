@@ -145,13 +145,52 @@ def _permute_packed_words(rows, moves, generators):
     return _bytes_to_words(permute_cube555_frontier(_words_to_bytes(rows), sources))
 
 
-def materialize_paged_rows(frontier, parents, moves, generators, *, packed_move_plan=None):
-    """Make only the requested balance chunk from the still-readable old arena."""
+def materialize_paged_rows(frontier, parents, moves, generators, *, packed_move_plan=None,
+                            count=None):
+    """Make a balance chunk from the still-readable old arena.
+
+    An explicit live prefix bounds packed-move work to 128-row tiles and
+    leaves the fixed-width output tail zero. Uncounted callers retain the
+    dense reference path.
+    """
+    if packed_move_plan is not None and count is not None:
+        parents, moves = jnp.asarray(parents), jnp.asarray(moves)
+        if (parents.ndim != 1 or moves.shape != parents.shape
+                or not jnp.issubdtype(parents.dtype, jnp.integer)
+                or not jnp.issubdtype(moves.dtype, jnp.integer)):
+            raise ValueError('packed balance requests need same-width integer parent and move vectors')
+        width = parents.shape[0]
+        if not width:
+            return jnp.zeros((0, PACKED_BYTES), jnp.uint8)
+        live_count = jnp.clip(_scalar(count), 0, width)
+        tile_rows = 128
+        output_rows = (width + tile_rows - 1) // tile_rows * tile_rows
+        lanes = jnp.arange(tile_rows, dtype=jnp.int32)
+
+        def materialize_tile(tile, output):
+            indices = tile * tile_rows + lanes
+            live = indices < live_count
+            # Absolute masked gathers avoid shifting the last partial tile
+            # back into an earlier request interval.
+            tile_parents = jnp.where(live, jnp.take(parents, indices, mode='clip'), 0)
+            tile_moves = jnp.where(live, jnp.take(moves, indices, mode='clip'), 0)
+            rows = _gather_words(frontier, tile_parents)
+            children = apply_cube555_packed_moves(rows, tile_moves, packed_move_plan)
+            children = jnp.where(live[:, None], children, jnp.uint32(0))
+            return lax.dynamic_update_slice(output, children, (tile * tile_rows, 0))
+
+        children = lax.fori_loop(0, (live_count + tile_rows - 1) // tile_rows,
+            materialize_tile, jnp.zeros((output_rows, PACKED_WORDS), jnp.uint32))
+        return _words_to_bytes(children[:width])
+
     rows = _gather_words(frontier, parents)
     if packed_move_plan is None:
         children = _permute_packed_words(rows, moves, generators)
     else:
         children = apply_cube555_packed_moves(rows, moves, packed_move_plan)
+    if count is not None:
+        children = jnp.where(jnp.arange(children.shape[0])[:, None] < _scalar(count),
+                             children, jnp.uint32(0))
     return _words_to_bytes(children)
 
 

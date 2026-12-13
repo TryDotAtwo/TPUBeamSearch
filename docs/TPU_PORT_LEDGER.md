@@ -11321,3 +11321,30 @@ The report records the profile/cache artifact export as `uploaded` to GCS.
 The run's `cleanup.log` confirms both the TPU VM and queued resource
 **NOT_FOUND at 2026-12-13 15:53:23.611 UTC**. Native CUDA parity and actual
 Kaggle execution remain separate pending results.
+
+## 2026-12-13 — native apply attribution and local counted-materialization patch
+
+The retained 2,775,971,840-byte profile archive was fully restored and checked
+against its existing whole-object CRC32C `FYRPZw==` before atomically exposing
+the 1,709,927,957-byte `.tmp/t512-apply-native/apply.xplane.pb`.
+Results are beside it in `apply.xplane.summary.json` and `apply.rank1-detail.json`.
+All eight native planes contain one observed `jit_materialize` module. This is
+module presence, not complete inner-event coverage: observed spans range from
+8.048–8.243 s on ranks 0/2/5/6/7 to 196.090–196.136 s on ranks 1/3/4.
+Missing balance/surplus events remain unknown, and the 234.205 s host apply/ready
+interval is not fully accounted for by this trace.
+
+On rank 1, observed balance is 189.370 s. Raw HLO/tf_op detail separates
+**82.766 s of outgoing-row preparation**: arena gather 46.205 s, packed-move
+source gather 23.883 s and prefix-end gather 12.678 s across 1,607 calls.
+Request gathering is 1.339 s; history gathering is 1.674 s. Outer pmax 41.841 s
+includes an all-reduce event family of 32.548 s; nested timings are not additive
+and do not establish network bandwidth as the bottleneck.
+
+This selects the existing counted **128-row** packed materialization patch:
+pass the validated remote count, retain the dense reference, and avoid the
+whole-chunk 32,768×58 intermediate. The owner's targeted CPU checks passed
+**3 cases in 28.73 s**, including exact live bytes, zero tails and two-rank
+delivery/history behavior. TPU speed, allocator effect and any net gain or
+regression from the tile loop remain **physically pending**. No additional
+provider action, capture, packaging or QA was performed for this ledger entry.

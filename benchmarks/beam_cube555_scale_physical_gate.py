@@ -700,7 +700,8 @@ def _profile_paged_depth(session, current, state, profile, request_tables, *,
     candidate_call = beam_depth_driver.run_sharded_frontier_depth
     final_call = session.calls.final_depth_call
     boundaries = []
-    device = session.calls.frontier_calls.mesh.devices.flat[0]
+    devices = tuple(session.calls.frontier_calls.mesh.devices.flat)
+    allocator_by_rank = profile.setdefault("allocator_by_rank", {})
     seconds = profile["seconds"]
     profile["phase_scope"] = {
         "final_freeze_and_retire_banks": "freeze dispatch, existing readiness wait, and bank retirement",
@@ -761,10 +762,15 @@ def _profile_paged_depth(session, current, state, profile, request_tables, *,
                                  "host_interval_complete" if ready else "interrupted")
 
     def sample_memory(phase):
-        stats = device.memory_stats() or {}
-        profile["allocator_rank0"][phase] = {
-            name: int(stats[name]) for name in (
+        # Snapshot allocator scalars at the same host boundaries, without
+        # synchronizing execution or resetting the allocator's lifetime peak.
+        for rank, device in enumerate(devices):
+            stats = device.memory_stats() or {}
+            snapshot = {name: int(stats[name]) for name in (
                 "bytes_in_use", "peak_bytes_in_use", "bytes_reservable_limit") if name in stats}
+            allocator_by_rank.setdefault(str(rank), {})[phase] = snapshot
+            if rank == 0:
+                profile["allocator_rank0"][phase] = snapshot
 
     def run_candidates(*args, **kwargs):
         profile["last_entered"] = "candidate_s1_s5"

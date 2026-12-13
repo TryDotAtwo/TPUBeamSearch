@@ -88,8 +88,13 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(tmp_path, mo
         advance('synchronous history publication', 7)
         return published
 
-    device = SimpleNamespace(memory_stats=lambda: {'bytes_in_use': 100})
-    mesh = SimpleNamespace(devices=np.asarray([device]))
+    rank0_stats = {'bytes_in_use': 100, 'peak_bytes_in_use': 13600008192}
+    rank1_stats = {'bytes_in_use': 200, 'peak_bytes_in_use': 14638934528,
+                   'bytes_reservable_limit': 16 << 30}
+    mesh = SimpleNamespace(devices=np.asarray([
+        SimpleNamespace(memory_stats=lambda: rank0_stats),
+        SimpleNamespace(memory_stats=lambda: rank1_stats),
+    ]))
     final = FinalCall()
     calls = Calls(SimpleNamespace(mesh=mesh), final)
 
@@ -148,6 +153,13 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(tmp_path, mo
     assert session.calls is calls
     assert beam_paged_publication.publish_paged_depth is publish_history
     assert tables == {'full': full, 'apply': balance}
+    memory = profile['allocator_by_rank']
+    assert set(memory) == {'0', '1'}
+    assert memory['0'] == profile['allocator_rank0']
+    assert set(memory['0']) == set(memory['1'])
+    assert 'final_materialize_and_ready' in memory['1']
+    assert all(snapshot == rank0_stats for snapshot in memory['0'].values())
+    assert all(snapshot == rank1_stats for snapshot in memory['1'].values())
     if trace is not None:
         assert trace['requested'] and trace['entered']
         assert trace['complete'] == trace['ready_boundary_reached'] == (trace_mode == 'complete')
@@ -326,7 +338,7 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
                             + field(2, first * 10**9) + field(3, (last - first) * 10**9))
         return field(3, result)
 
-    def plane(name):
+    def plane(name, *, detail=False):
         modules = [(names[4], 0, 10), (names[4], 20, 30), (names[4], 31, 40)]
         modules += [(operation, first, last) for operation, first, last in
                     zip(names[:4], [10, 12, 14, 16], [12, 14, 16, 18], strict=True)]
@@ -347,6 +359,8 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
         result = field(2, name) + timeline('XLA Modules', modules) + timeline('XLA Ops', ops)
         for metadata_id, name in enumerate(names, 1):
             instruction, display, stats = op_metadata.get(name, (name, name, {}))
+            if detail and name == 'apply-balance':
+                display = 'apply_fusion.91'
             metadata = field(2, instruction) + field(4, display)
             for key, value in stats.items():
                 metadata += field(5, field(1, stat_names.index(key) + 1) + field(5, value))
@@ -447,6 +461,20 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
     assert missing['device_ranks'][0]['materialize']['union_seconds'] is None
     assert missing['device_ranks'][0]['observed_materialize_ops']['clipped_union_seconds'] is None
     assert summarize_paged_apply_xplane(truncated, expected_ranks=2)['overall_coverage_verified'] is None
+
+    from benchmarks.beam_candidate_xplane_summary import _device_apply_profile, _fields
+
+    wire = plane('/device:TPU:1', detail=True)
+    extent = next(value for tag, value in _fields(wire, (0, len(wire))) if tag == 1)
+    detail = _device_apply_profile(wire, extent, detail=True)
+    raw = [row for row in detail['raw_device_ops'] if row['op_category'] == 'apply_fusion']
+    assert {row['hlo_name'] for row in raw} == {'fusion.90', 'fusion.91'}
+    assert len({row['metadata_id'] for row in raw}) == 2
+    assert raw[0]['exact_tf_op'].endswith('/paged_final_balance_exchange/while/body:')
+    paths = [row for row in detail['device_ops_by_exact_tf_op'] if row['op_category'] == 'apply_fusion']
+    assert [(row['clipped_event_sum_seconds'], row['clipped_union_seconds']) for row in paths] == [
+        (0.013, 0.007), (0.011, 0.009)]
+    assert len({row['exact_tf_op'] for row in paths}) == 2
 
 
 @pytest.mark.parametrize("mode, status, widths, selected", [
