@@ -27,6 +27,9 @@ _OP_PHASES = {
                      'beam_collector_partition_scatter'),
 }
 _OP_STATS = frozenset(('tf_op', 'source', 'source_stack', 'hlo_category', 'shape_with_layout'))
+_PAGED_APPLY_SCOPES = ('paged_final_deficit_locals', 'paged_final_balance_exchange',
+                       'paged_final_surplus_locals')
+_RESULT_SHAPE = re.compile(r'\b[a-z][a-z0-9]*\[[^\]]*\](?:\{[^}]*\})?')
 
 
 def _varint(data, position, stop):
@@ -187,7 +190,7 @@ def _selected_modules(modules, sampled, leading, lookahead):
     return [span for stage in producers for span in stage], consumers
 
 
-def _device_profile(data, extent, sampled, leading, lookahead):
+def _plane_timelines(data, extent):
     lines, entries, stat_names = defaultdict(list), {}, {}
     for field, value in _fields(data, extent):
         if field == 3:
@@ -202,6 +205,11 @@ def _device_profile(data, extent, sampled, leading, lookahead):
                 else:
                     stat_names[entry[1]] = next((_text(data, part) for tag, part in _fields(
                         data, entry[2]) if tag == 2), '')
+    return lines, entries, stat_names
+
+
+def _device_profile(data, extent, sampled, leading, lookahead):
+    lines, entries, stat_names = _plane_timelines(data, extent)
     if len(lines['XLA Modules']) != 1 or not lines['XLA Ops']:
         raise ValueError('missing or ambiguous XLA Modules/Ops device timelines')
     names, phases = {}, {}
@@ -278,6 +286,151 @@ def _device_profile(data, extent, sampled, leading, lookahead):
         ],
         'top_device_ops': [{'name': name, 'count': hits[name], 'clipped_event_sum_seconds': ps / 1e12}
                            for name, ps in operation_time.most_common(8)],
+    }
+
+
+def _apply_metadata(data, metadata, stat_names):
+    fields = list(_fields(data, metadata))
+    strings = {tag: _text(data, value) for tag, value in fields if tag in (2, 4)}
+    instruction = strings.get(2, '')
+    name = strings.get(4) or instruction
+    stats = {}
+    for tag, part in fields:
+        if tag != 5:
+            continue
+        stat = dict(_fields(data, part))
+        key = stat_names.get(stat.get(1))
+        if key in ('tf_op', 'shape_with_layout'):
+            stats[key] = _text(data, stat[5]) if 5 in stat else stat_names.get(stat.get(7), '')
+    call = stats.get('tf_op', '').rstrip(':')
+    scopes = [scope for scope in _PAGED_APPLY_SCOPES if scope in call.split('/')]
+    shapes = set(_RESULT_SHAPE.findall(instruction.partition(' = ')[2]))
+    if stats.get('shape_with_layout'):
+        shapes.add(stats['shape_with_layout'])
+    return name, call, scopes, shapes
+
+
+def _apply_observed(events):
+    if not events:
+        return {'event_count': 0, 'clipped_event_sum_seconds': None, 'clipped_union_seconds': None}
+    spans = [span for event in events for span in event]
+    return {'event_count': len(events), 'clipped_event_sum_seconds': _seconds(spans),
+            'clipped_union_seconds': _seconds(_union(spans))}
+
+
+def _device_apply_profile(data, extent):
+    lines, entries, stat_names = _plane_timelines(data, extent)
+    metadata = {metadata_id: _apply_metadata(data, entry, stat_names)
+                for metadata_id, entry in entries.items()}
+    names = {metadata_id: values[0] for metadata_id, values in metadata.items()}
+    modules = defaultdict(list)
+    for line in lines['XLA Modules']:
+        for _, name, start, end in _events(data, line, names):
+            modules[name.split('(', 1)[0].strip()].append((start, end))
+    materialize = _union(modules.get('jit_materialize', []))
+    ends = [end for _, end in materialize]
+    observed, by_op, by_scope = [], defaultdict(list), defaultdict(list)
+    shapes, calls, scope_metadata = defaultdict(set), defaultdict(set), Counter()
+    for _, _, scopes, _ in metadata.values():
+        for scope in scopes:
+            scope_metadata[scope] += 1
+    for line in lines['XLA Ops']:
+        for metadata_id, name, start, end in _events(data, line, names):
+            clipped = list(_intersections(start, end, materialize, ends))
+            if not clipped:
+                continue
+            observed.append(clipped)
+            name = _OP_INSTANCE.sub('', name)
+            by_op[name].append(clipped)
+            _, call, scopes, op_shapes = metadata[metadata_id]
+            shapes[name].update(op_shapes)
+            if call:
+                calls[name].add(call)
+            for scope in scopes:
+                by_scope[scope].append(clipped)
+    operations = [dict(name=name, **_apply_observed(events),
+                       observed_shape_metadata=sorted(shapes[name]) or None,
+                       observed_tf_op_paths=sorted(calls[name]) or None)
+                  for name, events in by_op.items()]
+    module_rows = [{'name': name, 'event_count': len(spans), 'union_seconds': _seconds(_union(spans))}
+                   for name, spans in sorted(modules.items())]
+    ops_union = _union(span for event in observed for span in event)
+    op_ends = [end for _, end in ops_union]
+    windows_with_ops = sum(bool(list(_intersections(start, end, ops_union, op_ends)))
+                           for start, end in modules.get('jit_materialize', []))
+    return {
+        'xla_module_timeline_count': len(lines['XLA Modules']),
+        'xla_modules': module_rows,
+        'xla_module_union_seconds': _seconds(_union(span for spans in modules.values() for span in spans))
+                                    if modules else None,
+        'materialize': {
+            'event_count': len(modules.get('jit_materialize', [])),
+            'union_seconds': _seconds(materialize) if materialize else None,
+            'span_seconds': (materialize[-1][1] - materialize[0][0]) / 1e12 if materialize else None,
+            'module_windows_with_observed_ops': windows_with_ops,
+        },
+        'xla_ops_timeline_count': len(lines['XLA Ops']),
+        'observed_materialize_ops': _apply_observed(observed),
+        'recognized_scopes': {
+            scope: dict(status='observed' if by_scope[scope] else 'not_observed',
+                        metadata_entry_count=scope_metadata[scope], **_apply_observed(by_scope[scope]))
+            for scope in _PAGED_APPLY_SCOPES
+        },
+        'top_device_ops_by_clipped_sum': sorted(operations, key=lambda row: (
+            -row['clipped_event_sum_seconds'], row['name']))[:8],
+        'top_device_ops_by_clipped_union': sorted(operations, key=lambda row: (
+            -row['clipped_union_seconds'], row['name']))[:8],
+        'inner_event_coverage_verified': None,
+    }
+
+
+def summarize_paged_apply_xplane(path, *, expected_ranks):
+    """Attribute observed paged apply operations, without asserting inner trace completeness."""
+    if not isinstance(expected_ranks, int) or isinstance(expected_ranks, bool) or expected_ranks <= 0:
+        raise ValueError('expected_ranks must be a positive integer')
+    path = Path(path)
+    rows, errors, seen = {}, {}, set()
+    with path.open('rb') as stream:
+        size = stream.seek(0, 2)
+        try:
+            with mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+                for field, plane in _fields(data, (0, size)):
+                    if field != 1:
+                        continue
+                    name = next((_text(data, extent) for tag, extent in _fields(data, plane) if tag == 2), '')
+                    match = _TPU.fullmatch(name)
+                    if not match:
+                        continue
+                    rank = int(match[1])
+                    if rank in seen:
+                        errors[name] = 'duplicate TPU plane'
+                        continue
+                    seen.add(rank)
+                    try:
+                        rows[rank] = _device_apply_profile(data, plane)
+                    except (TypeError, ValueError) as error:
+                        errors[name] = str(error)
+        except (OSError, TypeError, ValueError) as error:
+            errors['input'] = str(error)
+    expected = set(range(expected_ranks))
+    if seen != expected:
+        errors['ranks'] = f'expected {sorted(expected)}, found {sorted(seen)}'
+    return {
+        'trace': path.name, 'trace_bytes': size, 'expected_ranks': expected_ranks,
+        'observed_native_ranks': sorted(seen),
+        'native_rank_coverage_verified': not errors and seen == expected,
+        'materialize_module_coverage_verified': not errors and set(rows) == expected and all(
+            row['xla_module_timeline_count'] == 1 and row['materialize']['event_count'] > 0
+            for row in rows.values()),
+        'inner_event_coverage_verified': None,
+        'overall_coverage_verified': None,
+        'device_ranks': rows, 'coverage_errors': errors,
+        'scope': ('Attribution only for observed native TPU jit_materialize modules. Module span includes gaps; '
+                  'module unions may include waits. XLA Ops events are clipped to module intervals; event sums '
+                  'may overlap and unions are not additive across names or scopes. Missing or empty scope '
+                  'events and missing shape metadata are unknown, not zero cost. Expected inner phase/event '
+                  'counts are unavailable, so inner/overall completeness and search acceptance are not verified. '
+                  'Host events are excluded; decoded timeline intervals use picoseconds.'),
     }
 
 

@@ -11240,3 +11240,84 @@ earlier owner host-checker failure, subsequently resolved from its capture
 as recorded above. Birth was not executed. At 14:25:57 UTC the controller
 confirmed both this TPU VM and its queued resource NOT_FOUND. Existing
 accepted notebook kits were retained separately.
+
+## 2026-12-13 — two-rank fixed-key birth publication accepted
+
+The next bounded eight-v5e lease ran the same frozen fixture on two physical
+chips with ordinary birth placement. All nine S2 epochs were checked:
+eight `[7680, 7680]` rings followed by `[30, 0]`. All four reusable slots were
+Free at drain, with `next_epoch=9`; the accepted publication counts were
+`[2049, 2048]`.
+
+The existing host comparator accepted **4,097/4,097 ordered state bytes,
+parent64 and packed routes**, with all 4,097 one-transition byte replays.
+Both ranks used cutoff 1,181: 4,096 records below it and one selected from
+four equal keys. The birth-to-target matrix was `[[2049, 44], [0, 2004]]`:
+only 44 surplus states crossed ranks. This is a count of moved states,
+not a measurement of wire bytes.
+
+Fixture: `22948d60f12add97bad9ac24ee95d9ac43c6548c31e7a544972f762233079748`.
+Frozen physical source:
+`0264b2ad6f82f9c16820226a9d10c325ce5a0c39a2a06176aa2d443bdbc6a696`.
+Receipt and publication:
+`.tmp/v5e8-working-max-20261213/t512-final-apply-profile/results-birth/tpu-birth/{report.json,publication.npz}`.
+The accepted comparator JSON is the final line of
+`results-birth/tpu-birth.log` in the same run directory. The receipt is
+`complete/full_publication_captured` on JAX 0.10.2.
+
+This closes the physical two-rank birth-placement boundary. The matched
+native CUDA result remains pending; this is neither native-GPU parity nor
+a trained-scorer speed result. The separate local planner ranking change
+and its nine arithmetic test passes are separate from this frozen source.
+
+## 2026-12-13 — optional external owned-consumer AOT, CPU only
+
+`beam_owned_aot.owned_consumer_aot_cache(directory, execution_profile, write=False)`
+optionally loads a trusted serialized executable for the external
+`consumer_block.owned_call`; `write=True` exports it on its first ordinary
+invocation. The default JIT and the inner transformable consumer are unchanged.
+The explicit profile must bind complete static semantics, source/runtime,
+topology and flags; argument PyTree/aval/sharding mismatches fail before
+execution/donation. Execution failures are not retried through JIT.
+
+The existing `tests/test_beam_frontier_scheduler.py::test_owned_consumer_window_aliases_only_banks_and_histograms`
+passed in **8.15 s** on CPU JAX/jaxlib 0.10.1. A fresh process loaded without
+original consumer trace/lower and preserved exact output/PyTree/sharding and
+bank donation; mismatches and execution-failure propagation were checked.
+This addresses the startup boundary where the accepted 98/98 backend-cache
+hits still incurred 135.033 s tracing and 44.410 s lowering for `call_owned`.
+Actual TPU/Pallas serialization and loading on 0.10.2 remain pending: this is
+neither confirmed TPU speed nor an accepted AOT-enabled Kaggle notebook.
+
+## 2026-12-13 — K470M full-depth apply-profile acceptance
+
+The frozen `0264b2ad6f82f9c16820226a9d10c325ce5a0c39a2a06176aa2d443bdbc6a696`
+source passed ordinary depth 9 on eight v5e: **470,253,568 input and output
+states in 622.543946413 seconds**, with history ready, no observed backend
+compiles and all 32 pool slots Free. Geometry remained S64/B1,048,576/P256,
+window 16, peer batch 4, chunk 4096 and one packed96 arena. The nine-link
+rank-0 sample replay exactly matched the frontier bytes; it was neither a
+goal hit, an exhaustive audit nor a cross-rank backpointer sample. This
+remains the largest verified width, not an established hardware maximum.
+The later local AOT and automatic-geometry changes are outside this source.
+
+Profiled depth 8 took 935.010 seconds, including **254.027 seconds of profiler
+export**, so it is not a warm-speed sample. Existing host-boundary scopes
+reported candidate work 374.123 s, apply/readiness 234.205 s, stage 23.745 s
+and history publication 24.897 s. Inner device attribution and per-rank trace
+coverage remain pending. The maximum allocator high-water was 14,638,934,528
+bytes; this is not a hardware HBM traffic counter. Setup took 12.683 s and
+the first depth 657.397 s; observed backend compilation over the run totalled
+441.894 s, without attributing all cold latency to compilation.
+
+Retained file history already uses **5 bytes/state**, while device/wire
+history remains 12 bytes/state. From one untraced full-layer sample, the
+recorded 111-depth scenario projects 66,127.64 s (18 h 22 min) and
+248.176 GB of retained history payload. It misses 11.5 hours; 111 is a
+scenario horizon, not a proven Cube555 diameter or a measured Kaggle limit.
+
+Receipt: `.tmp/v5e8-working-max-20261213/t512-final-apply-profile/results-gcs/scale/beam_cube555_scale_physical_gate.json`.
+The report records the profile/cache artifact export as `uploaded` to GCS.
+The run's `cleanup.log` confirms both the TPU VM and queued resource
+**NOT_FOUND at 2026-12-13 15:53:23.611 UTC**. Native CUDA parity and actual
+Kaggle execution remain separate pending results.

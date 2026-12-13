@@ -21,8 +21,11 @@ from tpu_beam_search.beam_history import HistoryEntry, RankHistoryStore
 from tpu_beam_search.beam_solution import replay_move_sequence
 
 
-@pytest.mark.parametrize('split', [True, False])
-def test_scale_paged_profile_preserves_final_path_and_times_history(monkeypatch, split):
+@pytest.mark.parametrize(('split', 'trace_mode'), [
+    (True, 'off'), (False, 'off'), (True, 'complete'), (True, 'exception'),
+])
+def test_scale_paged_profile_preserves_final_path_and_times_history(tmp_path, monkeypatch, split, trace_mode):
+    import jax
     from benchmarks import beam_cube555_scale_physical_gate as scale
     from tpu_beam_search import beam_depth_driver, beam_paged_publication
 
@@ -32,6 +35,8 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(monkeypatch,
 
     clock = 0
     observed = []
+    compile_events = [99]
+    trace_directory = tmp_path / 'paged-final-xplane' / 'depth-08'
     full, balance = object(), object()
     prepared = (None, full, None, None, None, balance)
     published = object()
@@ -73,6 +78,9 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(monkeypatch,
         def apply_paged(self, plan):
             assert plan == 'plan'
             advance('materialize', 3)
+            compile_events.append(0.5)
+            if trace_mode == 'exception':
+                raise RuntimeError('apply failed')
             return 'device history'
 
     def publish_history(history):
@@ -110,11 +118,48 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(monkeypatch,
     monkeypatch.setattr(beam_paged_publication, 'publish_paged_depth', publish_history)
     monkeypatch.setattr(scale, 'perf_counter', lambda: clock)
 
+    def start_trace(directory, *, profiler_options):
+        assert trace_mode != 'off', 'default path must not initialize a profiler'
+        assert Path(directory) == trace_directory and profiler_options.python_tracer_level == 0
+        assert observed[-1] == 'driver waits on plan'
+        advance('trace start', 2)
+
+    def stop_trace():
+        assert trace_mode != 'off', 'default path must not stop a profiler'
+        # Completion is the driver's existing wait, not apply's asynchronous return.
+        assert observed[-1] == ('materialize' if trace_mode == 'exception'
+                                else 'driver waits on apply outputs')
+        advance('trace stop', 4)
+        (trace_directory / 'device.xplane.pb').write_bytes(b'native profile')
+
+    monkeypatch.setattr(jax.profiler, 'ProfileOptions', SimpleNamespace)
+    monkeypatch.setattr(jax.profiler, 'start_trace', start_trace)
+    monkeypatch.setattr(jax.profiler, 'stop_trace', stop_trace)
     profile, tables = {'seconds': {}, 'allocator_rank0': {}}, {}
-    assert scale._profile_paged_depth(session, 'frontier', 'resident banks', profile, tables) is published
+    trace = None if trace_mode == 'off' else {'directory': str(trace_directory)}
+    if trace_mode == 'exception':
+        with pytest.raises(RuntimeError, match='apply failed'):
+            scale._profile_paged_depth(session, 'frontier', 'resident banks', profile, tables,
+                                       final_trace=trace, compile_events=compile_events)
+    else:
+        assert scale._profile_paged_depth(
+            session, 'frontier', 'resident banks', profile, tables,
+            final_trace=trace, compile_events=compile_events) is published
     assert session.calls is calls
     assert beam_paged_publication.publish_paged_depth is publish_history
     assert tables == {'full': full, 'apply': balance}
+    if trace is not None:
+        assert trace['requested'] and trace['entered']
+        assert trace['complete'] == trace['ready_boundary_reached'] == (trace_mode == 'complete')
+        assert not trace['device_coverage_verified'] and not trace['inserted_waits']
+        assert trace['sampled_backend_compile_seconds'] == [0.5]
+        assert trace['timing_class'] == 'cold'
+        assert trace['native_xplanes'] == [str(trace_directory / 'device.xplane.pb')]
+    if trace_mode == 'exception':
+        assert trace['status'] == 'interrupted'
+        assert observed[-2:] == ['materialize', 'trace stop']
+        assert profile['seconds']['final_materialize_and_ready'] == 3
+        return
     expected = {'candidate_s1_s5': 11, 'final_birth_plan': 6, 'final_materialize_and_ready': 12,
                 'final_publish_history': 7, 'driver_tail': 1}
     if split:
@@ -123,6 +168,9 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(monkeypatch,
     else:
         assert observed[1] == 'legacy prepare'
         expected.update(final_selection_and_routing=6)
+    if trace_mode == 'complete':
+        assert trace['status'] == 'host_interval_complete'
+        expected.update(final_xplane_start=2, final_xplane_export=4)
     assert profile['seconds'] == expected
 
 
@@ -143,6 +191,7 @@ def test_scale_cli_exports_terminal_artifacts(tmp_path, monkeypatch, capsys, mod
     monkeypatch.setattr(scale, "perf_counter", lambda: clock[0])
 
     def search(args, report, target, started):
+        assert args.paged_final_trace == (mode == 'unset')
         report["stage"] = "full_layer"
         profile = output / "candidate-xplane" / "sample"
         profile.mkdir(parents=True)
@@ -189,6 +238,17 @@ def test_scale_cli_exports_terminal_artifacts(tmp_path, monkeypatch, capsys, mod
             "--deadline-seconds", "20"]
     if mode != "unset":
         argv += ["--artifact-gcs-prefix", "gs://existing-bucket/scale"]
+    else:
+        with pytest.raises(SystemExit) as missing_profile:
+            scale.main(argv + ["--paged-final-trace"])
+        assert missing_profile.value.code == 2
+        assert "--paged-final-trace requires --profile-paged-phases" in capsys.readouterr().err
+        argv += ["--reuse-frontier", "--profile-paged-phases", "--paged-final-trace"]
+        with pytest.raises(SystemExit) as concurrent_profiler:
+            scale.main(argv + ["--candidate-trace-windows", "16"])
+        assert concurrent_profiler.value.code == 2
+        assert "cannot run with --candidate-trace-windows" in capsys.readouterr().err
+        assert not output.exists(), 'invalid trace configuration must fail before runtime setup'
     assert scale.main(argv) == (1 if mode == "numeric_failure" else 0)
     report = json.loads((output / scale._SCALE_REPORT).read_text())
     assert report["wall_seconds"] == 7.0
@@ -239,6 +299,15 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
         'wire-fusion': ('fusion.47 = u32[8,8192] fusion(...)', 'fusion.47', {
             'tf_op': f'{wire_call}/gather:'}),
         'response.1': ('response.1', 'response.1', {'tf_op': f'{wire_call}_preview/gather:'}),
+        'apply-deficit': ('fusion.90 = u32[96,128] fusion(...)', 'apply_fusion.90', {
+            'tf_op': 'jit(materialize)/shard_map/paged_final_deficit_locals/gather:'}),
+        'apply-balance': ('fusion.91 = fusion(...)', 'apply_balance.91', {
+            'tf_op': 'jit(materialize)/shard_map/paged_final_balance_exchange/while/body:',
+            'shape_with_layout': 'u32[128,32]{1,0}'}),
+        'apply-surplus-empty': ('fusion.92 = u32[96,128] fusion(...)', 'apply_surplus.92', {
+            'tf_op': 'jit(materialize)/shard_map/paged_final_surplus_locals/gather:'}),
+        'apply-preview': ('fusion.93', 'apply_preview.93', {
+            'tf_op': 'jit(materialize)/shard_map/paged_final_deficit_locals_preview/gather:'}),
     }
     ici = 'beam_stream3_variable_count_exchange.3'
     validate = 'beam_collector_validate_shard_spans.2'
@@ -248,7 +317,7 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
     names = ('jit_gather_window_local', 'jit_prefix_local', 'jit_head_local',
              'jit_assemble_window_local', 'jit_call_owned', 'gather.1',
              'sort.1', 'sort.2', 'outside-capture', *op_metadata,
-             ici, validate, scatter, merge, writeback)
+             ici, validate, scatter, merge, writeback, 'jit_materialize', 'apply-no-metadata')
 
     def timeline(name, events):
         result = field(2, name) + field(3, 100)
@@ -264,13 +333,17 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
         modules += [(operation, first, last) for operation, first, last in
                     zip(names[:4], [22, 24, 26, 28], [24, 26, 28, 31], strict=True)]
         modules.append((names[0], 40, 42))
+        modules += [('jit_materialize', 50, 60), ('jit_materialize', 65, 75)]
         ops = [('gather.1', 10, 18), ('sort.1', 20, 30), ('sort.2', 22, 27),
                ('response.1', 31, 40), ('outside-capture', 1, 8), ('outside-capture', 40, 42),
                ('ordinary-s4', 20, 30), ('bitonic-7', 21, 24), ('bitonic-9', 23, 26),
                ('bitonic-9', 1, 8), ('unknown-bitonic', 32, 33),
                ('wire-fusion', 16, 22), ('wire-fusion', 21, 24),
                (ici, 33, 36), (validate, 34, 36), (scatter, 35, 37),
-               (merge, 37, 39), (writeback, 39, 40)]
+               (merge, 37, 39), (writeback, 39, 40),
+               ('apply-deficit', 48, 56), ('apply-deficit', 54, 59),
+               ('apply-balance', 58, 70), ('apply-balance', 58, 69),
+               ('apply-preview', 66, 67), ('apply-no-metadata', 73, 79)]
         result = field(2, name) + timeline('XLA Modules', modules) + timeline('XLA Ops', ops)
         for metadata_id, name in enumerate(names, 1):
             instruction, display, stats = op_metadata.get(name, (name, name, {}))
@@ -338,6 +411,42 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
     assert partial['device_coverage_verified'] is False
     assert set(partial['coverage_errors']) == {'/device:TPU:0', 'ranks'}
     assert truncated.read_bytes() == host[:-1]
+
+    # Reuse the same native wire fixture: apply attribution clips across two
+    # module intervals, and module presence must not certify inner completeness.
+    from benchmarks.beam_candidate_xplane_summary import summarize_paged_apply_xplane
+
+    apply = summarize_paged_apply_xplane(complete, expected_ranks=2)
+    assert apply['native_rank_coverage_verified'] is True
+    assert apply['materialize_module_coverage_verified'] is True
+    assert apply['inner_event_coverage_verified'] is None
+    assert apply['overall_coverage_verified'] is None
+    for rank in apply['device_ranks'].values():
+        assert rank['materialize'] == {'event_count': 2, 'union_seconds': 0.020,
+                                       'span_seconds': 0.025, 'module_windows_with_observed_ops': 2}
+        assert rank['observed_materialize_ops'] == {'event_count': 6,
+            'clipped_event_sum_seconds': 0.027, 'clipped_union_seconds': 0.017}
+        deficit = rank['recognized_scopes']['paged_final_deficit_locals']
+        assert deficit == {'status': 'observed', 'metadata_entry_count': 1, 'event_count': 2,
+                           'clipped_event_sum_seconds': 0.011, 'clipped_union_seconds': 0.009}
+        balance = rank['recognized_scopes']['paged_final_balance_exchange']
+        assert balance['event_count'] == 2 and balance['clipped_union_seconds'] == 0.007
+        surplus = rank['recognized_scopes']['paged_final_surplus_locals']
+        assert surplus == {'status': 'not_observed', 'metadata_entry_count': 1, 'event_count': 0,
+                           'clipped_event_sum_seconds': None, 'clipped_union_seconds': None}
+        top = rank['top_device_ops_by_clipped_sum']
+        assert top[0]['name'] == 'apply_balance' and top[0]['event_count'] == 2
+        assert top[0]['observed_shape_metadata'] == ['u32[128,32]{1,0}']
+        assert top[1]['observed_shape_metadata'] == ['u32[96,128]']
+        assert next(row for row in top if row['name'] == 'apply-no-metadata')['observed_shape_metadata'] is None
+        assert rank['top_device_ops_by_clipped_union'][0]['name'] == 'apply_fusion'
+        assert rank['top_device_ops_by_clipped_union'][0]['clipped_union_seconds'] == 0.009
+    missing = summarize_paged_apply_xplane(metadata_only, expected_ranks=2)
+    assert missing['native_rank_coverage_verified'] is False
+    assert missing['materialize_module_coverage_verified'] is False
+    assert missing['device_ranks'][0]['materialize']['union_seconds'] is None
+    assert missing['device_ranks'][0]['observed_materialize_ops']['clipped_union_seconds'] is None
+    assert summarize_paged_apply_xplane(truncated, expected_ranks=2)['overall_coverage_verified'] is None
 
 
 @pytest.mark.parametrize("mode, status, widths, selected", [

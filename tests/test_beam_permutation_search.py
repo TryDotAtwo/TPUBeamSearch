@@ -122,10 +122,11 @@ def test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary():
 
 
 @pytest.mark.parametrize('width, shards, bank, parents', [
-    (24_000_000, 8, 524288, 256),
-    (32_000_000, 16, 524288, 256),
-    (100_000_000, 32, 524288, 256),
-    (130_000_000, 64, 524288, 448),
+    (24_000_000, 4, 1048576, 256),
+    (32_000_000, 4, 1048576, 128),
+    (100_000_000, 16, 1048576, 256),
+    (130_000_000, 16, 1048576, 128),
+    (236_978_176, 32, 1048576, 256),
 ])
 def test_bulk_geometry_compares_larger_banks_with_more_shards(width, shards, bank, parents):
     options = dict(rank_count=8, beam_width=width, move_count=30, state_width=160)
@@ -141,17 +142,21 @@ def test_bulk_geometry_compares_larger_banks_with_more_shards(width, shards, ban
         plan_permutation_search_geometry(
             **options, shard_count=shards, parents_per_slot=parents,
             hbm_budget_bytes=plan.known_device_bytes_per_rank - 1)
-    if shards == 64:
-        deeper = plan_permutation_search_geometry(**options, shard_count=32, hbm_budget_bytes=16 << 30)
-        assert deeper.bank_capacity == 2 * bank
-        assert deeper.parents_per_slot == parents
+    if width == 236_978_176:
+        # The previous tier priority chose S64/B524k despite greater estimated
+        # work. Keep that valid manual geometry while allowing S32/B1M to win.
+        manual = plan_permutation_search_geometry(
+            **options, shard_count=64, parents_per_slot=256, hbm_budget_bytes=16 << 30)
+        assert (manual.shard_count, manual.bank_capacity, manual.parents_per_slot) == (64, 524288, 256)
+        assert manual.resident_reserve + manual.max_live_candidates + manual.receive_capacity == 524288
+        assert manual.known_device_bytes_per_rank - plan.known_device_bytes_per_rank == 65536
 
 
-def test_bulk_geometry_compares_deeper_banks_when_64_preferred_banks_are_full():
+def test_bulk_geometry_compares_deeper_banks_before_smaller_banks_are_full():
     limit = (524288 - 8 * 64 * 30) * 64 * 8
     options = dict(rank_count=8, move_count=30, state_width=160, hbm_budget_bytes=32 << 30)
     at_limit = plan_permutation_search_geometry(**options, beam_width=limit)
-    assert (at_limit.shard_count, at_limit.bank_capacity, at_limit.parents_per_slot) == (64, 524288, 64)
+    assert (at_limit.shard_count, at_limit.bank_capacity, at_limit.parents_per_slot) == (32, 1048576, 128)
     explicit = plan_permutation_search_geometry(**options, beam_width=limit + 1, shard_count=64)
     assert (explicit.shard_count, explicit.bank_capacity) == (64, 1048576)
     above = plan_permutation_search_geometry(**options, beam_width=limit + 1)

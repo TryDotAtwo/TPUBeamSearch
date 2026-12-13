@@ -184,7 +184,10 @@ def _make_consumer_block(consumer, mesh, width):
         state = state._replace(streams=state.streams._replace(**buffers))
         return call(state, *args)
 
-    return call, jax.jit(call_owned, donate_argnums=(0,))
+    from .beam_owned_aot import _optional_owned_consumer_aot
+
+    return call, _optional_owned_consumer_aot(
+        jax.jit(call_owned, donate_argnums=(0,)), mesh, width)
 
 
 def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,

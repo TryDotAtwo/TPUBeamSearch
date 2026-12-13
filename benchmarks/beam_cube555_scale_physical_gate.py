@@ -693,7 +693,8 @@ class _ProfiledFinalDepthCall:
         return self._original(*args, **kwargs)
 
 
-def _profile_paged_depth(session, current, state, profile, request_tables):
+def _profile_paged_depth(session, current, state, profile, request_tables, *,
+                         final_trace=None, compile_events=()):
     from tpu_beam_search import beam_depth_driver, beam_paged_publication
 
     candidate_call = beam_depth_driver.run_sharded_frontier_depth
@@ -710,6 +711,54 @@ def _profile_paged_depth(session, current, state, profile, request_tables):
         "final_publish_history": "publication checks and any synchronous file-backed transfer, packing and writes",
         "history_wait": "residual history readiness wait after publication",
     }
+    trace_active = False
+    trace_compile_index = None
+    profiler = None
+    if final_trace is not None:
+        final_trace.update(requested=True, entered=False, complete=False,
+                           ready_boundary_reached=False, device_coverage_verified=False,
+                           inserted_waits=False, status="requested")
+        final_trace["scope"] = ("native XPlane from apply entry to publication entry after the driver's "
+                                "existing readiness and error checks; complete describes this host "
+                                "interval and artifact export, not verified per-rank device coverage")
+        profile["phase_scope"].update(
+            final_xplane_start="profiler initialization before apply dispatch",
+            final_xplane_export="profiler stop and native artifact export after the existing wait")
+
+    def start_final_trace():
+        nonlocal trace_active, trace_compile_index, profiler
+        import jax
+
+        directory = Path(final_trace["directory"])
+        directory.mkdir(parents=True, exist_ok=False)
+        profiler = jax.profiler
+        options = profiler.ProfileOptions()
+        options.python_tracer_level = 0
+        trace_compile_index = len(compile_events)
+        profiler.start_trace(str(directory), profiler_options=options)
+        trace_active = True
+        final_trace.update(entered=True, status="capturing")
+
+    def stop_final_trace(*, ready):
+        nonlocal trace_active
+        if not trace_active:
+            return
+        trace_active = False
+        final_trace["ready_boundary_reached"] = ready
+        sampled_compiles = list(compile_events[trace_compile_index:])
+        final_trace["sampled_backend_compile_seconds"] = sampled_compiles
+        final_trace["timing_class"] = "cold" if sampled_compiles else "no_backend_compilation_observed"
+        try:
+            profiler.stop_trace()
+        except Exception as exc:
+            final_trace.update(status="stop_failed", error_message=str(exc))
+            raise
+        traces = sorted(path for path in Path(final_trace["directory"]).rglob("*.xplane.pb")
+                        if path.stat().st_size)
+        final_trace["native_xplanes"] = [str(path) for path in traces]
+        final_trace["complete"] = bool(ready and traces)
+        final_trace["status"] = ("native_xplane_missing" if not traces else
+                                 "host_interval_complete" if ready else "interrupted")
 
     def sample_memory(phase):
         stats = device.memory_stats() or {}
@@ -730,6 +779,12 @@ def _profile_paged_depth(session, current, state, profile, request_tables):
     def mark_entry(phase, call, *, stop_at_return=False):
         def timed(*args, **kwargs):
             profile["last_entered"] = phase
+            if final_trace is not None and phase == "final_materialize_and_ready":
+                boundaries.append(("final_xplane_start", perf_counter()))
+                start_final_trace()
+            elif final_trace is not None and phase == "final_publish_history":
+                boundaries.append(("final_xplane_export", perf_counter()))
+                stop_final_trace(ready=True)
             boundaries.append((phase, perf_counter()))
             sample_memory(phase)
             if phase == "final_birth_plan":
@@ -765,9 +820,18 @@ def _profile_paged_depth(session, current, state, profile, request_tables):
               patch.object(session, "calls", profiled_calls)):
             return session.run_depth(current, state, capture_jobs=False)
     finally:
-        boundaries.append(("driver_exit", perf_counter()))
-        for (phase, phase_start), (_, phase_end) in zip(boundaries, boundaries[1:]):
-            seconds[phase] = phase_end - phase_start
+        failed = sys.exc_info()[0] is not None
+        try:
+            if trace_active:
+                boundaries.append(("final_xplane_export", perf_counter()))
+                stop_final_trace(ready=False)
+        except Exception:
+            if not failed:
+                raise
+        finally:
+            boundaries.append(("driver_exit", perf_counter()))
+            for (phase, phase_start), (_, phase_end) in zip(boundaries, boundaries[1:]):
+                seconds[phase] = phase_end - phase_start
 
 
 def _candidate_trace_plan(session, current, args):
@@ -1117,6 +1181,13 @@ def run_scale(args, report, target, started):
                     "allocator_rank0": {},
                     "seconds": {},
                 }
+                if args.paged_final_trace:
+                    phase_profile["final_xplane_profile"] = {
+                        "directory": str(args.output / "paged-final-xplane" / f"depth-{current.depth + 1:02d}"),
+                        "requested": True, "entered": False, "complete": False,
+                        "status": "requested", "expected_device_ranks": len(current.counts),
+                        "device_coverage_verified": False,
+                    }
                 report["in_flight_layer"]["paged_phase_profile"] = phase_profile
             if (args.candidate_trace_windows is not None and not traced_candidates
                     and input_count == args.beam and len(full_layers) >= args.candidate_trace_after_full_layers):
@@ -1129,7 +1200,9 @@ def run_scale(args, report, target, started):
             def run_depth():
                 if phase_profile is None:
                     return session.run_depth(current, state, capture_jobs=not args.reuse_frontier)
-                return _profile_paged_depth(session, current, state, phase_profile, request_tables)
+                return _profile_paged_depth(
+                    session, current, state, phase_profile, request_tables,
+                    final_trace=phase_profile.get("final_xplane_profile"), compile_events=compile_events)
 
             if candidate_profile is None:
                 result = run_depth()
@@ -1324,6 +1397,8 @@ def main(argv=None):
                         help="apply moves directly to packed words during paged finalization")
     parser.add_argument("--profile-paged-phases", action="store_true",
                         help="report wall time at existing phase boundaries for one full-width paged attempt")
+    parser.add_argument("--paged-final-trace", action="store_true",
+                        help="capture native XPlane from paged apply through its existing ready boundary; requires --profile-paged-phases")
     parser.add_argument("--candidate-trace-windows", type=positive_int, metavar="N",
                         help="capture native XPlane for 16–64 consumer windows per sample on one full-width attempt")
     parser.add_argument("--candidate-trace-start-window", type=int, action="append", metavar="ORDINAL",
@@ -1345,6 +1420,10 @@ def main(argv=None):
         parser.error("--packed-frontier-moves requires --reuse-frontier")
     if args.profile_paged_phases and not args.reuse_frontier:
         parser.error("--profile-paged-phases requires --reuse-frontier")
+    if args.paged_final_trace and not args.profile_paged_phases:
+        parser.error("--paged-final-trace requires --profile-paged-phases")
+    if args.paged_final_trace and args.candidate_trace_windows is not None:
+        parser.error("--paged-final-trace cannot run with --candidate-trace-windows")
     starts = args.candidate_trace_start_window or []
     if args.candidate_trace_windows is not None:
         if not 16 <= args.candidate_trace_windows <= 64:

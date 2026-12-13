@@ -14,7 +14,6 @@ from .beam_stream3_capacity import (
 )
 
 _MAX_BEAM_WIDTH = (1 << 31) - 1
-_PREFERRED_BANK_CAPACITY = 1 << 19
 
 
 def next_power_of_two(value):
@@ -115,12 +114,12 @@ def _large_geometry_cost(*, ranks, beam, frontier, moves, shards, bank, parents,
     # Non-power-of-two routing hashes use serial remainder, and large
     # directories fall back to repartitioning the received owner segments.
     slow_route = int(bool(shards & (shards - 1))) + int(ranks * shards > 512)
-    # Keep the measured bank tiers when their routing class is identical.
-    # A deeper tier remains eligible to avoid serial routing/repartitioning
-    # once the smaller banks no longer fit. Its greater sort width needs a
-    # full-depth measurement before replacing established small-beam profiles.
-    deeper_tier = int(bank > _PREFERRED_BANK_CAPACITY)
-    return (slow_route, deeper_tier, ring_work + s4_work + final_scan + delivery,
+    # B1M now has an accepted ordinary T512 path. Within a routing class,
+    # compare the estimated work of fewer large banks and more small banks;
+    # a historical bank-tier preference must not override that estimate.
+    # These lane counts are a heuristic, not measured per-depth seconds.
+    # Routing class still has priority until its cost is calibrated.
+    return (slow_route, ring_work + s4_work + final_scan + delivery,
             _resident_bytes(shards, bank), rings)
 
 

@@ -328,8 +328,14 @@ def test_sparse_s2_matches_dense_ring_words_in_external_scorer_window():
         assert not np.asarray(rejected.batch.found).any()
 
 
-def test_owned_consumer_window_aliases_only_banks_and_histograms():
+def test_owned_consumer_window_aliases_only_banks_and_histograms(tmp_path):
+    import os
+    import pickle
+    import subprocess
+    import sys
+    from importlib.metadata import version
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from tpu_beam_search.beam_owned_aot import owned_consumer_aot_cache
     from tpu_beam_search.beam_candidate_ring import CandidateRingBatch
     from tpu_beam_search.beam_candidate_round import CandidateRoundState
     from tpu_beam_search.beam_frontier_scheduler import (
@@ -358,27 +364,125 @@ def test_owned_consumer_window_aliases_only_banks_and_histograms():
     controls_args = (jnp.int32(2), None, None, None, None)
     arguments = (rings, *controls_args)
     reference_arguments = ((tile(3), tile(4)), *controls_args)
-    reference_call, owned_call = _make_consumer_block(consumer, mesh, 2)
+    profile = {
+        'source_sha256': 'a' * 64,
+        'runtime': {'jax': jax.__version__, 'jaxlib': version('jaxlib')},
+        'topology': [('cpu', 0)],
+        'xla_flags': {name: os.environ.get(name, '') for name in ('XLA_FLAGS', 'JAX_PLATFORMS')},
+        'geometry_overrides': {'rings_per_consume': 2},
+        'consumer_static_config': {'stop_on_found': True, 'period': 1, 'scoring_mode': 'fixed'},
+    }
+    with owned_consumer_aot_cache(tmp_path / 'aot', profile, write=True):
+        reference_call, owned_call = _make_consumer_block(consumer, mesh, 2)
     reference = jax.block_until_ready(reference_call(state, *reference_arguments))
     assert not any(value.is_deleted() for value in jax.tree.leaves(state))
 
     buffers, controls = _split_owned_stream_buffers(state)
+    all_arguments = (buffers, controls, *arguments)
+    payload = {
+        'profile': profile, 'arguments': jax.tree.map(
+            lambda value: np.array(value, copy=True), jax.device_get(all_arguments)),
+        'named': [isinstance(value.sharding, NamedSharding) for value in jax.tree.leaves(all_arguments)],
+        'expected': jax.device_get(reference),
+        'expected_shardings': [str(value.sharding) for value in jax.tree.leaves(reference)],
+    }
+    (tmp_path / 'inputs.pkl').write_bytes(pickle.dumps(payload))
     executable = owned_call.lower(buffers, controls, *arguments).compile()
     assert executable.memory_analysis().alias_size_in_bytes == sum(
         value.nbytes for value in buffers.values())
-    actual = jax.block_until_ready(executable(buffers, controls, *arguments))
+    actual = jax.block_until_ready(owned_call(buffers, controls, *arguments))
+    assert owned_call.aot_status == 'written'
     for expected, observed in zip(jax.tree.leaves(reference), jax.tree.leaves(actual), strict=True):
         np.testing.assert_array_equal(observed, expected)
     assert all(value.is_deleted() for value in buffers.values())
     assert not any(value.is_deleted() for value in jax.tree.leaves((controls, rings)))
     second_reference = jax.block_until_ready(reference_call(reference[0], *reference_arguments))
     next_buffers, next_controls = _split_owned_stream_buffers(actual[0])
-    second = jax.block_until_ready(executable(next_buffers, next_controls, *arguments))
+    second = jax.block_until_ready(owned_call(next_buffers, next_controls, *arguments))
     for expected, observed in zip(
             jax.tree.leaves(second_reference), jax.tree.leaves(second), strict=True):
         np.testing.assert_array_equal(observed, expected)
     assert all(value.is_deleted() for value in next_buffers.values())
     np.testing.assert_array_equal(actual[1][0], reference[1][0])
+
+    # A new interpreter has no original consumer implementation to trace or
+    # lower. It must load the external executable, retaining the real ABI.
+    child = r'''
+import copy, pickle, sys
+from pathlib import Path
+import jax, numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from tpu_beam_search.beam_frontier_scheduler import _make_consumer_block
+from tpu_beam_search.beam_owned_aot import owned_consumer_aot_cache
+root = Path(sys.argv[1])
+payload = pickle.loads((root / 'inputs.pkl').read_bytes())
+mesh = Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+named = NamedSharding(mesh, P('core', None, None))
+leaves, tree = jax.tree.flatten(payload['arguments'])
+def fresh():
+    return tree.unflatten([jax.device_put(np.array(value, copy=True), named if use_named else mesh.devices.flat[0])
+                           for value, use_named in zip(leaves, payload['named'], strict=True)])
+def forbidden(*args):
+    raise AssertionError('original consumer was traced/lowered in fresh process')
+def prepare(profile):
+    with owned_consumer_aot_cache(root / 'aot', profile):
+        return _make_consumer_block(forbidden, mesh, 2)[1]
+profile = payload['profile']
+owned = prepare(profile)
+args = fresh()
+for change in ('tree', 'dtype', 'sharding'):
+    bad_buffers = dict(args[0])
+    if change == 'tree':
+        bad_buffers['unexpected'] = bad_buffers['a']
+    elif change == 'dtype':
+        bad_buffers['a'] = jax.device_put(np.zeros((1,1,128), np.float32), named)
+    else:
+        bad_buffers['a'] = jax.device_put(np.zeros((1,1,128), np.uint32), mesh.devices.flat[0])
+    try:
+        owned(bad_buffers, *args[1:])
+    except ValueError as exc:
+        assert 'argument signature mismatch before dispatch' in str(exc)
+    else:
+        raise AssertionError('mismatched ABI was accepted')
+    assert not any(value.is_deleted() for value in jax.tree.leaves(args))
+for field in ('source_sha256', 'consumer_static_config'):
+    wrong = copy.deepcopy(profile)
+    if field == 'source_sha256':
+        wrong[field] = 'b' * 64
+    else:
+        wrong[field]['stop_on_found'] = False
+    try:
+        prepare(wrong)(*args)
+    except ValueError as exc:
+        assert 'execution identity mismatch before dispatch' in str(exc)
+    else:
+        raise AssertionError('mismatched source/static config was accepted')
+    assert not any(value.is_deleted() for value in jax.tree.leaves(args))
+actual = jax.block_until_ready(owned(*args))
+assert owned.aot_status == 'loaded'
+assert jax.tree.structure(actual) == jax.tree.structure(payload['expected'])
+for value, expected, placement in zip(jax.tree.leaves(actual), jax.tree.leaves(payload['expected']),
+                                      payload['expected_shardings'], strict=True):
+    np.testing.assert_array_equal(value, expected)
+    assert str(value.sharding) == placement
+assert all(value.is_deleted() for value in args[0].values())
+assert not any(value.is_deleted() for value in jax.tree.leaves(args[1:]))
+def failed_dispatch(*unused):
+    raise RuntimeError('device execution failed')
+owned._compiled = failed_dispatch
+owned._jitted = lambda *unused: (_ for _ in ()).throw(AssertionError('retried dispatch through JIT'))
+try:
+    owned(*fresh())
+except RuntimeError as exc:
+    assert str(exc) == 'device execution failed'
+else:
+    raise AssertionError('execution failure was swallowed')
+print('fresh AOT load: exact PyTree/output/sharding/donation; mismatch before dispatch; no execution retry')
+'''
+    process = subprocess.run([sys.executable, '-c', child, str(tmp_path)],
+                             text=True, capture_output=True, timeout=60)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert 'fresh AOT load: exact PyTree/output/sharding/donation' in process.stdout
 
 
 @pytest.mark.parametrize('rings_per_consume', [1, 2])
