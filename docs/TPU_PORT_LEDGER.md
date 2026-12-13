@@ -11180,3 +11180,63 @@ T512 notebook prewarm/fresh-process check were prepared but not launched
 before the lease expired. They remain pending. At 2026-12-13 13:54 UTC the
 provider reported the VM NOT_FOUND and its queue SUSPENDED; the remaining
 queue was deleted and its subsequent describe returned NOT_FOUND.
+
+## 2026-12-13 — two-rank fixed-key owner publication accepted
+
+The subsequent eight-v5e lease ran the frozen fixture on two physical chips
+through the ordinary owner-placement depth. All nine S2 epochs were checked,
+including the `[30, 0]` tail, and all four reusable slots were Free at drain.
+The publication contained exactly 4,097 states, split `[2049, 2048]`.
+
+The existing host comparator accepted **4,097/4,097 ordered states, parent64,
+packed routes and complete one-transition byte replays**. Both ranks used
+cutoff 1,181: 4,096 records below it and one selected from four equal keys.
+The source-to-publication-destination matrix was
+`[[1045, 1048], [1004, 1000]]`; this is owner placement, not birth balancing.
+
+The initial post-capture failure was a host packaging dependency: the
+comparator tried to load the original four-rank archive tree, which was not
+on the VM. Its corrected input loader uses the staged frozen fixture.
+Every parent, key, generator and Zobrist word was separately matched to the
+archived oracle input; the source-ring, final-selection and replay oracle
+were unchanged. The saved physical publication was verified without a
+device rerun.
+
+Fixture: `22948d60f12add97bad9ac24ee95d9ac43c6548c31e7a544972f762233079748`.
+Ordinary source: `2cb6d6af7b386d68064e42b57bf97f3a47b738a6140fa091104300492a30dcbe`.
+Physical receipt and captured publication:
+`.tmp/v5e8-working-max-20261213/t512-delivery-parity/results-owner/tpu-owner/`.
+The accepted host result is `host-compare.json` in that directory.
+Physical birth placement and the matched native CUDA run remain pending;
+this result makes no native-GPU parity or trained-scorer performance claim.
+
+## 2026-12-13 — ordinary T512 notebook cache accepted on eight v5e
+
+The same bounded lease independently executed the prepared notebook through
+the public session/search path, then repeated it in a fresh Python process
+using the exported persistent cache and a new writable cache directory.
+The existing harness accepted **98/98 seed hits, zero seeded misses and zero
+unseeded compilations**. Both processes solved Cube555 row 40 with the byte-
+verified path `f1,-f3,f0,d0`; the last committed depth was 3 with 17,790 states.
+
+Source remains `2cb6d6af7b386d68064e42b57bf97f3a47b738a6140fa091104300492a30dcbe`.
+Runtime is JAX/jaxlib 0.10.2, libtpu 0.0.42.1, zstandard 0.25.0 on eight
+v5e chips. The static profile is K=470,253,568, S64/B1,048,576, P256,
+16 rings per consume, peer batch 4, chunk 4096 and one packed96 arena.
+The small actual row-40 frontier does **not** measure a saturated K470M layer
+or prove Kaggle runtime compatibility.
+
+Prewarm search/process elapsed 696.872897/716.687225 s; fresh cached
+search/process elapsed 254.545992/276.734344 s. Persistent hits avoid backend
+compilation but do not remove Python tracing and lowering from this startup.
+These are complete short-search startup times, not warm full-layer latency.
+The cache archive SHA is
+`217851f37718a48e22a9c6f04408c94e6dd0dac65e40edaa5dcd421facbd3024`.
+
+Receipt: `.tmp/v5e8-working-max-20261213/t512-delivery-parity/results-final/notebook/cache-verification.json`.
+Kit instructions: `.tmp/notebook-current-delivery-20261213-t512/RUN.md`.
+The independent notebook exit was 0; overall launcher exit 1 preserves the
+earlier owner host-checker failure, subsequently resolved from its capture
+as recorded above. Birth was not executed. At 14:25:57 UTC the controller
+confirmed both this TPU VM and its queued resource NOT_FOUND. Existing
+accepted notebook kits were retained separately.
