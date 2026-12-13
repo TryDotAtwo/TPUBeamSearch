@@ -87,10 +87,10 @@ def measure(args, puzzle, prepared, report):
     devices = jax.devices(args.backend)
     if len(devices) != args.ranks:
         raise ValueError(f"expected {args.ranks} {args.backend} devices, found {devices}")
-    if args.backend == "tpu" and (len(devices) != 4 or any(
+    if args.backend == "tpu" and any(
             "v5e" not in dev.device_kind.lower() and "v5 lite" not in dev.device_kind.lower()
-            for dev in devices)):
-        raise RuntimeError(f"expected four v5e TPU devices, found {devices}")
+            for dev in devices):
+        raise RuntimeError(f"expected {args.ranks} v5e TPU devices, found {devices}")
     model = load_source("jax_model", args.model_source)
     engine = load_source("jax_beam_spmd_v_only", args.engine)
     start = time.perf_counter()

@@ -6,6 +6,21 @@ The implementation is developed here first. Kaggle launchers clone an exact
 Git commit; published run reports preserve source pins. New result JSON should
 also include the SHA explicitly (some historical artifacts do not).
 
+## Verified scope
+
+| Boundary | Evidence and remaining limit |
+| --- | --- |
+| Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
+| Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
+| Trained short searches | Cube555 rows 36/37/40 returned replay-valid paths of length 2/3/4 on the archived TPU builds and on a real two-T4 LibTorch/NCCL native run. This is a three-case panel, not broad solve-rate evidence. |
+| Participant speed comparison | The archived four-v5e, wide160 comparison achieved 2.30x on matched K1M inputs. The current paged96 eight-chip path still needs its own matched-input measurement. |
+| Precompiled notebook | An archived K100M eight-v5e kit passed fresh-process cache hits and row40 replay on Google Cloud. Actual Kaggle TPU execution and compatibility remain unverified. |
+
+The current priority is ordinary full-layer speed and notebook delivery. The
+[port ledger](docs/TPU_PORT_LEDGER.md) preserves the exact source, hardware,
+input and validation scope of each result. A local change does not inherit a
+physical acceptance from an older bundle.
+
 ## Ordinary rank-sharded search API
 
 For an ordinary permutation graph, prepare the goal, move table and scorer
@@ -122,33 +137,21 @@ because a donor-style working maximum also requires full-layer verification
 and a throughput comparison. The planner does not label an unexecuted width
 as that verified working maximum.
 
-On eight physical v5e ranks, K=505,413,632 completed an ordinary compile-free
-full K-to-K layer in 620.488 s with ready file-backed history and all 32 ring
-slots Free. This is one untraced warm sample from source commit `ef3a37dd…`
-(frozen source archive `60dbd4d6…`), using S64/P256/B1048576, one 96-byte frontier,
-T512 S4 sorting and counted 128-row balance materialization. The maximum lifetime
-allocator high-water was 14,039,925,248 bytes per rank against a 16,909,332,480-byte
-allocator limit. One sampled eight-link path exactly reconstructed the selected
-state; all parent links stayed on rank 0. This is neither exhaustive replay nor
-a remote backpointer check, and no solution is claimed. This is the largest verified width,
-not an absolute hardware maximum. Banks above1M now have arithmetic support
-and intermediate S4 sort spans. The real signed histogram/ordinal limits and
-the full local-plus-peer reserve still apply; larger-bank/fewer-shard physical
-fit and speed remain unverified. For example, S32/B2M/P256 admits K521,142,272
-by the record plan, without establishing that its compiled program fits.
+The largest verified ordinary width is K=521,142,272 on eight v5e ranks:
+one compile-free K-to-K layer took 777.765 s with ready history and all 32 ring
+slots Free. Its frozen source is `3f9486de…`, S32/P256/B2097152, one 96-byte
+frontier. One sampled eight-link path exactly reconstructed the selected
+state; all links stayed on rank 0. This is not exhaustive replay, a remote
+backpointer check, a solution or an absolute hardware maximum. The later
+S17/B4M K562M candidate failed consumer-program loading before publishing
+depth 1. Its guarded request2 repair-sort removal has six focused CPU checks;
+the physical memory/runtime effect is not yet verified. Further incremental
+capacity tuning is on hold while full-layer speed and delivery are completed.
 
-A separate earlier matched experiment reduced 1027.245 s to 811.894 s at the
-same geometry and input by combining the compact comparator and sharded bank
-reset (1.265×). Its maximum allocator high-water fell from 16,673,082,368 to
-14,638,451,200 bytes. A later source completed K=470,253,568 in 622.544 s.
-The latest K505M sample used a different width, depth and input, so it does not
-establish a paired speedup or allocator reduction over those runs. The older
-S64 K=236,978,176 result was 385.514 s per warm full layer.
-
-The latest ordinary prefix plus the measured K505M layer projects about
-18 hours 18 minutes for 111 depths, so this capacity profile does not meet the
-11.5-hour planning target. This is an extrapolation from one saturated sample,
-not an executed 111-depth run or a demonstrated Cube555 diameter. The documented
+The accepted K521M ordinary prefix plus its single full-layer sample projects
+about 22 hours 54 minutes for 111 depths, exceeding the 11.5-hour target.
+This is an extrapolation, not 111 executed depths or a proven Cube555 diameter.
+The documented
 [Kaggle TPU session limit](https://www.kaggle.com/docs/notebooks) is separately
 nine hours. Execution on actual Kaggle remains unverified. These measurements
 and their exact scopes are recorded in [the port ledger](docs/TPU_PORT_LEDGER.md).
@@ -161,11 +164,12 @@ has focused CPU equivalence checks and this physical boundary check.
 See the dated [port ledger](docs/TPU_PORT_LEDGER.md) for separate source scopes.
 
 With `history_directory`, checked wide device history can retain five bytes
-per Cube555 record on disk when parent indices fit 26 bits and source/owner
+per Cube555 record on disk when parent indices fit 27 bits and source/owner
 fit three bits each. Publication validates the actual previous-rank counts
 before packing; unsupported bounds keep the wide format. Sparse replay and
-recovery decode only requested records. Device history and its 12-byte
-transfer format are unchanged. The scale CLI exposes the same store through
+recovery decode only requested records. Existing 26-bit layers retain their
+original bytes; each new layer records its selected 26/27-bit layout. This
+host-storage codec does not change the device-history transport. The scale CLI exposes the same store through
 `--history-directory`; its reports distinguish transport, retained payload
 and actual file bytes. Public search/replay and paged recovery/retry passed
 the focused CPU checks. The physical S127 run retained 5,995,415,345 bytes

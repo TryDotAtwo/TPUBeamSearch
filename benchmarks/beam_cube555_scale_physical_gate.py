@@ -331,9 +331,10 @@ def _check_full_paged_layer(before, before_counts, published, generators, verifi
         verification['compare_seconds'] = perf_counter() - started - verification['output_snapshot_seconds']
 
 
-def _sample_published(published, *, initial_state, puzzle):
+def _sample_published(published, *, initial_state, puzzle, target=None):
     if not hasattr(published, 'storage'):
-        return compact_published_history_sample(published, initial_state=initial_state, puzzle=puzzle)
+        return compact_published_history_sample(
+            published, initial_state=initial_state, puzzle=puzzle, target=target)
 
     class RankProbe:
         ndim = 2
@@ -349,7 +350,70 @@ def _sample_published(published, *, initial_state, puzzle):
 
     result = SimpleNamespace(depth=published.depth, counts=published.counts, history=published.history,
                              frontiers=tuple(RankProbe(rank, count) for rank, count in enumerate(published.counts)))
-    return compact_published_history_sample(result, initial_state=initial_state, puzzle=puzzle)
+    return compact_published_history_sample(
+        result, initial_state=initial_state, puzzle=puzzle, target=target)
+
+
+def _capture_paired_frontier(published, directory):
+    """Export exact logical parents on the VM before the ordinary layer timer."""
+    counts = tuple(published.counts)
+    if not counts or len(set(counts)) != 1 or not counts[0]:
+        raise ValueError("paired participant inputs require equally full rank counts")
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"input-depth-{published.depth + 1:02d}.u8"
+    if target.exists():
+        raise FileExistsError(target)
+    pending = target.with_suffix(".pending")
+    storage_digest, logical_digest = hashlib.sha256(), hashlib.sha256()
+    started = perf_counter()
+    try:
+        with pending.open("xb") as stream:
+            for rank, count in enumerate(counts):
+                for start in range(0, count, 16_384):
+                    end = min(start + 16_384, count)
+                    if hasattr(published, 'storage'):
+                        rows = np.asarray(published.read_rank(rank, np.arange(start, end)), np.uint8)
+                    else:
+                        rows = np.asarray(published.frontiers[rank][start:end], np.uint8)
+                    if rows.shape != (end - start, 160) or np.any(rows[:, 150:]):
+                        raise ValueError("paired input must be labelled150 bytes and ten zero padding bytes")
+                    payload = rows.tobytes(order="C")
+                    stream.write(payload)
+                    storage_digest.update(payload)
+                    logical_digest.update(rows[:, :150].tobytes(order="C"))
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return {
+        "path": str(target), "input_depth": published.depth,
+        "attempted_depth": published.depth + 1, "counts": list(counts),
+        "shape": [len(counts), counts[0], 160], "bytes": target.stat().st_size,
+        "frontier_sha256": storage_digest.hexdigest(),
+        "logical_frontier_sha256": logical_digest.hexdigest(),
+        "capture_seconds": perf_counter() - started,
+        "timing_scope": "VM-only snapshot before layer timer; excluded from ready-layer seconds",
+    }
+
+
+def _paired_history_samples(published, *, initial_state, puzzle):
+    """Replay bounded output rows selected from actual cross-rank backpointers."""
+    targets = []
+    for rank, count in enumerate(published.counts):
+        for start in range(0, count, 4096):
+            indices = np.arange(start, min(start + 4096, count), dtype=np.int64)
+            _, routes = published.history.read_many(rank, published.depth - 1, indices)
+            different = np.flatnonzero((routes >> 16) != rank)
+            if different.size:
+                targets.append((rank, int(indices[different[0]])))
+                break
+        if len(targets) == 2:
+            break
+    return {
+        "scope": "at most two outputs with source rank different from destination; checks outside layer timer",
+        "cross_rank_targets_found": len(targets),
+        "samples": [_sample_published(published, initial_state=initial_state, puzzle=puzzle, target=target)
+                    for target in targets],
+    }
 
 
 def save_report(report, target):
@@ -1200,6 +1264,9 @@ def run_scale(args, report, target, started):
                 candidate_profile = _candidate_trace_plan(session, current, args)
                 report["in_flight_layer"]["candidate_xplane_profile"] = candidate_profile
                 traced_candidates = True
+            paired_input = None
+            if args.paired_frontier_directory is not None and input_count == args.beam:
+                paired_input = _capture_paired_frontier(previous, args.paired_frontier_directory)
             save_report(report, target)
             compile_events.clear()
             layer_started = perf_counter()
@@ -1247,6 +1314,11 @@ def run_scale(args, report, target, started):
                 "history_ready": True,
                 "backend_compile_seconds": list(compile_events),
             }
+            if paired_input is not None:
+                sample["paired_input"] = paired_input
+                if full:
+                    sample["paired_replay"] = _paired_history_samples(
+                        current, initial_state=task.initial_state, puzzle=puzzle)
             if candidate_profile is not None:
                 # Close schedules the CPU-only summary. Its join and the small
                 # terminal-report copy are outside the layer timing above.
@@ -1374,6 +1446,8 @@ def main(argv=None):
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--history-directory", type=Path,
                         help="retain accepted history in unique file-backed storage beneath this directory")
+    parser.add_argument("--paired-frontier-directory", type=Path,
+                        help="save exact balanced full-depth inputs outside the timer for a same-VM participant comparison")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--artifact-gcs-prefix",
                         help="after numerical timing, export reports/native profiles and the configured trusted JAX cache to gs://bucket/prefix")
@@ -1446,6 +1520,10 @@ def main(argv=None):
                                       or args.profile_paged_phases or args.verify_all_frontier_bytes
                                       or args.candidate_trace_windows is not None):
         parser.error("--verify-paged-rollback requires --reuse-frontier --beam 1000 --chips 8 and runs separately from width checks")
+    if args.paired_frontier_directory is not None and (
+            args.beam == "max" or args.verify_paged_rollback or args.profile_paged_phases
+            or args.paged_final_trace or args.candidate_trace_windows is not None):
+        parser.error("paired frontier capture requires an ordinary numeric untraced run")
     capacity = args.beam == "max" and not args._capacity_probe
     if (capacity or args._capacity_probe) and (args.profile_paged_phases or args.verify_all_frontier_bytes
                                             or args.candidate_trace_windows is not None):

@@ -11537,3 +11537,19 @@ The ordinary pressure path already drains dirty S4 and agrees on its error befor
 The existing cross-tile histogram case, now parametrized generic/strict, passed **2 cases in 9.06 s**. It checks the independent histogram at keys `[0,2,9]` equals `[1,1,128]`, the shared hash at a tile boundary, high parent/route and a maximal Hash128, plus unordered and within-bank duplicate inputs: generic repair versus strict zero/error. A tracing trap in the strict case proves the general repair-sort function is not traced. Existing request2 success cases (dense/compact, 1/127 shards) and the insufficient-reserve refusal passed **4 cases in 138.32 s**, exit 0. No broad suite or repeated physical regression was run.
 
 Root reviewed the three production paths and accepted those six scoped CPU results without repeating them. Production diff against the actually frozen `9153ab0b...` is `.tmp/request2-strict-sorted-production.diff`; only `beam_ab_union.py`, `beam_histogram_snapshot.py` and `beam_stream3_preflight.py` changed, with the existing histogram test extended. This removes a demonstrably unnecessary compiled branch for the ordinary valid contract. **Actual TPU temporary memory, load success and full-layer runtime remain unmeasured**; it is not yet a physical fix for the K562M OOM. No new paid resource was admitted for this patch.
+
+## 2026-12-14 — actual captured native/TPU keys through the same bounded cutoff oracle
+
+The assigned owner reused the retained real scorer captures, without new inference, GPU work or downloads. All captures bind corpus `d2a3b304...`, checkpoint `2b540c3e...`, the same 30 moves and parent-major `[1048576,30]` key order. The bounded reachable subset selects global parents 0..256 and 524288..524544, 257 per offline source: one 256-parent ring and a one-parent tail, 15,420 legal children. All 514 input states replay their seeded 20-move scrambles. The existing source-ring/A-B/tie/birth oracle was reused unchanged at world size 2 and K4097; its numerical body took 3.123 s.
+
+| Actual captured keys | Exact cutoff | Below + selected equal / available equal | Hash and winning-provenance overlap with native |
+| --- | ---: | --- | ---: |
+| Native CUDA FP16 | 20369 | 4093 + 4 / 4 | 4097/4097 |
+| TPU production BF16 | 20480 | 4017 + 80 / 187 | 3923/4097 |
+| TPU `cuda_fp16_reference` | 20373 | 4096 + 1 / 1 | 4092/4097 |
+
+The first numerical divergence is already in S1: global parent 0, move `f0`, integer keys 23628/23680/23614 respectively. BF16/reference changed 15400/14989 of the 15420 keys; ordered identity agreement was 80/1450, with first selected-order differences at ordinals 5/200. Uncut A/B hash identities, ownership and provenance agree because all three evaluations use the same parent/move bytes. This subset has no duplicate hashes; it does not add duplicate coverage to the already accepted physical fixed-key fixture. Birth placement sends only surplus, 113/118/114 states, with destination counts `[2049,2048]`. All 4097 selected transition/backpointer replays per mode passed.
+
+The actual captures used two CUDA scorer ranks versus four TPU scorer ranks. A common two-rank routing view was imposed **offline**, not executed on new devices. This is a bounded numerical/selection diagnosis, not whole-corpus top-K, quality, online request2, a new matched-rank physical dataflow proof or warmed speed. Existing accepted matched-rank fixed-key and trained three-case physical receipts keep their separate scope; this analysis alone requires no repetition of them. Actual S2-to-publication for this particular captured-key cohort has not been run.
+
+Report and ordinary command are `.tmp/offline-native-cutoff-20261214/{report.json,work.md,compare.py}`; the self-contained selected inputs/projections are in `fixture-and-projections.npz` (1736186 B). No whole 30-million-key CPU sort, new validation framework, cloud allocation or notebook version was used.

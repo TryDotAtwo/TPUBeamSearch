@@ -473,7 +473,7 @@ def audit_published_frontier_history(published, *, initial_state, puzzle: Puzzle
     return summary, artifact
 
 
-def compact_published_history_sample(published, *, initial_state, puzzle: Puzzle):
+def compact_published_history_sample(published, *, initial_state, puzzle: Puzzle, target=None):
     """Replay one deterministic published row without exporting a frontier.
 
     This is the bounded provenance check used by timed runs: one state row is
@@ -501,8 +501,14 @@ def compact_published_history_sample(published, *, initial_state, puzzle: Puzzle
     if depth == 0 or not any(counts):
         return {"status": "no_generated_frontier", "published_depth": depth}
 
-    rank = next(index for index, count in enumerate(counts) if count)
-    target_index = counts[rank] // 2
+    if target is None:
+        rank = next(index for index, count in enumerate(counts) if count)
+        target_index = counts[rank] // 2
+    else:
+        rank, target_index = target
+        if (type(rank) is not int or type(target_index) is not int
+                or not 0 <= rank < ranks or not 0 <= target_index < counts[rank]):
+            raise ValueError("sample target must identify a live published row")
     frontier = frontiers[rank]
     if (getattr(frontier, "ndim", None) != 2
             or getattr(frontier, "dtype", None) != np.uint8

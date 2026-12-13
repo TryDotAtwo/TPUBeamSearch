@@ -1892,3 +1892,46 @@ def test_paired_frontier_history_replays_parent_from_original_rank():
     assert changed_digests["history_sha256"] == digests["history_sha256"]
     with pytest.raises(AssertionError):
         model_gate.audit_paired_frontier_links(published, rows, move[None])
+
+
+def test_paired_scale_capture_feeds_eight_rank_participant_preflight(tmp_path, monkeypatch):
+    import hashlib
+    import jax
+    from benchmarks import beam_cube555_kaggle_depth as participant
+    from benchmarks import beam_cube555_scale_physical_gate as scale
+
+    rows = np.zeros((8, 4, 160), np.uint8)
+    rows[:, :, :150] = np.arange(150, dtype=np.uint8)
+    for rank in range(8):
+        rows[rank, 0, :3] = [rank + 1, 21, 33]
+        rows[rank, 1, :3] = [rank + 1, 45, 67]
+    seen = []
+
+    def read_rank(rank, indices):
+        seen.append((rank, indices.tolist()))
+        return rows[rank, indices]
+
+    published = SimpleNamespace(depth=7, counts=(4,) * 8, storage=object(), read_rank=read_rank)
+    captured = scale._capture_paired_frontier(published, tmp_path)
+    assert captured['attempted_depth'] == 8
+    assert captured['shape'] == [8, 4, 160]
+    assert captured['frontier_sha256'] == hashlib.sha256(rows.tobytes()).hexdigest()
+    assert captured['logical_frontier_sha256'] == hashlib.sha256(rows[:, :, :150].tobytes()).hexdigest()
+    assert seen == [(rank, [0, 1, 2, 3]) for rank in range(8)]
+    args = SimpleNamespace(ranks=8, b_local=4, internal_bs=4, frontier=Path(captured['path']),
+                           history=None, incoming_moves=None)
+    states, history, incoming = participant.prepare_inputs(args)
+    np.testing.assert_array_equal(states, rows[:, :, :150])
+    assert history.shape == (8, 4, 4) and np.all(history == -1)
+    assert incoming.shape == (8, 4) and np.all(incoming == -1)
+    # Exercise the actual runtime admission up to the first model load. The
+    # previous hardcoded four-device guard failed before reaching this point.
+    args.backend, args.model_source = 'tpu', Path('fixture-model.py')
+    monkeypatch.setattr(jax, 'devices', lambda *_: [SimpleNamespace(device_kind='TPU v5 lite')] * 8)
+    def reached_model(name, path):
+        raise RuntimeError('eight-rank runtime reached model load')
+    monkeypatch.setattr(participant, 'load_source', reached_model)
+    with pytest.raises(RuntimeError, match='eight-rank runtime reached model load'):
+        participant.measure(args, None, (states, history, incoming), {})
+    with pytest.raises(FileExistsError):
+        scale._capture_paired_frontier(published, tmp_path)
