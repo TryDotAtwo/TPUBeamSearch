@@ -12,19 +12,25 @@ class K2SuffixTable:
     move_count: int
     radius: int
 
+    @property
+    def bits_per_move(self):
+        return 5 if self.move_count <= 32 else 8
+
 
 def prepare_k2_suffix_table(*,move_count,radius,max_count=0):
     """Source BFS chain order; uint32 low/high packed moves and length planes.
 
-    Low5bits are the first move. Padding is not another empty suffix: consumers
+    The first move uses the low five bits for <=32 moves, otherwise the low
+    eight bits. Padding is not another empty suffix: consumers
     must use count and scan IDs1..count-1. Radius0 returns the canonical empty
     list entry; the runtime must separately bypass K2 when disabled, as CUDA
     does. This prepares immutable data, not K1 lookup or a Pallas suffix scan.
     """
-    move_count = _integer(move_count,1,32)
+    move_count = _integer(move_count,1,255)
     radius = _integer(radius,0,3)
     max_count = _integer(max_count,0,2**64-1)
     count = sum(move_count**depth for depth in range(radius+1))
+    bits_per_move = 5 if move_count <= 32 else 8
     if max_count and count > max_count:
         raise ValueError('K2 suffix count exceeds configured limit')
     words = np.zeros((3,pad_to_multiple(count,128)),np.uint32)
@@ -34,7 +40,7 @@ def prepare_k2_suffix_table(*,move_count,radius,max_count=0):
         for parent in range(first,last):
             packed = int(words[0,parent]) | (int(words[1,parent])<<32)
             for move in range(move_count):
-                child = packed | (move<<(5*depth))
+                child = packed | (move<<(bits_per_move*depth))
                 words[0,write] = child & 0xffffffff
                 words[1,write] = child>>32
                 words[2,write] = depth+1

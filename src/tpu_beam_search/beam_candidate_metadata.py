@@ -56,7 +56,7 @@ def pallas_candidate_metadata(hashes,scores,valid,parent_count,parent_base,paylo
         interpret=interpret,name='beam_candidate_identity')(hashes,scores,valid,parent_count,parent_base,payload_base)
     error = pallas_final_error_summary(reasons,interpret=interpret)
     def admit(n,e,out):
-        out[0] = jnp.where(e[0,0] == 0,n[0]*jnp.uint32(move_count),jnp.uint32(0))
+        out[...] = jnp.where(e[0,0] == 0,n[...]*jnp.uint32(move_count),jnp.uint32(0))
     count = pl.pallas_call(admit,out_shape=jax.ShapeDtypeStruct((1,),jnp.uint32),
         interpret=interpret,name='beam_candidate_identity_admission')(parent_count,error)
     return words,payload,count,error

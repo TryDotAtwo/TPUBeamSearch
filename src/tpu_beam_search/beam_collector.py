@@ -339,12 +339,19 @@ def pallas_collector_scatter(a,b,grouped,controls,counts,offsets,*,interpret=Fal
     return aa,bb,cc,fatal
 
 
-def pallas_collect(a,b,words,controls,count,*,interpret=False):
-    """Owner-local input to functional hash-sharded A/B collector baseline.
+def pallas_collect(a,b,words,controls,count,*,interpret=False,experimental_resident=False):
+    """Owner-local input to the hash-sharded A/B collector.
 
     The caller owns transport/local input lifetime and must await the full
-    result before consumer publication. No S4 scheduling or RDMA ACK here.
+    result before consumer publication. The opt-in resident scatter requires
+    exclusive bank/control ownership; it does not provide S4 or RDMA overlap.
     """
+    if type(experimental_resident) is not bool:
+        raise ValueError('experimental_resident must be bool')
     grouped,counts,offsets = pallas_collector_hash_partition(
         words,count,shard_count=a.shape[0],interpret=interpret)
+    if experimental_resident:
+        from .beam_collector_resident import pallas_collector_scatter_resident
+        return pallas_collector_scatter_resident(
+            a,b,grouped,controls,counts,offsets,interpret=interpret)
     return pallas_collector_scatter(a,b,grouped,controls,counts,offsets,interpret=interpret)

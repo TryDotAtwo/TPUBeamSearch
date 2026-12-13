@@ -13,7 +13,8 @@ from .beam_s4_commit import pallas_run_reserved_s4
 
 def pallas_service_s4_pair(a,b,controls,hist_a,hist_b,active,epoch,threshold,*,
                            bins,clean_ready_threshold,dirty_trigger,
-                           force_dirty=False,force_clean=False,interpret=False):
+                           force_dirty=False,force_clean=False,receive_reserve=0,interpret=False,
+                           experimental_scatter_histogram=False):
     """Run at most one S4 job without extracting runtime counts on the host.
 
     Hist A/B are tuples of two [1,padded_bins] arrays, one per physical sibling.
@@ -38,7 +39,8 @@ def pallas_service_s4_pair(a,b,controls,hist_a,hist_b,active,epoch,threshold,*,
         raise ValueError('invalid serialized S4 pair state')
     claimed,job = pallas_claim_ready(controls,capacity=a.shape[1],
         clean_ready_threshold=clean_ready_threshold,dirty_trigger=dirty_trigger,
-        force_dirty=force_dirty,force_clean=force_clean,interpret=interpret)
+        force_dirty=force_dirty,force_clean=force_clean,
+        receive_reserve=receive_reserve,interpret=interpret)
 
     def guard(old,new,j,e,out,job_out):
         overflow = (j[0,0] != 0)&(e[0,0] == jnp.uint32(0xffffffff))
@@ -63,7 +65,7 @@ def pallas_service_s4_pair(a,b,controls,hist_a,hist_b,active,epoch,threshold,*,
                 interpret=interpret,name='beam_s4_pair_reservation')(claimed,active)
             resident,ha,hb,complete = pallas_run_reserved_s4(
                 (a,b)[slot],hist_a[slot],hist_b[slot],physical,threshold,
-                bins=bins,interpret=interpret)
+                bins=bins,interpret=interpret,experimental_scatter_histogram=experimental_scatter_histogram)
 
             def publish(c,h,e,done,co,ho,eo):
                 rows = jnp.arange(8)[:,None]

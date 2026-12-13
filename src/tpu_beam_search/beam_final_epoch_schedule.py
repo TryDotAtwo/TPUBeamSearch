@@ -28,18 +28,20 @@ def make_final_epoch_schedule(mesh, *, request_capacity, history_capacity,
         request_count = requests[1, :]
         history_start = history[0, :]
         history_count = history[1, :]
+        request_bounded = jnp.where(request_start <= jnp.uint32(request_capacity),
+                                    request_start, jnp.uint32(request_capacity))
+        history_bounded = jnp.where(history_start <= jnp.uint32(history_capacity),
+                                    history_start, jnp.uint32(history_capacity))
         request_ok = (request_start <= jnp.uint32(request_capacity)) & (
-            request_count <= jnp.uint32(request_capacity) -
-            jnp.minimum(request_start, jnp.uint32(request_capacity)))
+            request_count <= jnp.uint32(request_capacity) - request_bounded)
         history_ok = (history_start <= jnp.uint32(history_capacity)) & (
-            history_count <= jnp.uint32(history_capacity) -
-            jnp.minimum(history_start, jnp.uint32(history_capacity)))
+            history_count <= jnp.uint32(history_capacity) - history_bounded)
         bad = (jnp.any(active & ~(request_ok & history_ok)) |
                (requests[2, 0] != 0) | (history[2, 0] != 0) |
                (prior[0, 0] != 0))
         request_count = jnp.where(active & request_ok, request_count, jnp.uint32(0))
         history_count = jnp.where(active & history_ok, history_count, jnp.uint32(0))
-        counts = jnp.maximum(request_count, history_count)
+        counts = jnp.where(request_count >= history_count, request_count, history_count)
         epochs = counts // jnp.uint32(128) + (counts % jnp.uint32(128) != 0).astype(jnp.uint32)
         # The validated counts fit signed int32; Mosaic's reduction is signed.
         maximum = jnp.max(epochs.astype(jnp.int32)).astype(jnp.uint32)

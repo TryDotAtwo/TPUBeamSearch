@@ -64,3 +64,20 @@ def test_prepared_table_round_trips_through_hbm_lookup_and_empty_table_misses():
     got = pallas_k1_contains(jnp.asarray(hashes),jnp.asarray(empty.words),count,
         bucket_count=4,interpret=pltpu.InterpretParams(detect_races=True))
     np.testing.assert_array_equal(got,np.zeros_like(expected))
+
+
+def test_lookup_crosses_aligned_hbm_table_tiles_without_false_hits():
+    from tpu_beam_search.beam_k1_table import prepare_k1_table
+    from tpu_beam_search.beam_k1_lookup import pallas_k1_contains
+    from jax.experimental.pallas import tpu as pltpu
+    import jax.numpy as jnp
+    rng = np.random.default_rng(20261120)
+    hashes = rng.integers(0, 2**32, (4, 128), dtype=np.uint32)
+    table = prepare_k1_table(hashes[:, :64], bucket_count=128)
+    assert set(np.flatnonzero(table.words[0]) // 128) == {0, 1, 2, 3}
+    actual = pallas_k1_contains(jnp.asarray(hashes), jnp.asarray(table.words),
+        jnp.array([128], jnp.uint32), bucket_count=128,
+        interpret=pltpu.InterpretParams(detect_races=True))
+    expected = np.zeros((1, 128), np.uint32)
+    expected[0, :64] = 1
+    np.testing.assert_array_equal(actual, expected)

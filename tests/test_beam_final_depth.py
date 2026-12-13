@@ -23,7 +23,7 @@ def test_eight_rank_final_depth_traces_selection_and_both_streams():
         (8,),(2,128),(2,128),(1,128),(1,128)]
 
 
-def test_one_rank_frozen_final_depth_selects_and_materializes_in_physical_order():
+def test_one_rank_frozen_final_depth_publishes_the_merged_winner_history():
     from tpu_beam_search.beam_final_depth import make_final_depth_call
     from tpu_beam_search.beam_final_materialization_round import FinalMaterializationState
     from tpu_beam_search.beam_final_publication import (
@@ -32,10 +32,11 @@ def test_one_rank_frozen_final_depth_selects_and_materializes_in_physical_order(
     a=np.zeros((1,8,128),np.uint32)
     b=np.zeros_like(a)
     a[:,6],b[:,6]=0xffffffff,0xffffffff
-    a[0,6,0]=b[0,6,0]=5
-    a[0,4,0],b[0,4,0]=1,0
+    a[0,0,:2],b[0,0,0]=[20,9],20
+    a[0,6,:2]=b[0,6,0]=5
+    a[0,4,:2],b[0,4,0]=1,0
     controls=np.zeros((1,8,128),np.uint32)
-    controls[0,:2,0]=1
+    controls[0,:2,0]=[2,1]
     parents=np.zeros((2,256),np.uint8)
     parents[:,:3]=[[1,2,3],[4,5,6]]
     generators=np.arange(256,dtype=np.int32)[None,:]
@@ -44,12 +45,13 @@ def test_one_rank_frozen_final_depth_selects_and_materializes_in_physical_order(
         jnp.zeros((1,5,128),jnp.uint32),zero,jnp.zeros((2,128),jnp.uint32),
         zero,jnp.zeros((2,128),jnp.uint32),zero)
     beam=jnp.zeros((2,128),jnp.uint32).at[0,0].set(2)
-    result,target_counts,keep,_,response_error,history_error=(
+    result,target_counts,keep,_,response_error,history_error,cutoff=(
         make_final_depth_call(SimpleNamespace(size=1),state_len=150,
-                              move_count=1,interpret=True)(
+                              move_count=1,interpret=True,return_threshold=True)(
             jnp.asarray(a),jnp.asarray(b),jnp.asarray(controls),
-            jnp.array([5],jnp.uint32),beam,zero,jnp.asarray(parents),
+            jnp.array([1],jnp.uint32),beam,zero,jnp.asarray(parents),
             jnp.asarray(generators),state))
+    assert int(cutoff[0])==5
     assert int(keep[0,0])==2 and int(target_counts[0])==2
     assert not np.asarray(result.error).any()
     assert not np.asarray(response_error).any()

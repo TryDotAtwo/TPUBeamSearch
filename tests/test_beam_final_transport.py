@@ -3,6 +3,29 @@ import jax.numpy as jnp
 import pytest
 
 
+@pytest.mark.parametrize('consumer', ['transport', 'target'])
+def test_packing_reads_aligned_byte_rectangles(consumer):
+    import jax
+    from tpu_beam_search.beam_final_response import pallas_unpack_response
+    from tpu_beam_search.beam_final_transport import pallas_wire_to_planes
+
+    # The v5e adapter corrupted the third byte with narrow rank-one loads.
+    # The HLO interpreter evaluates those loads correctly, so also inspect
+    # the Pallas reads used by each consumer of four little-endian bytes.
+    pack = (pallas_wire_to_planes if consumer == 'transport' else
+            lambda wire: pallas_unpack_response(wire, state_len=127))
+    arg = jax.ShapeDtypeStruct((256, 256), jnp.uint8)
+    traced = jax.make_jaxpr(pack)(arg)
+    kernel, = [e.params['jaxpr'] for e in traced.jaxpr.eqns
+               if e.primitive.name == 'pallas_call']
+    loads = [e.outvars[0].aval.shape for e in kernel.eqns
+             if e.primitive.name == 'get' and e.outvars[0].aval.dtype == jnp.uint8]
+    assert loads
+    assert all(len(s) == 2 and s[0] % 8 == 0 and s[1] % 128 == 0 for s in loads), loads
+    lowered = jax.jit(pack).trace(arg).lower(lowering_platforms=('tpu',))
+    assert 'stablehlo.custom_call @tpu_custom_call' in lowered.as_text()
+
+
 def test_byte_output_stores_are_full_rectangles_not_rank_one_columns():
     import jax
     from tpu_beam_search.beam_final_transport import pallas_planes_to_wire

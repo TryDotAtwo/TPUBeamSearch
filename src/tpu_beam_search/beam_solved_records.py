@@ -12,7 +12,7 @@ def pallas_solved_records(hashes, suffix_ids, parent_base, depth, *,
     Candidate order is parent-major, move-minor. Padding metadata is generated
     but never valid: collector must receive the separately masked found flags.
     """
-    if (not isinstance(move_count,int) or not 1 <= move_count <= 32
+    if (not isinstance(move_count,int) or not 1 <= move_count <= 255
             or not isinstance(local_rank,int) or not 0 <= local_rank <= 255
             or hashes.ndim != 2 or hashes.shape[0] != 4
             or not hashes.shape[1] or hashes.shape[1]%128

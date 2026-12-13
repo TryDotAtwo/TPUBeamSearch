@@ -6,16 +6,19 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 
-def make_s5_request_call(mesh,*,interpret=False):
+def make_s5_request_call(mesh,*,lanes=1,interpret=False):
     """Every rank calls, even request0; lane0 is the uint32 request flag.
 
-    Each peer receives an immutable original request into a distinct offset
+    The pre-S3 caller uses extra lanes for independent error flags. Each peer
+    receives an immutable original request into a distinct offset
     slot. No early return, payload predicate, slot reuse or histogram transfer.
     This supplies only the common decision, not the full S5 epoch lifecycle.
     """
     ranks = mesh.size
     if not isinstance(ranks,int) or not 1 <= ranks <= 128:
         raise ValueError('request rank count must be in [1,128]')
+    if type(lanes) is not int or not 1 <= lanes <= 128:
+        raise ValueError('request packet must use between 1 and 128 lanes')
     def exchange(source,out,local_sem,send,recv,ready,staging):
         load = pltpu.make_async_copy(source,staging,local_sem)
         load.start()
@@ -52,7 +55,7 @@ def make_s5_request_call(mesh,*,interpret=False):
         sign = jnp.uint32(0x80000000)
         signed = (wire[...] ^ sign).astype(jnp.int32)
         value = (jnp.max(signed,axis=0).astype(jnp.uint32) ^ sign)[None]
-        out[...] = jnp.where(jnp.arange(128)[None] == 0,value,jnp.uint32(0))
+        out[...] = jnp.where(jnp.arange(128)[None] < lanes,value,jnp.uint32(0))
     reduce_call = pl.pallas_call(maximum,
         out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
         in_specs=(pl.BlockSpec((ranks,128)),),out_specs=pl.BlockSpec((1,128)),

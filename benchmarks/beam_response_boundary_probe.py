@@ -6,12 +6,12 @@ from pathlib import Path
 import subprocess
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 from benchmarks.beam_external_dedup_probe import digest
 from benchmarks.beam_response_epoch_fixture import fixtures
-from tpu_beam_search.beam_final_transport import pallas_wire_to_planes
+from tpu_beam_search.beam_final_response import pallas_unpack_response
+from tpu_beam_search.beam_final_transport import pallas_planes_to_wire, pallas_wire_to_planes
 from tpu_beam_search.beam_final_group import pallas_group_final_records
 
 
@@ -43,10 +43,10 @@ def host_grouped(planes, ranks, valid):
     return expected
 
 
-def assess(actual, expected):
+def assess(actual, expected, *, dtype=np.uint32):
     actual, expected = map(np.asarray, (actual, expected))
     shape_ok = actual.shape == expected.shape
-    dtype_ok = actual.dtype == expected.dtype == np.dtype('uint32')
+    dtype_ok = actual.dtype == expected.dtype == np.dtype(dtype)
     mismatches = ([int(np.count_nonzero(actual[i] != expected[i])) for i in range(8)]
                   if shape_ok else None)
     exact = bool(shape_ok and dtype_ok and not any(mismatches)
@@ -72,7 +72,7 @@ def main():
                   runtime={name: importlib.metadata.version(name)
                            for name in ('jax', 'jaxlib', 'libtpu')},
                   devices=[dict(id=d.id, kind=d.device_kind) for d in devices],
-                  scope='isolated byte adapter and grouping, no exchange or timing',
+                  scope='isolated byte adapters, grouping and response target decode',
                   stages={}, exact=False)
     path = output / 'boundary.json'
     def save():
@@ -84,30 +84,45 @@ def main():
     wire, planes, ranks, valid = host_inputs()
     report['input_sha256'] = digest((wire, planes, ranks, valid))
 
-    def adapter(x):
-        return pallas_wire_to_planes(x[0])[None]
-    call = jax.jit(jax.shard_map(adapter, mesh=mesh, in_specs=(spec,),
-                                out_specs=spec, check_vma=False))
-    arg = jax.device_put(wire, sharding)
-    lowered = call.lower(arg)
-    (output / 'adapter.mlir').write_text(lowered.as_text())
-    exe = lowered.compile()
-    (output / 'adapter.hlo.txt').write_text(exe.as_text())
-    actual = np.asarray(jax.block_until_ready(exe(arg)))
-    report['stages']['adapter'] = assess(actual, planes)
-    save()
+    def run_stage(name, local_call, inputs, expected, *, dtype=np.uint32, file_stem=None):
+        stem = file_stem or name
+        report['stages'][name] = dict(exact=False, status='lowering')
+        save()
+        call = jax.jit(jax.shard_map(local_call, mesh=mesh, in_specs=(spec,) * len(inputs),
+                                    out_specs=spec, check_vma=False))
+        args = tuple(jax.device_put(x, sharding) for x in inputs)
+        lowered = call.lower(*args)
+        (output / f'{stem}.mlir').write_text(lowered.as_text())
+        report['stages'][name]['status'] = 'compiling'
+        save()
+        exe = lowered.compile()
+        (output / f'{stem}.hlo.txt').write_text(exe.as_text())
+        report['stages'][name]['status'] = 'executing'
+        save()
+        actual = np.asarray(jax.block_until_ready(exe(*args)))
+        report['stages'][name] = assess(actual, expected, dtype=dtype)
+        report['stages'][name]['status'] = 'complete'
+        save()
+
+    run_stage('adapter', lambda x: pallas_wire_to_planes(x[0])[None], (wire,), planes)
 
     def group(x, r, v):
         return pallas_group_final_records(x[0], r[0], v[0])[None]
-    call = jax.jit(jax.shard_map(group, mesh=mesh, in_specs=(spec, spec, spec),
-                                out_specs=spec, check_vma=False))
-    args = tuple(jax.device_put(x, sharding) for x in (planes, ranks, valid))
-    lowered = call.lower(*args)
-    (output / 'group.mlir').write_text(lowered.as_text())
-    exe = lowered.compile()
-    (output / 'group.hlo.txt').write_text(exe.as_text())
-    actual = np.asarray(jax.block_until_ready(exe(*args)))
-    report['stages']['group_from_host_planes'] = assess(actual, host_grouped(planes, ranks, valid))
+    run_stage('group_from_host_planes', group, (planes, ranks, valid),
+              host_grouped(planes, ranks, valid), file_stem='group')
+    run_stage('inverse_from_host_planes', lambda x: pallas_planes_to_wire(x[0])[None],
+              (planes,), wire, dtype=np.uint8)
+
+    # Joining pairs of recorded rows covers both production lengths, all four
+    # byte offsets within a word and targets spanning two 128-byte tiles.
+    wide = wire.reshape(8, -1, 256)
+    for state_len, rows in ((120, wire), (125, wide), (150, wide), (127, wide)):
+        def unpack(x):
+            _, targets = pallas_unpack_response(x[0], state_len=state_len)
+            return targets[None]
+        expected = rows[:, :, state_len:state_len + 4].copy().view('<u4').transpose(0, 2, 1)
+        run_stage(f'target_at_{state_len}', unpack, (rows,), expected)
+
     report['exact'] = all(stage['exact'] for stage in report['stages'].values())
     save()
     if not report['exact']:

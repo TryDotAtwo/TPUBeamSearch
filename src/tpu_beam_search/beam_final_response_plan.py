@@ -5,7 +5,7 @@ from .beam_final_response_routing import pallas_prepare_final_response_exchange
 
 
 def pallas_final_response_plan(parents,generators,snapshots,counts,error,target_counts,
-                               *,state_len,world_size,interpret=False):
+                               *,state_len,world_size,interpret=False,parent_count=None):
     """Return grouped response planes, intervals and local error.
 
     `error` MUST be the final common error from the paired request/history
@@ -27,6 +27,7 @@ def pallas_final_response_plan(parents,generators,snapshots,counts,error,target_
         raise ValueError('invalid final response plan geometry')
     wire,validation,control,requests = pallas_materialize_final_snapshots(
         parents,generators,snapshots,counts,error,target_counts[:1],
-        state_len=state_len,interpret=interpret,return_counts=target_counts)
+        state_len=state_len,interpret=interpret,return_counts=target_counts,
+        parent_count=parent_count)
     return pallas_prepare_final_response_exchange(wire,requests,control,validation,
         world_size=world_size,interpret=interpret)

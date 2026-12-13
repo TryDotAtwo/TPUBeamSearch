@@ -4,6 +4,30 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 
+@pytest.mark.parametrize('parent_count,request_count,errors_count,first', [
+    (0, 2, 2, 0),
+    (1, 2, 1, 1),
+    (2, 2, 0, 0xffffffff),
+    (3, 0, 1, 0),
+])
+def test_materialize_checks_logical_parent_count_before_dma(parent_count, request_count,
+                                                             errors_count, first):
+    from tpu_beam_search.beam_final_materialize import pallas_materialize_final
+    parents = jnp.full((2, 128), 7, jnp.uint8)
+    generators = jnp.arange(128, dtype=jnp.int32)[None, :]
+    requests = jnp.zeros((4, 128), jnp.uint32).at[0, 1].set(1)
+    wire, errors = pallas_materialize_final(
+        parents, generators, requests, jnp.array([request_count], jnp.uint32),
+        jnp.array([1], jnp.uint32), state_len=120,
+        parent_count=jnp.array([parent_count], jnp.uint32), interpret=True)
+    assert int(errors[0, 0]) == errors_count
+    assert int(errors[1, 0]) == first
+    if errors_count:
+        np.testing.assert_array_equal(wire, 0)
+    else:
+        np.testing.assert_array_equal(np.asarray(wire)[:2, :120], 7)
+
+
 @pytest.mark.parametrize('route,bound,accepted',[(1,2,True),(1,1,False),(2,2,False),(1<<24,2,False)])
 def test_materialize_routed_bounds_gate_whole_wire(route,bound,accepted):
     from tpu_beam_search.beam_final_materialize import pallas_materialize_final

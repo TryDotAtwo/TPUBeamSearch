@@ -56,6 +56,15 @@ class LayerNormResidualWeights(NamedTuple):
     second: LayerNormDenseWeights
 
 
+class NativeLayerNormWeights(NamedTuple):
+    """MultiGPU's two-stage LayerNorm MLP with a folded position/class input."""
+
+    input: LayerNormDenseWeights
+    hidden: LayerNormDenseWeights
+    residuals: tuple[LayerNormResidualWeights, ...]
+    output: DenseWeights
+
+
 class LayerNormStream1Weights(NamedTuple):
     embedding: jax.Array
     input: LayerNormDenseWeights

@@ -13,9 +13,14 @@ from tpu_beam_search.beam_s5_epoch import make_s5_epoch_call
 
 def fixtures():
     hist = np.zeros((8,2,128),np.uint32)
-    hist[5,0,5] = 9
     hist_b = np.zeros_like(hist)
     hist_active = np.zeros((8,1,128),np.uint32)
+    # Rank 5 has the same score-2 hash in both banks. Rank 2 owns a separate
+    # score-2 hash. Only rank 5's B bank adds a third distinct hash at score 5.
+    hist[2,0,2] = hist[5,0,2] = hist_b[5,1,2] = 1
+    hist_b[5,1,5] = 1
+    hist_active[5,0,1] = 1
+    hist_b[5,0,0] = hist[5,1,0] = 41  # poison the inactive versions
     a,b = np.zeros_like(hist),np.zeros_like(hist)
     active = np.zeros_like(hist_active)
     beam = np.zeros_like(hist)
@@ -53,7 +58,7 @@ def main():
         jax=jax.__version__,jaxlib=importlib.metadata.version('jaxlib'),
         libtpu=importlib.metadata.version('libtpu'),
         devices=[dict(id=d.id,kind=d.device_kind) for d in devices],
-        scope='serialized S5 state-carry epochs, frozen histograms; not concurrent writer/reader or full beam',
+        scope='serialized S5 epochs with overlapping physical A/B and disjoint rank histograms',
         explicit_hbm_output=options.explicit_hbm_output,exact=False,cases=[])
     def save():
         (output/'s5_epoch.json').write_text(json.dumps(report,indent=2))

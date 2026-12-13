@@ -1,11 +1,13 @@
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from tpu_beam_search import beam_collector as module
 from test_beam_hash import oracle
 
 
-def test_hash_collector_fills_siblings_then_rejects_whole_input():
+@pytest.mark.parametrize('resident', [False, True])
+def test_hash_collector_fills_siblings_then_rejects_whole_input(resident):
     assert hasattr(module,'pallas_collect')
     words = np.random.default_rng(128).integers(0,2**32,(8,256),dtype=np.uint32)
     valid,shards = 213,3
@@ -24,7 +26,8 @@ def test_hash_collector_fills_siblings_then_rejects_whole_input():
     ea,eb,ec = a.copy(),b.copy(),c.copy()
     for step in range(3):
         a,b,c,f = module.pallas_collect(
-            *(jnp.asarray(x) for x in (a,b,words,c,count)),interpret=True)
+            *(jnp.asarray(x) for x in (a,b,words,c,count)),interpret=True,
+            experimental_resident=resident)
         if step < 2:
             for s,g in enumerate(groups):
                 (ea if step == 0 else eb)[s,:,:g.shape[1]] = g

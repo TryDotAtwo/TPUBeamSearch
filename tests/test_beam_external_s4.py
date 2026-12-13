@@ -5,6 +5,17 @@ import jax.numpy as jnp
 import numpy as np
 
 
+def test_unset_s4_cutoff_drops_invalid_score_but_keeps_valid_winner_for_same_hash():
+    from tpu_beam_search.beam_external_sort import pallas_external_stream4_dedup
+    maximum = 0xffffffff
+    records = np.zeros((8,128),np.uint32)
+    records[0,:3],records[6,:3] = [2,1,1],[maximum,maximum,maximum-1]
+    out,count = pallas_external_stream4_dedup(jnp.asarray(records),jnp.uint32([3]),
+                                               jnp.uint32([maximum]),interpret=True)
+    assert int(count[0,0]) == 1
+    np.testing.assert_array_equal(out[:,0],records[:,2])
+
+
 def test_external_s4_uses_parent_high_low_route_not_payload_and_keeps_all_unique():
     from tpu_beam_search import beam_external_sort as module
     assert hasattr(module,'pallas_external_stream4_dedup')

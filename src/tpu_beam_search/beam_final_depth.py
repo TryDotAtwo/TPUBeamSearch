@@ -1,34 +1,25 @@
 """Frozen final selection through checked private frontier/history outputs."""
-import jax
-import jax.numpy as jnp
-from jax import lax
-from jax.experimental import pallas as pl
-
+from .beam_final_boundaries import pallas_local_target_count
 from .beam_final_selection import make_final_selection_call
+from .beam_final_threshold import FINAL_SCORE_BINS
 from .beam_final_delivery import pallas_final_delivery_plan
 from .beam_final_delivery_exchange import pallas_prepare_delivery_exchange
 from .beam_final_materialization_epochs import make_final_materialization_epochs
 
 
-def make_final_depth_call(mesh, *, state_len, move_count, interpret=False):
+def make_final_depth_call(mesh, *, state_len, move_count, bins=FINAL_SCORE_BINS,
+                          return_threshold=False, interpret=False):
     """Execute final selection, routing and both materialization streams.
 
     The resident inputs must already be frozen after S4/S5 work and DMA drains.
     The returned state remains private until the host publication boundary
-    accepts it. This function does not construct or reuse scratch arenas.
+    accepts it. With return_threshold=True the last output is the freshly
+    selected global cutoff on the merged survivors.
     """
-    select=make_final_selection_call(mesh,interpret=interpret)
+    select=make_final_selection_call(mesh,bins=bins,return_threshold=True,interpret=interpret)
 
-    def local_target(counts,out):
-        rank=jnp.int32(0) if mesh.size==1 else lax.axis_index('core')
-        out[0]=jnp.sum(jnp.where(jnp.arange(128)==rank,counts[0,:],
-                                    jnp.uint32(0)).astype(jnp.int32)).astype(jnp.uint32)
-    target_call=pl.pallas_call(local_target,
-        out_shape=jax.ShapeDtypeStruct((1,),jnp.uint32),
-        interpret=interpret,name='beam_final_local_target_count')
-
-    def call(a,b,controls,threshold,beam,prior_error,parents,generators,state):
-        packed,keep,error,counts=select(a,b,controls,threshold,beam,prior_error)
+    def call(a,b,controls,threshold,beam,prior_error,parents,generators,state,*,parent_count=None):
+        packed,keep,error,counts,cutoff=select(a,b,controls,threshold,beam,prior_error)
         plan=pallas_final_delivery_plan(packed,keep,error,
             world_size=mesh.size,interpret=interpret)
         prepared=pallas_prepare_delivery_exchange(plan,
@@ -37,9 +28,10 @@ def make_final_depth_call(mesh, *, state_len, move_count, interpret=False):
             move_count=move_count,request_capacity=prepared[0].shape[1],
             history_capacity=prepared[2].shape[1],interpret=interpret)
         target_counts=plan.target_counts[0,:mesh.size]
-        local_count=target_call(plan.target_counts)
+        local_count=pallas_local_target_count(target_counts,interpret=interpret)
         state,response_error,history_error=epochs(state,parents,generators,
-            prepared,target_counts,local_count)
-        return state,target_counts,keep,counts,response_error,history_error
+            prepared,target_counts,local_count,parent_count=parent_count)
+        output=state,target_counts,keep,counts,response_error,history_error
+        return (*output,cutoff) if return_threshold else output
 
     return call

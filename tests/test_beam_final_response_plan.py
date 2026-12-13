@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 
-@pytest.mark.parametrize('failure', [None, 'late_history', 'target', 'receive_count'])
+@pytest.mark.parametrize('failure', [None, 'late_history', 'target', 'receive_count', 'logical_parent'])
 def test_received_requests_authorize_responses_only_after_all_local_gates(failure):
     from tpu_beam_search.beam_final_response_plan import pallas_final_response_plan
     from tpu_beam_search.beam_final_transport import pallas_planes_to_wire
@@ -24,9 +24,10 @@ def test_received_requests_authorize_responses_only_after_all_local_gates(failur
     if failure == 'late_history': error[0,0] = 1
     if failure == 'target': targets[1] = 1
     if failure == 'receive_count': counts[1,0,0] = 129
+    parent_count = jnp.array([1 if failure == 'logical_parent' else 2], jnp.uint32)
     grouped,intervals,error = map(np.asarray, pallas_final_response_plan(
         *map(jnp.asarray,(parents,generators,snapshots,counts,error,targets)),
-        state_len=120,world_size=2,interpret=True))
+        state_len=120,world_size=2,parent_count=parent_count,interpret=True))
     assert error[0,0] == int(failure is not None)
     assert not error[0,1:].any()
     if failure is not None:

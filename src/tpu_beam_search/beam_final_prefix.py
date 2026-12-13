@@ -1,8 +1,8 @@
 """Exact rank-major phase prefixes from already exchanged local counts."""
 import jax
-from jax import lax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from .beam_histogram_pair_sum import add_count_pairs, inclusive_count_pairs
 
 
 def pallas_final_prefixes(counts,*,world_size,interpret=False):
@@ -15,23 +15,20 @@ def pallas_final_prefixes(counts,*,world_size,interpret=False):
     """
     if counts.shape != (2,128) or counts.dtype != jnp.uint32 or not 1<=world_size<=128:
         raise ValueError('invalid final prefix ABI')
-    def add(x,y):
-        lo = x[0]+y[0]
-        return lo,x[1]+y[1]+(lo<x[0]).astype(jnp.uint32)
     def kernel(c,b,t):
         lanes = jnp.arange(128,dtype=jnp.int32)
         valid = lanes<world_size
         less_total = (jnp.uint32(0),jnp.uint32(0))
         for phase in range(2):
             values = jnp.where(valid,c[phase,:],jnp.uint32(0))
-            lo,hi = lax.associative_scan(add,(values,jnp.zeros_like(values)))
+            lo,hi = inclusive_count_pairs(values,jnp.zeros_like(values))
             total = (lo[-1],hi[-1])
             exlo = lo-values
             exhi = hi-(lo<values).astype(jnp.uint32)
             if phase == 0:
                 less_total = total
             else:
-                exlo,exhi = add((exlo,exhi),less_total)
+                exlo,exhi = add_count_pairs(exlo,exhi,*less_total)
             b[2*phase,:] = jnp.where(valid,exlo,jnp.uint32(0))
             b[2*phase+1,:] = jnp.where(valid,exhi,jnp.uint32(0))
             t[2*phase,:] = jnp.where(lanes==0,total[0],jnp.uint32(0))

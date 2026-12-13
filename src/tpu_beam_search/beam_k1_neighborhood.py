@@ -27,7 +27,7 @@ def prepare_k1_neighborhood(central,generators,zobrist,*,state_len,radius,max_en
         raise ValueError('central must be a nonempty uint8 state')
     width = central.size
     state_len = _integer(state_len,1,width)
-    if (generators.ndim != 2 or not 1 <= generators.shape[0] <= 32
+    if (generators.ndim != 2 or not 1 <= generators.shape[0] <= 255
             or generators.shape[1] != width or generators.dtype != np.int32
             or not np.all(np.sort(generators,axis=1) == np.arange(width)[None])
             or np.any(generators[:,:state_len] >= state_len) or np.any(central[state_len:])):

@@ -1,7 +1,24 @@
-"""Exact sum of received uint32-pair histograms; transport is separate."""
+"""Exact addition and prefix sums of beam counts stored as low/high uint32."""
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+
+
+def add_count_pairs(low, high, other_low, other_high):
+    total = low + other_low
+    return total, high + other_high + (total < low).astype(jnp.uint32)
+
+
+def inclusive_count_pairs(low, high):
+    """Inclusive uint64 prefix sum along the last 128 lanes of a TPU tile."""
+    # Keep all intermediates nonempty. A tuple associative_scan produces
+    # zero-size slices that the TPU Mosaic lowering rejects.
+    for distance in (1, 2, 4, 8, 16, 32, 64):
+        zeros = jnp.zeros_like(low[..., :distance])
+        shifted_low = jnp.concatenate((zeros, low[..., :-distance]), axis=-1)
+        shifted_high = jnp.concatenate((zeros, high[..., :-distance]), axis=-1)
+        low, high = add_count_pairs(low, high, shifted_low, shifted_high)
+    return low, high
 
 
 def pallas_sum_histogram_pairs(pairs,*,interpret=False):
@@ -18,9 +35,7 @@ def pallas_sum_histogram_pairs(pairs,*,interpret=False):
         low = jnp.zeros((128,),jnp.uint32)
         high = jnp.zeros((128,),jnp.uint32)
         for rank in range(planes//2):
-            next_low = low+source[2*rank]
-            high = high+source[2*rank+1]+(next_low < low).astype(jnp.uint32)
-            low = next_low
+            low,high = add_count_pairs(low, high, source[2*rank], source[2*rank+1])
         out[...] = jnp.stack((low,high))
     return pl.pallas_call(kernel,
         out_shape=jax.ShapeDtypeStruct((2,width),jnp.uint32),

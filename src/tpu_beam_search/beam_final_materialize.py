@@ -8,7 +8,7 @@ from .beam_final_error_summary import pallas_final_error_summary
 
 
 def pallas_materialize_final(parents,generators,requests,count,target_count,*,state_len,interpret=False,
-                             return_counts=None):
+                             return_counts=None,parent_count=None):
     """Whole invalid batch yields zero wire and error summary, no parent DMA.
 
     Caller validates permutations and return ranks and gates sending on errors.
@@ -16,15 +16,22 @@ def pallas_materialize_final(parents,generators,requests,count,target_count,*,st
     frontier scatter; one DMA per valid request is a diagnostic baseline.
     With return_counts, target bounds and route bits are validated before DMA;
     otherwise the original scalar target bound/caller route contract applies.
+    When supplied, parent_count is this rank's logical frontier size. The
+    whole batch is rejected before DMA if any request exceeds that size, or
+    if the logical size exceeds the physical arena, including an empty batch.
     """
     if (parents.ndim != 2 or parents.dtype != jnp.uint8 or not 0 < parents.shape[0] < 0x7fffffff
             or parents.shape[1]%128 or not 0 < state_len <= parents.shape[1]-4
             or generators.ndim != 2 or generators.shape[1] != parents.shape[1]
             or generators.dtype != jnp.int32):
         raise ValueError('invalid final parent/generator ABI')
-    reasons = pallas_validate_final_requests(requests,count,
-        jnp.array([parents.shape[0],0],jnp.uint32),target_count,
-        move_count=generators.shape[0],interpret=interpret,return_counts=return_counts)
+    if parent_count is not None and (parent_count.shape != (1,) or parent_count.dtype != jnp.uint32):
+        raise ValueError('logical parent count must be uint32 [1]')
+    frontier_size = (jnp.array([parents.shape[0],0],jnp.uint32) if parent_count is None
+                     else jnp.concatenate((parent_count,jnp.zeros((1,),jnp.uint32))))
+    reasons = pallas_validate_final_requests(requests,count,frontier_size,target_count,
+        move_count=generators.shape[0],interpret=interpret,return_counts=return_counts,
+        parent_capacity=parents.shape[0])
     errors = pallas_final_error_summary(reasons,interpret=interpret)
     width,n = parents.shape[1],requests.shape[1]
     def kernel(p,g,r,c,e,out,staging,sem):

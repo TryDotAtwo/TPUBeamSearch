@@ -32,7 +32,7 @@ def make_final_materialization_epochs(mesh, *, state_len, move_count,
         out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
         interpret=interpret,name='beam_final_epochs_prior_error')
 
-    def call(state, parents, generators, prepared, target_counts, local_target_count):
+    def call(state, parents, generators, prepared, target_counts, local_target_count, *, parent_count=None):
         requests, request_intervals, history, history_intervals, plan_error = prepared
         if requests.shape[1] != request_capacity or history.shape[1] != history_capacity:
             raise ValueError('prepared exchange capacity mismatch')
@@ -44,7 +44,7 @@ def make_final_materialization_epochs(mesh, *, state_len, move_count,
 
         def body(epoch, current):
             return round_call(current, parents, generators, prepared,
-                              target_counts, jnp.asarray([epoch], jnp.uint32))
+                              target_counts, jnp.asarray([epoch], jnp.uint32), parent_count=parent_count)
 
         state = lax.fori_loop(0, rounds[0].astype(jnp.int32), body, state)
         common, response_local, history_local = finish(

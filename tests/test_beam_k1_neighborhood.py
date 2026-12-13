@@ -64,3 +64,19 @@ def test_generated_neighborhood_is_queryable_by_pallas_lookup():
     expected = np.zeros((1,128),np.uint32)
     expected[0,:6] = 1
     np.testing.assert_array_equal(actual,expected)
+
+
+def test_k1_lookup_is_usable_under_an_outer_jit():
+    import jax
+    import jax.numpy as jnp
+    from tpu_beam_search.beam_k1_neighborhood import prepare_k1_neighborhood
+    from tpu_beam_search.beam_k1_lookup import pallas_k1_contains
+    central, g, z = inputs()
+    neighborhood = prepare_k1_neighborhood(central, g, z, state_len=3,
+                                           radius=1, max_entries=6, bucket_count=8)
+    queries = np.zeros((4, 128), np.uint32)
+    queries[:, 0] = np.asarray(next(iter(neighborhood.suffix_by_hash)), np.uint32)
+    call = jax.jit(lambda hashes, table: pallas_k1_contains(hashes, table,
+        jnp.array([1], jnp.uint32), bucket_count=8, interpret=True))
+    actual = call(jnp.asarray(queries), jnp.asarray(neighborhood.table.words))
+    assert int(actual[0, 0]) == 1

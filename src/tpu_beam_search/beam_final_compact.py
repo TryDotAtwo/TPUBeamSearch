@@ -26,14 +26,14 @@ def pallas_final_compact(meta,indices,valid,*,interpret=False):
     tiles=capacity//128
     def prepare(m,i,v,out):
         tile=pl.program_id(0)
-        live=(tile<2*shards*tiles)&(v[0,0,:]!=0)
-        out[...] = jnp.concatenate((m[:,0,:],i[0,:,0,:],live.astype(jnp.uint32)[None,:]))
+        live=(tile<2*shards*tiles)&(v[0,0,0,:]!=0)
+        out[...] = jnp.concatenate((m[:,0,0,:],i[0,:,0,0,:],live.astype(jnp.uint32)[None,:]))
     prepared=pl.pallas_call(prepare,out_shape=jax.ShapeDtypeStruct((11,n),jnp.uint32),
-        in_specs=(pl.BlockSpec((8,1,128),lambda t:(0,(t//tiles)%shards,t%tiles)),
-                  pl.BlockSpec((1,2,1,128),lambda t:(jnp.minimum(t//(shards*tiles),1),0,(t//tiles)%shards,t%tiles)),
-                  pl.BlockSpec((1,1,128),lambda t:(jnp.minimum(t//(shards*tiles),1),(t//tiles)%shards,t%tiles))),
+        in_specs=(pl.BlockSpec((8,1,1,128),lambda t:(0,(t//tiles)%shards,0,t%tiles)),
+                  pl.BlockSpec((1,2,1,1,128),lambda t:(jnp.minimum(t//(shards*tiles),1),0,(t//tiles)%shards,0,t%tiles)),
+                  pl.BlockSpec((1,1,1,128),lambda t:(jnp.minimum(t//(shards*tiles),1),(t//tiles)%shards,0,t%tiles))),
         out_specs=pl.BlockSpec((11,128),lambda t:(0,t)),grid=(n//128,),
-        interpret=interpret,name='beam_final_compact_prepare')(meta,indices,valid)
+        interpret=interpret,name='beam_final_compact_prepare')(meta[:,:,None,:],indices[:,:,:,None,:],valid[:,:,None,:])
     sorted_data=pallas_external_bitonic_sort(prepared,key_planes=(10,9,8),validity_plane=10,interpret=interpret)
     def clear(x,out):
         out[...] = jnp.where((x[10,:]!=0)[None,:],x[...],jnp.uint32(0))

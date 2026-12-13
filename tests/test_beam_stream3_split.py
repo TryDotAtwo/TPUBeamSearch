@@ -1,12 +1,44 @@
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from tpu_beam_search import beam_stream3
 
 from tpu_beam_search.beam_stream3 import (
     pallas_stream3_split,
     pallas_stream3_wire_slots,
 )
 from tpu_beam_search.beam_types import pack_candidates
+
+
+@pytest.mark.parametrize('amounts,offsets,failed', [
+    ([0, 1, 2], [0, 0, 1, 3], False),
+    ([1, 0, 0], [0, 1, 1, 1], True),        # Local records never go on the wire.
+    ([0, 2, 4], [0, 0, 1, 5], True),        # Overlapping peer packets.
+    ([0, 1, 1], [0, 0, 3, 4], True),        # Gap in the grouped send buffer.
+    ([0, 80, 60], [0, 0, 80, 140], True),   # Last peer exceeds the actual send buffer.
+    ([0, 1, 0xffffffff], [0, 0, 1, 0], True)])
+def test_occupied_stream3_send_intervals_cover_exactly_one_bounded_prefix(amounts, offsets, failed):
+    counts = np.zeros((1, 128), np.uint32)
+    starts = np.zeros_like(counts)
+    counts[0, :3] = amounts
+    starts[0, :4] = offsets
+    error = beam_stream3.pallas_stream3_send_error(jnp.asarray(counts), jnp.asarray(starts),
+        local_rank=0, world_size=3, capacity=128, interpret=True)
+    expected = np.zeros((1, 128), np.uint32)
+    expected[0, 0] = failed
+    np.testing.assert_array_equal(error, expected)
+
+
+def test_send_prefix_can_span_two_aligned_peer_control_vectors():
+    counts = np.zeros((1, 256), np.uint32)
+    counts[0, 127:129] = [125, 3]
+    starts = np.zeros_like(counts)
+    starts[0, 128:130] = [125, 128]
+    for terminal, failed in ((128, False), (127, True)):
+        starts[0, 129] = terminal
+        error = beam_stream3.pallas_stream3_send_error(jnp.asarray(counts), jnp.asarray(starts),
+            local_rank=1, world_size=129, capacity=128, interpret=True)
+        assert bool(error[0, 0]) == failed
 
 
 @pytest.mark.parametrize('count,world,rank', [(7, 8, 3), (7, 1, 0), (0, 8, 3)])

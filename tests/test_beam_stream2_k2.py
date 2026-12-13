@@ -7,6 +7,17 @@ from tpu_beam_search.beam_k1_neighborhood import prepare_k1_neighborhood
 from tpu_beam_search.beam_suffix_table import prepare_k2_suffix_table
 
 
+@pytest.mark.parametrize('suffix_id', [0, 1, 127])
+def test_immediate_then_suffix_uses_source_index_order(suffix_id):
+    from tpu_beam_search.beam_stream2_k2 import pallas_compose_immediate_suffix
+    rng = np.random.default_rng(20261120)
+    generators = np.stack([rng.permutation(128) for _ in range(3)]).astype(np.int32)
+    projection = np.stack([rng.permutation(128) for _ in range(128)], axis=1).astype(np.int32)
+    actual = pallas_compose_immediate_suffix(jnp.asarray(generators), jnp.asarray(projection),
+                                            suffix_id=suffix_id, interpret=True)
+    np.testing.assert_array_equal(actual, generators[:, projection[:, suffix_id]])
+
+
 @pytest.mark.parametrize('parent_count,radius', [(0,2),(3,0),(3,2)])
 def test_complete_diagnostic_k2_preserves_hashes_and_first_suffix(parent_count,radius):
     from tpu_beam_search.beam_stream2_k2 import pallas_hash_k2_goal

@@ -141,6 +141,26 @@ def pallas_external_bitonic_sort(data, *, key_planes, tile_candidates=128,
     return result
 
 
+def pallas_sort_unique_candidates(data, *, mode, tile_candidates=128, interpret=False):
+    """Select one winner per hash, then compact in ascending Hash128 order.
+
+    Validity is plane 9. Stream3 breaks score ties by source payload in plane 8,
+    Stream4 by high/low parent and packed route. Plane 10 holds input position.
+    """
+    if mode == 'stream3':
+        keys = (9, 3, 2, 1, 0, 6, 8, 10)
+    elif mode == 'stream4':
+        keys = (9, 3, 2, 1, 0, 6, 5, 4, 7, 10)
+    else:
+        raise ValueError('unknown candidate winner order')
+    data = pallas_external_bitonic_sort(data, key_planes=keys, validity_plane=9,
+        tile_candidates=tile_candidates, interpret=interpret)
+    data = pallas_mark_sorted_unique(data, tile_candidates=tile_candidates,
+                                     interpret=interpret)
+    return pallas_external_bitonic_sort(data, key_planes=(9, 10), validity_plane=9,
+        tile_candidates=tile_candidates, interpret=interpret)
+
+
 def pallas_external_stream3_dedup(words, payload, count, threshold, *,
                                   tile_candidates=128, interpret=False):
     return _pallas_external_dedup(words,payload,count,threshold,
@@ -184,6 +204,9 @@ def _pallas_external_dedup(words,payload,count,threshold,*,mode,
                  + jnp.arange(tile_candidates, dtype=jnp.int32)).astype(jnp.uint32)
         value = w[...]
         valid = (index < c[0]) & (value[6] <= t[0])
+        if mode == 'stream4':
+            # CUDA drops a reduced UINT32_MAX winner, including at an unset cutoff.
+            valid &= value[6] != jnp.uint32(0xffffffff)
         out[...] = jnp.concatenate((value, p[...],
             valid[None, :].astype(jnp.uint32), index[None, :]), axis=0)
 
@@ -194,15 +217,8 @@ def _pallas_external_dedup(words,payload,count,threshold,*,mode,
                   pl.BlockSpec((1,), lambda b: (0,))),
         out_specs=data_spec, grid=(tiles,), interpret=interpret,
         name='beam_external_threshold')(words, payload, count, threshold)
-    keys = ((9,3,2,1,0,6,8,10) if mode == 'stream3'
-            else (9,3,2,1,0,6,5,4,7,10))
-    data = pallas_external_bitonic_sort(data,
-        key_planes=keys, validity_plane=9,
+    data = pallas_sort_unique_candidates(data, mode=mode,
         tile_candidates=tile_candidates, interpret=interpret)
-    data = pallas_mark_sorted_unique(data, tile_candidates=tile_candidates,
-                                     interpret=interpret)
-    data = pallas_external_bitonic_sort(data, key_planes=(9, 10),
-        validity_plane=9, tile_candidates=tile_candidates, interpret=interpret)
 
     def finish(records, out, counts):
         value = records[...]

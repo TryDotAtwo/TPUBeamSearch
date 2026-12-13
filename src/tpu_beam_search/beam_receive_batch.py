@@ -62,7 +62,8 @@ def pallas_compact_received(snapshots,counts,receiver_rank,*,interpret=False):
     return packed,total
 
 
-def pallas_collect_received(a,b,wire_output,controls,counts,receiver_rank,*,interpret=False):
+def pallas_collect_received(a,b,wire_output,controls,counts,receiver_rank,*,interpret=False,
+                            experimental_resident=False):
     """Consume the exchange ABI: two reusable slots followed by epoch snapshots.
 
     ACK already follows snapshot completion in this transport. This collector
@@ -73,4 +74,5 @@ def pallas_collect_received(a,b,wire_output,controls,counts,receiver_rank,*,inte
     if wire_output.ndim != 3 or wire_output.shape[0] != counts.shape[0]+2:
         raise ValueError('wire output must contain two slots plus all snapshots')
     packed,total = pallas_compact_received(wire_output[2:],counts,receiver_rank,interpret=interpret)
-    return pallas_collect(a,b,packed,controls,total,interpret=interpret)
+    return pallas_collect(a,b,packed,controls,total,interpret=interpret,
+                          experimental_resident=experimental_resident)

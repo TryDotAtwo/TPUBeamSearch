@@ -3,6 +3,8 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
+from .beam_final_transport import _wire_tile_to_planes
+
 
 def _check(states,state_len):
     if (states.ndim != 2 or states.dtype != jnp.uint8 or not states.shape[0]
@@ -33,12 +35,20 @@ def pallas_pack_response(states,targets,*,state_len,interpret=False):
 def pallas_unpack_response(wire,*,state_len,interpret=False):
     _check(wire,state_len)
     width = wire.shape[1]
+    # A four-byte target can straddle two words or two 128-byte tiles.
+    start = state_len // 128 * 128
+    end = ((state_len + 3) // 128 + 1) * 128
+    word, byte = divmod(state_len - start, 4)
+
     def kernel(s,out,target):
-        decoded = jnp.zeros((128,),jnp.uint32)
-        for byte in range(4):
-            decoded |= s[:,state_len+byte].astype(jnp.uint32)<<jnp.uint32(byte*8)
-        target[...] = decoded[None,:]
-        out[...] = jnp.where(jnp.arange(width)[None,:] < state_len,s[...],jnp.uint8(0))
+        rows = s[...]
+        planes = _wire_tile_to_planes(rows[:, start:end])
+        decoded = planes[word:word + 1, :]
+        if byte:
+            following = planes[word + 1:word + 2, :]
+            decoded = (decoded >> jnp.uint32(byte * 8)) | (following << jnp.uint32(32 - byte * 8))
+        target[...] = decoded
+        out[...] = jnp.where(jnp.arange(width)[None,:] < state_len,rows,jnp.uint8(0))
     tile = pl.BlockSpec((128,width),lambda i:(i,0))
     return pl.pallas_call(kernel,
         out_shape=(jax.ShapeDtypeStruct(wire.shape,jnp.uint8),

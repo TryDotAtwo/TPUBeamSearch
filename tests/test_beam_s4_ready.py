@@ -4,6 +4,18 @@ import jax.numpy as jnp
 import pytest
 
 
+@pytest.mark.parametrize('reserve,force,want', [(3, False, 0), (2, False, 1), (3, True, 1)])
+def test_claim_leaves_receive_reserve_in_idle_sibling(reserve, force, want):
+    from tpu_beam_search.beam_s4_ready import pallas_claim_ready
+    controls = np.zeros((8, 128), np.uint32)
+    controls[1, 0], controls[2, 0] = 126, 2
+    updated, job = pallas_claim_ready(jnp.asarray(controls), capacity=128,
+        clean_ready_threshold=128, dirty_trigger=1, receive_reserve=reserve,
+        force_dirty=force, interpret=True)
+    assert int(job[0, 0]) == want
+    assert int(updated[4, 0]) == want
+
+
 @pytest.mark.parametrize('clean,dirty,busy,current,expected,write',[
     ((0,0),(64,0),(0,0),0,0,1),
     ((0,0),(64,64),(0,0),0,1,0),

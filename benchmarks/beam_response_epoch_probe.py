@@ -87,14 +87,27 @@ def local_pack_probe(mesh):
         in_specs=(spec,spec,spec,replicated),out_specs=(spec,spec),check_vma=False))
 
 
-def local_calls(mesh):
+def local_calls(mesh, *, prepare_interpret=False, epoch_interpret=False):
     def prepare(wire,requests,control,validation):
         return tuple(x[None] for x in pallas_prepare_final_response_exchange(
-            wire[0],requests[0],control[0],validation[0],world_size=mesh.size))
-    call=make_final_response_chunk_call(mesh,wire_width=128)
+            wire[0],requests[0],control[0],validation[0],world_size=mesh.size,
+            interpret=prepare_interpret))
+    call=make_final_response_chunk_call(mesh,wire_width=128,interpret=epoch_interpret)
     def epoch(grouped,intervals,error,index):
         return tuple(x[None] for x in call(grouped[0],intervals[0],error[0],index))
     return prepare,epoch
+
+
+def sharded_calls(mesh, *, prepare_interpret=False, epoch_interpret=False):
+    spec=jax.sharding.PartitionSpec('core',None,None)
+    replicated=jax.sharding.PartitionSpec()
+    prepare,epoch=local_calls(mesh,prepare_interpret=prepare_interpret,
+                              epoch_interpret=epoch_interpret)
+    prep=jax.jit(jax.shard_map(prepare,mesh=mesh,in_specs=(spec,)*4,
+        out_specs=(spec,)*3,check_vma=False))
+    step=jax.jit(jax.shard_map(epoch,mesh=mesh,in_specs=(spec,spec,spec,replicated),
+        out_specs=(spec,spec),check_vma=False))
+    return prep,step
 
 
 def main():
@@ -117,11 +130,7 @@ def main():
     spec=jax.sharding.PartitionSpec('core',None,None)
     replicated=jax.sharding.PartitionSpec()
     sharding=jax.sharding.NamedSharding(mesh,spec)
-    prepare,epoch=local_calls(mesh)
-    prep=jax.jit(jax.shard_map(prepare,mesh=mesh,in_specs=(spec,)*4,
-        out_specs=(spec,)*3,check_vma=False))
-    step=jax.jit(jax.shard_map(epoch,mesh=mesh,in_specs=(spec,spec,spec,replicated),
-        out_specs=(spec,spec),check_vma=False))
+    prep,step=sharded_calls(mesh)
     prep_exe=step_exe=None
     for name,inputs in fixtures():
         row=dict(name=name,input_sha256=digest(inputs),epochs=[],exact=False)

@@ -47,7 +47,7 @@ def pallas_mark_final_targets(seen,control,targets,count,target_count,*,interpre
             bad=(target>=limit[0])|(target>=capacity)|(status[0,0]>=limit[0])
             @pl.when(bad)
             def invalid():
-                status[1,0]=jnp.uint32(1)
+                status[1,:]=(lanes==0).astype(jnp.uint32)
             @pl.when(~bad)
             def mark():
                 block=(target//jnp.uint32(128)).astype(jnp.int32)
@@ -56,14 +56,14 @@ def pallas_mark_final_targets(seen,control,targets,count,target_count,*,interpre
                 load.wait()
                 hit=lanes==(target%jnp.uint32(128)).astype(jnp.int32)
                 duplicate=jnp.any(hit&(tile[0,0]!=0))
-                status[1,0]=duplicate.astype(jnp.uint32)
+                status[1,:]=((lanes==0)&duplicate).astype(jnp.uint32)
                 @pl.when(~duplicate)
                 def store_mark():
                     tile[0,0,:]=jnp.where(hit,jnp.uint32(1),tile[0,0])
                     store=pltpu.make_async_copy(tile,out.at[pl.ds(block,1),:,:],sem)
                     store.start()
                     store.wait()
-                    status[0,0]=status[0,0]+jnp.uint32(1)
+                    status[0,:]=status[0,:]+(lanes==0).astype(jnp.uint32)
     hbm=pl.BlockSpec(memory_space=pltpu.HBM)
     marks,status=pl.pallas_call(kernel,
         out_shape=(jax.ShapeDtypeStruct((capacity//128,1,128),jnp.uint32),

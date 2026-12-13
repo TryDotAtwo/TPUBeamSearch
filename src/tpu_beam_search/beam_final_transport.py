@@ -6,6 +6,16 @@ preserves padding too; it does not authorize invalid rows for transmission.
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+
+def _wire_tile_to_planes(tile):
+    # Use a 32-bit transpose on v5e. Widen and narrow full rectangles so
+    # neither operation has to change the rank of an individual byte column.
+    columns = tile.astype(jnp.uint32).T
+    # TPU bitcast packs the second-minor axis, lowest byte first. The four
+    # consecutive bytes in each record now occupy one word in its output lane.
+    return pltpu.bitcast(columns.astype(jnp.uint8), jnp.uint32)
 
 
 def pallas_wire_to_planes(wire, *, interpret=False):
@@ -15,16 +25,12 @@ def pallas_wire_to_planes(wire, *, interpret=False):
     n, width = wire.shape
 
     def kernel(src, dst):
-        for word in range(width // 4):
-            value = jnp.zeros((128,), jnp.uint32)
-            for byte in range(4):
-                value |= src[:, word * 4 + byte].astype(jnp.uint32) << jnp.uint32(byte * 8)
-            dst[word, :] = value
+        dst[...] = _wire_tile_to_planes(src[...])
 
     return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((width // 4, n), jnp.uint32),
-        in_specs=(pl.BlockSpec((128, width), lambda i: (i, 0)),),
-        out_specs=pl.BlockSpec((width // 4, 128), lambda i: (0, i)),
-        grid=(n // 128,), interpret=interpret, name='beam_final_wire_to_planes')(wire)
+        in_specs=(pl.BlockSpec((128, 128), lambda row, col: (row, col)),),
+        out_specs=pl.BlockSpec((32, 128), lambda row, col: (col, row)),
+        grid=(n // 128, width // 128), interpret=interpret, name='beam_final_wire_to_planes')(wire)
 
 
 def pallas_planes_to_wire(planes, *, interpret=False):

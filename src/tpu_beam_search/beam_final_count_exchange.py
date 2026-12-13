@@ -39,7 +39,8 @@ def make_final_count_exchange(mesh, *, interpret=False):
     reordering. No local conditional skips a collective. Caller separately
     agrees errors and supplies phase counts from the same final epoch.
     """
-    exchange = make_s5_histogram_call(mesh,width=128,interpret=interpret,return_wire=True)
+    exchange = make_s5_histogram_call(mesh,width=128,interpret=interpret,return_wire=True,
+                                      explicit_hbm_output=True)
     def call(counts):
         return pallas_rank_order_final_counts(exchange(counts),
             rank=0 if mesh.size == 1 else None,interpret=interpret)

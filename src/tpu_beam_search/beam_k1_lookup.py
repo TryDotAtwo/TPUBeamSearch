@@ -21,19 +21,22 @@ def pallas_k1_contains(hashes,table,count,*,bucket_count,interpret=False):
         raise ValueError('invalid K1 table/count ABI')
     capacity = hashes.shape[1]
     def kernel(h,k,t,n,out,window,sem):
+        tile_offset = pl.program_id(0) * 128
         lanes = jnp.arange(128,dtype=jnp.int32)
         out[...] = jnp.zeros((1,128),jnp.uint32)
         def at_lane(row,index):
             return jnp.sum(jnp.where(lanes == index,row,jnp.uint32(0)).astype(jnp.int32)).astype(jnp.uint32)
         def query(index,_):
-            @pl.when((pl.program_id(0)*128+index).astype(jnp.uint32) < n[0])
+            @pl.when((tile_offset+index).astype(jnp.uint32) < n[0])
             def valid_query():
                 fingerprint = at_lane(k[0],index)
                 query_hash = tuple(at_lane(h[row],index) for row in range(4))
                 hit = jnp.bool_(False)
                 for choice in (1,2):
                     base = at_lane(k[choice],index)*jnp.uint32(4)
-                    start = (base&jnp.uint32(0xffffff80)).astype(jnp.int32)
+                    # Masking the low seven bits proves this DMA starts on a
+                    # 128-word tile, even when the table spans several tiles.
+                    start = pl.multiple_of((base&jnp.uint32(0xffffff80)).astype(jnp.int32), 128)
                     copy = pltpu.make_async_copy(t.at[:,pl.ds(start,128)],window,sem)
                     copy.start()
                     copy.wait()

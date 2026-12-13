@@ -1,0 +1,1066 @@
+{
+  "donor_commit": "0eafb19369262a7d254058a0b4839bea7dfa3334",
+  "capacity_per_physical_bank": 128,
+  "score_bin_count": 307201,
+  "gpu_driver_sm": "NVIDIA GeForce RTX 3070 Laptop GPU, 572.70, 8.6",
+  "binary_sha256": "d90374fc5dd661498ef22bffb9c4cf643b7c031c06c51398b1812394b996e7b6",
+  "scope": "Local CUDA kernels and verbatim rank-local dispatcher decisions. The agreed request and incoming metadata are fixture inputs. No peer or NCCL transport executes.",
+  "fields": {
+    "admission": [
+      "reserved",
+      "rejected_before_launch",
+      "room_after"
+    ],
+    "pressure_counts": [
+      "clean_a",
+      "clean_b",
+      "dirty_a",
+      "dirty_b"
+    ],
+    "threshold": [
+      "cutoff",
+      "initialized",
+      "active_slot"
+    ],
+    "bounds_status": [
+      "ok",
+      "send_over",
+      "recv_over",
+      "uint32_offset_over"
+    ]
+  },
+  "cases": {
+    "pressure": [
+      {
+        "name": "crossing_admits",
+        "input": {
+          "batch": 42,
+          "ppm": 2000000,
+          "beam": 3,
+          "prior": 4294967295,
+          "initialized": 0,
+          "jobs": 0,
+          "agreed": 2,
+          "tail": 0,
+          "clean_a": [],
+          "dirty_a": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0],
+            [1, 0, 0, 0, 10, 0, 100, 0]
+          ],
+          "clean_b": [],
+          "dirty_b": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ]
+        },
+        "cuda": {
+          "credits": [42, 84, 126],
+          "room_before": [0],
+          "request": [2, 2],
+          "pre_counts": [3, 4, 0, 0],
+          "pre_active": [0, 1],
+          "pre_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "pre_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "pre_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "pre_b_hist": [
+            [1, 2],
+            [258, 2]
+          ],
+          "conservative_hist": [
+            [0, 1],
+            [1, 1],
+            [258, 2]
+          ],
+          "published_input_hist": [
+            [0, 1],
+            [1, 2],
+            [257, 1],
+            [258, 2]
+          ],
+          "admission": [1, 0, 1],
+          "threshold": [1, 1, 1],
+          "post_counts": [1, 2, 0, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0]
+          ],
+          "post_a_hist": [
+            [0, 1]
+          ],
+          "post_b_rows": [
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0]
+          ],
+          "post_b_hist": [
+            [1, 2]
+          ]
+        }
+      },
+      {
+        "name": "ties_cannot_reserve",
+        "input": {
+          "batch": 42,
+          "ppm": 2000000,
+          "beam": 2,
+          "prior": 4294967295,
+          "initialized": 0,
+          "jobs": 0,
+          "agreed": 2,
+          "tail": 0,
+          "clean_a": [],
+          "dirty_a": [
+            [0, 0, 0, 0, 0, 0, 1, 0],
+            [1, 0, 0, 0, 1, 0, 1, 0],
+            [2, 0, 0, 0, 2, 0, 1, 0],
+            [3, 0, 0, 0, 3, 0, 1, 0]
+          ],
+          "clean_b": [],
+          "dirty_b": [
+            [3, 0, 0, 0, 3, 0, 1, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 1, 0]
+          ]
+        },
+        "cuda": {
+          "credits": [42, 84, 126],
+          "room_before": [0],
+          "request": [2, 2],
+          "pre_counts": [4, 4, 0, 0],
+          "pre_active": [0, 1],
+          "pre_a_rows": [
+            [0, 0, 0, 0, 0, 0, 1, 0],
+            [1, 0, 0, 0, 1, 0, 1, 0],
+            [2, 0, 0, 0, 2, 0, 1, 0],
+            [3, 0, 0, 0, 3, 0, 1, 0]
+          ],
+          "pre_a_hist": [
+            [1, 4]
+          ],
+          "pre_b_rows": [
+            [3, 0, 0, 0, 3, 0, 1, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 1, 0]
+          ],
+          "pre_b_hist": [
+            [1, 4]
+          ],
+          "conservative_hist": [
+            [1, 4]
+          ],
+          "published_input_hist": [
+            [1, 7]
+          ],
+          "admission": [0, 1, 0],
+          "threshold": [1, 1, 1],
+          "post_counts": [4, 4, 0, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [0, 0, 0, 0, 0, 0, 1, 0],
+            [1, 0, 0, 0, 1, 0, 1, 0],
+            [2, 0, 0, 0, 2, 0, 1, 0],
+            [3, 0, 0, 0, 3, 0, 1, 0]
+          ],
+          "post_a_hist": [
+            [1, 4]
+          ],
+          "post_b_rows": [
+            [3, 0, 0, 0, 3, 0, 1, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 1, 0]
+          ],
+          "post_b_hist": [
+            [1, 4]
+          ]
+        }
+      },
+      {
+        "name": "empty_bank_cannot_fit_bound",
+        "input": {
+          "batch": 43,
+          "ppm": 2000000,
+          "beam": 3,
+          "prior": 4294967295,
+          "initialized": 0,
+          "jobs": 0,
+          "agreed": 2,
+          "tail": 0,
+          "clean_a": [],
+          "dirty_a": [],
+          "clean_b": [],
+          "dirty_b": []
+        },
+        "cuda": {
+          "credits": [43, 86, 129],
+          "room_before": [0],
+          "request": [2, 2],
+          "pre_counts": [0, 0, 0, 0],
+          "pre_active": [0, 1],
+          "pre_a_rows": [],
+          "pre_a_hist": [],
+          "pre_b_rows": [],
+          "pre_b_hist": [],
+          "conservative_hist": [],
+          "published_input_hist": [],
+          "admission": [0, 1, 0],
+          "threshold": [4294967295, 0, 1],
+          "post_counts": [0, 0, 0, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [],
+          "post_a_hist": [],
+          "post_b_rows": [],
+          "post_b_hist": []
+        }
+      },
+      {
+        "name": "underfull_uninitialized",
+        "input": {
+          "batch": 42,
+          "ppm": 2000000,
+          "beam": 12,
+          "prior": 4294967295,
+          "initialized": 0,
+          "jobs": 0,
+          "agreed": 2,
+          "tail": 0,
+          "clean_a": [],
+          "dirty_a": [
+            [1, 0, 0, 0, 15, 0, 3, 0],
+            [1, 0, 0, 0, 8, 0, 3, 0],
+            [1, 0, 0, 0, 8, 0, 3, 2],
+            [1, 0, 0, 0, 1, 0, 9, 0]
+          ],
+          "clean_b": [],
+          "dirty_b": [
+            [1, 0, 0, 0, 1, 0, 1, 0],
+            [1, 0, 0, 0, 8, 0, 1, 0],
+            [1, 0, 0, 0, 9, 0, 1, 0],
+            [1, 0, 0, 0, 1, 0, 9, 0]
+          ]
+        },
+        "cuda": {
+          "credits": [42, 84, 126],
+          "room_before": [0],
+          "request": [2, 2],
+          "pre_counts": [1, 1, 0, 0],
+          "pre_active": [0, 1],
+          "pre_a_rows": [
+            [1, 0, 0, 0, 8, 0, 3, 0]
+          ],
+          "pre_a_hist": [
+            [3, 1]
+          ],
+          "pre_b_rows": [
+            [1, 0, 0, 0, 1, 0, 1, 0]
+          ],
+          "pre_b_hist": [
+            [1, 1]
+          ],
+          "conservative_hist": [
+            [1, 1]
+          ],
+          "published_input_hist": [
+            [1, 1]
+          ],
+          "admission": [1, 0, 1],
+          "threshold": [4294967295, 0, 1],
+          "post_counts": [1, 1, 0, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [1, 0, 0, 0, 8, 0, 3, 0]
+          ],
+          "post_a_hist": [
+            [3, 1]
+          ],
+          "post_b_rows": [
+            [1, 0, 0, 0, 1, 0, 1, 0]
+          ],
+          "post_b_hist": [
+            [1, 1]
+          ]
+        }
+      },
+      {
+        "name": "underfull_initialized",
+        "input": {
+          "batch": 42,
+          "ppm": 2000000,
+          "beam": 12,
+          "prior": 5,
+          "initialized": 1,
+          "jobs": 0,
+          "agreed": 2,
+          "tail": 0,
+          "clean_a": [],
+          "dirty_a": [
+            [1, 0, 0, 0, 15, 0, 3, 0],
+            [1, 0, 0, 0, 8, 0, 3, 0],
+            [1, 0, 0, 0, 8, 0, 3, 2],
+            [1, 0, 0, 0, 1, 0, 9, 0]
+          ],
+          "clean_b": [],
+          "dirty_b": [
+            [1, 0, 0, 0, 1, 0, 1, 0],
+            [1, 0, 0, 0, 8, 0, 1, 0],
+            [1, 0, 0, 0, 9, 0, 1, 0],
+            [1, 0, 0, 0, 1, 0, 9, 0]
+          ]
+        },
+        "cuda": {
+          "credits": [42, 84, 126],
+          "room_before": [0],
+          "request": [2, 2],
+          "pre_counts": [1, 1, 0, 0],
+          "pre_active": [0, 1],
+          "pre_a_rows": [
+            [1, 0, 0, 0, 8, 0, 3, 0]
+          ],
+          "pre_a_hist": [
+            [3, 1]
+          ],
+          "pre_b_rows": [
+            [1, 0, 0, 0, 1, 0, 1, 0]
+          ],
+          "pre_b_hist": [
+            [1, 1]
+          ],
+          "conservative_hist": [
+            [1, 1]
+          ],
+          "published_input_hist": [
+            [1, 1]
+          ],
+          "admission": [1, 0, 1],
+          "threshold": [5, 1, 1],
+          "post_counts": [1, 1, 0, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [1, 0, 0, 0, 8, 0, 3, 0]
+          ],
+          "post_a_hist": [
+            [3, 1]
+          ],
+          "post_b_rows": [
+            [1, 0, 0, 0, 1, 0, 1, 0]
+          ],
+          "post_b_hist": [
+            [1, 1]
+          ]
+        }
+      },
+      {
+        "name": "peer_requests_pressure",
+        "input": {
+          "batch": 16,
+          "ppm": 2000000,
+          "beam": 3,
+          "prior": 4294967295,
+          "initialized": 0,
+          "jobs": 0,
+          "agreed": 2,
+          "tail": 0,
+          "clean_a": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "dirty_a": [],
+          "clean_b": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "dirty_b": []
+        },
+        "cuda": {
+          "credits": [16, 32, 48],
+          "room_before": [1],
+          "request": [0, 2],
+          "pre_counts": [3, 4, 0, 0],
+          "pre_active": [0, 1],
+          "pre_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "pre_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "pre_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "pre_b_hist": [
+            [1, 2],
+            [258, 2]
+          ],
+          "conservative_hist": [
+            [0, 1],
+            [1, 1],
+            [258, 2]
+          ],
+          "published_input_hist": [
+            [0, 1],
+            [1, 2],
+            [257, 1],
+            [258, 2]
+          ],
+          "admission": [1, 0, 1],
+          "threshold": [1, 1, 1],
+          "post_counts": [1, 2, 0, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0]
+          ],
+          "post_a_hist": [
+            [0, 1]
+          ],
+          "post_b_rows": [
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0]
+          ],
+          "post_b_hist": [
+            [1, 2]
+          ]
+        }
+      },
+      {
+        "name": "no_request_same_slots",
+        "input": {
+          "batch": 16,
+          "ppm": 2000000,
+          "beam": 3,
+          "prior": 4294967295,
+          "initialized": 0,
+          "jobs": 0,
+          "agreed": 0,
+          "tail": 0,
+          "clean_a": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "dirty_a": [
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "clean_b": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "dirty_b": []
+        },
+        "cuda": {
+          "credits": [16, 32, 48],
+          "room_before": [1],
+          "request": [0, 0],
+          "pre_counts": [3, 4, 1, 0],
+          "pre_active": [1, 0],
+          "pre_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0],
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "pre_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "pre_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "pre_b_hist": [
+            [1, 2],
+            [258, 2]
+          ],
+          "admission": [1, 0, 1],
+          "threshold": [4294967295, 0, 0],
+          "post_counts": [3, 4, 1, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0],
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "post_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "post_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "post_b_hist": [
+            [1, 2],
+            [258, 2]
+          ]
+        }
+      },
+      {
+        "name": "periodic_excludes_dirty",
+        "input": {
+          "batch": 16,
+          "ppm": 2000000,
+          "beam": 3,
+          "prior": 4294967295,
+          "initialized": 0,
+          "jobs": 2,
+          "agreed": 1,
+          "tail": 0,
+          "clean_a": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "dirty_a": [
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "clean_b": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "dirty_b": []
+        },
+        "cuda": {
+          "credits": [16, 32, 48],
+          "room_before": [1],
+          "request": [1, 1],
+          "pre_counts": [3, 4, 1, 0],
+          "pre_active": [1, 0],
+          "pre_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0],
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "pre_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "pre_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "pre_b_hist": [
+            [1, 2],
+            [258, 2]
+          ],
+          "conservative_hist": [
+            [0, 1],
+            [1, 1],
+            [258, 2]
+          ],
+          "published_input_hist": [
+            [0, 1],
+            [1, 1],
+            [258, 2]
+          ],
+          "admission": [1, 0, 1],
+          "threshold": [258, 1, 1],
+          "post_counts": [3, 4, 1, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0],
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "post_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "post_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "post_b_hist": [
+            [1, 2],
+            [258, 2]
+          ]
+        }
+      },
+      {
+        "name": "periodic_keeps_lower_prior",
+        "input": {
+          "batch": 16,
+          "ppm": 2000000,
+          "beam": 3,
+          "prior": 7,
+          "initialized": 1,
+          "jobs": 2,
+          "agreed": 1,
+          "tail": 0,
+          "clean_a": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "dirty_a": [
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "clean_b": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "dirty_b": []
+        },
+        "cuda": {
+          "credits": [16, 32, 48],
+          "room_before": [1],
+          "request": [1, 1],
+          "pre_counts": [3, 4, 1, 0],
+          "pre_active": [1, 0],
+          "pre_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0],
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "pre_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "pre_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "pre_b_hist": [
+            [1, 2],
+            [258, 2]
+          ],
+          "conservative_hist": [
+            [0, 1],
+            [1, 1],
+            [258, 2]
+          ],
+          "published_input_hist": [
+            [0, 1],
+            [1, 1],
+            [258, 2]
+          ],
+          "admission": [1, 0, 1],
+          "threshold": [7, 1, 1],
+          "post_counts": [3, 4, 1, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0],
+            [17, 0, 0, 0, 17, 0, 0, 0]
+          ],
+          "post_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "post_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "post_b_hist": [
+            [1, 2],
+            [258, 2]
+          ]
+        }
+      },
+      {
+        "name": "forced_nonpressure_refresh",
+        "input": {
+          "batch": 16,
+          "ppm": 2000000,
+          "beam": 3,
+          "prior": 4294967295,
+          "initialized": 0,
+          "jobs": 1,
+          "agreed": 1,
+          "tail": 1,
+          "clean_a": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "dirty_a": [],
+          "clean_b": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "dirty_b": []
+        },
+        "cuda": {
+          "credits": [16, 32, 48],
+          "room_before": [1],
+          "request": [1, 1],
+          "pre_counts": [3, 4, 0, 0],
+          "pre_active": [1, 0],
+          "pre_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "pre_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "pre_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "pre_b_hist": [
+            [1, 2],
+            [258, 2]
+          ],
+          "conservative_hist": [
+            [0, 1],
+            [1, 1],
+            [258, 2]
+          ],
+          "published_input_hist": [
+            [0, 1],
+            [1, 1],
+            [258, 2]
+          ],
+          "admission": [0, 0, 1],
+          "threshold": [258, 1, 1],
+          "post_counts": [3, 4, 0, 0],
+          "post_active": [1, 0],
+          "post_a_rows": [
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 2, 0, 257, 0],
+            [3, 0, 0, 0, 3, 0, 258, 0]
+          ],
+          "post_a_hist": [
+            [0, 1],
+            [257, 1],
+            [258, 1]
+          ],
+          "post_b_rows": [
+            [1, 0, 0, 0, 1, 0, 258, 0],
+            [4, 0, 0, 0, 4, 0, 1, 0],
+            [5, 0, 0, 0, 5, 0, 1, 0],
+            [6, 0, 0, 0, 6, 0, 258, 0]
+          ],
+          "post_b_hist": [
+            [1, 2],
+            [258, 2]
+          ]
+        }
+      }
+    ],
+    "queue": [
+      {
+        "name": "sibling_exactly_R",
+        "input": {
+          "batch": 42,
+          "trigger": 2,
+          "reserve": 84,
+          "force_dirty": 0,
+          "force_clean": 0,
+          "current": 0,
+          "clean": [0, 0],
+          "dirty": [45, 44],
+          "processing": [0, 0]
+        },
+        "cuda": {
+          "ready": [0],
+          "processing": [1, 0],
+          "writer": [1]
+        }
+      },
+      {
+        "name": "only_other_sibling_has_room",
+        "input": {
+          "batch": 42,
+          "trigger": 2,
+          "reserve": 84,
+          "force_dirty": 0,
+          "force_clean": 0,
+          "current": 0,
+          "clean": [0, 0],
+          "dirty": [44, 45],
+          "processing": [0, 0]
+        },
+        "cuda": {
+          "ready": [1],
+          "processing": [0, 1],
+          "writer": [0]
+        }
+      },
+      {
+        "name": "both_siblings_short",
+        "input": {
+          "batch": 42,
+          "trigger": 2,
+          "reserve": 84,
+          "force_dirty": 0,
+          "force_clean": 0,
+          "current": 0,
+          "clean": [0, 0],
+          "dirty": [45, 45],
+          "processing": [0, 0]
+        },
+        "cuda": {
+          "ready": [],
+          "processing": [0, 0],
+          "writer": [0]
+        }
+      },
+      {
+        "name": "force_dirty_ignores_R",
+        "input": {
+          "batch": 42,
+          "trigger": 2,
+          "reserve": 84,
+          "force_dirty": 1,
+          "force_clean": 0,
+          "current": 0,
+          "clean": [0, 0],
+          "dirty": [45, 45],
+          "processing": [0, 0]
+        },
+        "cuda": {
+          "ready": [1],
+          "processing": [0, 1],
+          "writer": [0]
+        }
+      },
+      {
+        "name": "busy_mutes_whole_pair",
+        "input": {
+          "batch": 42,
+          "trigger": 2,
+          "reserve": 84,
+          "force_dirty": 1,
+          "force_clean": 0,
+          "current": 0,
+          "clean": [0, 0],
+          "dirty": [45, 44],
+          "processing": [1, 0]
+        },
+        "cuda": {
+          "ready": [],
+          "processing": [1, 0],
+          "writer": [0]
+        }
+      }
+    ],
+    "collect": [
+      {
+        "name": "one_bank_exactly_fits",
+        "input": {
+          "incoming": 4,
+          "current": 0,
+          "clean": [125, 124],
+          "dirty": [0, 0],
+          "processing": [0, 0]
+        },
+        "cuda": {
+          "incoming_rows": [
+            [10, 0, 0, 0, 0, 0, 7, 0],
+            [11, 0, 0, 0, 1, 0, 7, 0],
+            [12, 0, 0, 0, 2, 0, 7, 0],
+            [13, 0, 0, 0, 3, 0, 7, 0]
+          ],
+          "writer": [1],
+          "dirty": [0, 4],
+          "fatal": [0],
+          "fatal_trace": [],
+          "changed_slots": [252, 253, 254, 255],
+          "new_a_rows": [],
+          "new_b_rows": [
+            [10, 0, 0, 0, 0, 0, 7, 0],
+            [11, 0, 0, 0, 1, 0, 7, 0],
+            [12, 0, 0, 0, 2, 0, 7, 0],
+            [13, 0, 0, 0, 3, 0, 7, 0]
+          ]
+        }
+      },
+      {
+        "name": "two_partials_fatal",
+        "input": {
+          "incoming": 5,
+          "current": 0,
+          "clean": [125, 124],
+          "dirty": [0, 0],
+          "processing": [0, 0]
+        },
+        "cuda": {
+          "incoming_rows": [
+            [10, 0, 0, 0, 0, 0, 7, 0],
+            [11, 0, 0, 0, 1, 0, 7, 0],
+            [12, 0, 0, 0, 2, 0, 7, 0],
+            [13, 0, 0, 0, 3, 0, 7, 0],
+            [14, 0, 0, 0, 4, 0, 7, 0]
+          ],
+          "writer": [1],
+          "dirty": [0, 0],
+          "fatal": [3002],
+          "fatal_trace": [3002, 1, 0, 124, 4, 5, 4, 1, 0, 1, 0, 124, 0, 0, 128, 128, 1, 0, 1, 0, 125, 3, 125, 0, 0, 2],
+          "changed_slots": [],
+          "new_a_rows": [],
+          "new_b_rows": []
+        }
+      },
+      {
+        "name": "busy_largest_bank_fatal",
+        "input": {
+          "incoming": 4,
+          "current": 0,
+          "clean": [125, 124],
+          "dirty": [0, 0],
+          "processing": [0, 1]
+        },
+        "cuda": {
+          "incoming_rows": [
+            [10, 0, 0, 0, 0, 0, 7, 0],
+            [11, 0, 0, 0, 1, 0, 7, 0],
+            [12, 0, 0, 0, 2, 0, 7, 0],
+            [13, 0, 0, 0, 3, 0, 7, 0]
+          ],
+          "writer": [0],
+          "dirty": [0, 0],
+          "fatal": [3002],
+          "fatal_trace": [3002, 0, 0, 125, 3, 4, 3, 1, 0, 1, 0, 125, 0, 0, 128, 128, 1, 0, 0, 1, 124, 0, 124, 0, 1, 2],
+          "changed_slots": [],
+          "new_a_rows": [],
+          "new_b_rows": []
+        }
+      }
+    ],
+    "bounds": [
+      {
+        "name": "exact_slots",
+        "input": {
+          "batch": 42,
+          "ppm": 2000000,
+          "sent": 42,
+          "received": [0, 42, 42, 0]
+        },
+        "cuda": {
+          "credits": [42, 84],
+          "status": [0],
+          "recv_offsets": [0, 0, 42, 84, 84]
+        }
+      },
+      {
+        "name": "send_over",
+        "input": {
+          "batch": 42,
+          "ppm": 2000000,
+          "sent": 43,
+          "received": [0, 42, 42, 0]
+        },
+        "cuda": {
+          "credits": [42, 84],
+          "status": [1]
+        }
+      },
+      {
+        "name": "recv_over",
+        "input": {
+          "batch": 42,
+          "ppm": 2000000,
+          "sent": 42,
+          "received": [0, 42, 42, 1]
+        },
+        "cuda": {
+          "credits": [42, 84],
+          "status": [2]
+        }
+      },
+      {
+        "name": "recv_offset_u32_over",
+        "input": {
+          "batch": 42,
+          "ppm": 2000000,
+          "sent": 0,
+          "received": [0, 4294967295, 1, 0]
+        },
+        "cuda": {
+          "credits": [42, 84],
+          "status": [3]
+        }
+      },
+      {
+        "name": "receive_floor",
+        "input": {
+          "batch": 42,
+          "ppm": 900000,
+          "sent": 42,
+          "received": [0, 40, 2, 0]
+        },
+        "cuda": {
+          "credits": [42, 42],
+          "status": [0],
+          "recv_offsets": [0, 0, 40, 42, 42]
+        }
+      },
+      {
+        "name": "receive_round_up",
+        "input": {
+          "batch": 42,
+          "ppm": 1010000,
+          "sent": 42,
+          "received": [0, 40, 3, 0]
+        },
+        "cuda": {
+          "credits": [42, 43],
+          "status": [0],
+          "recv_offsets": [0, 0, 40, 43, 43]
+        }
+      }
+    ]
+  }
+}

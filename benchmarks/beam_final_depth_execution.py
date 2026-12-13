@@ -1,6 +1,7 @@
 """Physical eight-TPU one-depth final selection/materialization gate.
 
-The fixture routes every selected parent request to a different TPU. No
+The fixture includes cross-bank duplicates, an empty producer rank and a
+stale online bound. Every selected parent request routes to a different TPU. No
 timing or full beam throughput is measured. Output is checkpointed around
 lowering, compilation and execution so native failures preserve evidence.
 """
@@ -30,17 +31,23 @@ def make_inputs():
     a[:,:,6,:]=np.iinfo(np.uint32).max
     b[:,:,6,:]=np.iinfo(np.uint32).max
     controls=np.zeros((WORLD,1,8,128),np.uint32)
-    threshold=np.full((WORLD,1),5,np.uint32)
+    threshold=np.full((WORLD,1),1,np.uint32)
     beam=np.zeros((WORLD,2,128),np.uint32)
     prior=np.zeros((WORLD,1,128),np.uint32)
     parents=np.zeros((WORLD,128,KERNEL_WIDTH),np.uint8)
     generators=np.broadcast_to(np.arange(KERNEL_WIDTH,dtype=np.int32),
                                (WORLD,1,KERNEL_WIDTH)).copy()
     for rank in range(WORLD):
-        a[rank,0,6,0]=5
-        a[rank,0,0,0]=rank+1
-        a[rank,0,7,0]=((rank+1)%WORLD)<<16
-        controls[rank,0,0,0]=1
+        # Rank 0 owns the first two keys and rank 1 has no resident entries.
+        targets=(1,0) if rank==0 else () if rank==1 else (rank,)
+        for slot,target in enumerate(targets):
+            a[rank,0,0,slot]=target+1
+            a[rank,0,4,slot]=1
+            a[rank,0,6,slot]=5
+            a[rank,0,7,slot]=(((target+1)%WORLD)<<16)|(rank<<8)
+            b[rank,0,:,slot]=a[rank,0,:,slot]
+            b[rank,0,4,slot]=0  # wins the score tie by parent index
+        controls[rank,0,:2,0]=len(targets)
         beam[rank,0,0]=WORLD
         parents[rank,0,:STATE_LEN]=rank+1
     state=FinalMaterializationState(
@@ -59,27 +66,28 @@ def expected():
     history=np.zeros((WORLD,1,5,128),np.uint32)
     for rank in range(WORLD):
         source=(rank+1)%WORLD
+        owner=0 if rank==1 else rank
         frontier[rank,0,:STATE_LEN]=source+1
-        history[rank,0,:,0]=[0,0,source<<16,0,1]
+        history[rank,0,:,0]=[0,0,(source<<16)|(owner<<8),0,1]
     return frontier,history
 
 
 def make_sharded_call(mesh):
     part=jax.sharding.PartitionSpec('core')
     local_state=FinalMaterializationState(*(part for _ in range(7)))
-    depth=make_final_depth_call(mesh,state_len=STATE_LEN,move_count=1)
+    depth=make_final_depth_call(mesh,state_len=STATE_LEN,move_count=1,return_threshold=True)
 
     def local(a,b,controls,threshold,beam,prior,parents,generators,state):
         single=FinalMaterializationState(*(x[0] for x in state))
-        result,targets,keep,counts,re,he=depth(
+        result,targets,keep,counts,re,he,cutoff=depth(
             a[0],b[0],controls[0],threshold[0],beam[0],prior[0],
             parents[0],generators[0],single)
         wrapped=FinalMaterializationState(*(x[None] for x in result))
-        return wrapped,targets[None],keep[None],counts[None],re[None],he[None]
+        return wrapped,targets[None],keep[None],counts[None],re[None],he[None],cutoff[None]
 
     return jax.jit(jax.shard_map(local,mesh=mesh,
         in_specs=(part,part,part,part,part,part,part,part,local_state),
-        out_specs=(local_state,part,part,part,part,part),check_vma=False))
+        out_specs=(local_state,part,part,part,part,part,part),check_vma=False))
 
 
 def _sha(*arrays):
@@ -126,7 +134,7 @@ def run(output):
     (output/'compiled.hlo.txt').write_text(executable.as_text(),encoding='utf-8')
     report['status']='executing'
     save()
-    state,targets,keep,counts,response_error,history_error=(
+    state,targets,keep,counts,response_error,history_error,cutoff=(
         jax.block_until_ready(executable(*inputs)))
     frontier=np.asarray(state.frontier)
     history=np.asarray(state.history)
@@ -135,17 +143,19 @@ def run(output):
               np.asarray(response_error),np.asarray(history_error))
     keep_host=np.asarray(keep)
     counts_host=np.asarray(counts)
+    cutoff_host=np.asarray(cutoff)
+    expected_counts=np.zeros((WORLD,2,128),np.uint32)
+    expected_counts[:,1,:WORLD]=[2,0,1,1,1,1,1,1]
+    expected_keep=np.zeros((WORLD,2,128),np.uint32)
+    expected_keep[:,0,0]=WORLD
     controls_ok=(all(value.dtype==np.uint32 for value in
-                     (*controls,keep_host,counts_host)) and
-                 controls[1].shape==(WORLD,WORLD) and
-                 np.array_equal(keep_host[:,0,0],np.full(WORLD,WORLD,np.uint32)) and
-                 not keep_host[:,1,0].any() and
-                 not counts_host[:,0,0].any() and
-                 np.array_equal(counts_host[:,1,0],
-                                np.full(WORLD,WORLD,np.uint32)))
+                     (*controls,keep_host,counts_host,cutoff_host)) and
+                 np.array_equal(controls[1],np.ones((WORLD,WORLD),np.uint32)) and
+                 np.array_equal(cutoff_host,np.full((WORLD,1),5,np.uint32)) and
+                 np.array_equal(keep_host,expected_keep) and
+                 np.array_equal(counts_host,expected_counts))
     per_device=[bool(np.array_equal(frontier[i],want_frontier[i]) and
                      np.array_equal(history[i],want_history[i]) and
-                     int(controls[1][i,0])==1 and
                      all(not np.asarray(x[i]).any() for x in
                          (controls[0],controls[2],controls[3])))
                 for i in range(WORLD)]
@@ -157,7 +167,9 @@ def run(output):
         expected_frontier_sha256=_sha(want_frontier),
         expected_history_sha256=_sha(want_history),
         keep=[int(x) for x in keep_host[:,0,0]],
-        phase_counts=counts_host[:,:,0].astype(int).tolist())
+        final_threshold=cutoff_host[:,0].astype(int).tolist(),
+        phase_counts=counts_host[:,:,:WORLD].sum(axis=2,dtype=np.uint64).tolist(),
+        phase_counts_by_source=counts_host[:,:,:WORLD].astype(int).tolist())
     report['all_exact']=bool(all(per_device) and report['shape_ok'] and
                              report['controls_ok'] and
                              report['dtype_ok'] and

@@ -2,6 +2,9 @@ MXU_DIM = 128
 TPU_ROW_ALIGNMENT = 8
 TPU_COL_ALIGNMENT = 128
 TPU_BF16_VECTOR_ALIGNMENT = 256
+# The native runner stores a move in one byte and limits its count to 255.
+BEAM_MAX_MOVES = 255
+BEAM_MAX_BATCH_CANDIDATES = 256
 
 
 def pad_to_multiple(value: int, alignment: int) -> int:

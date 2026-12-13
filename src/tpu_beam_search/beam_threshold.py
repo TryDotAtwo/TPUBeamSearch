@@ -1,8 +1,8 @@
 """Carry-aware periodic threshold arithmetic; no S5 collective/publication."""
 import jax
-from jax import lax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from .beam_histogram_pair_sum import add_count_pairs, inclusive_count_pairs
 
 
 def pallas_periodic_threshold(histogram,beam,prior,*,bins,interpret=False):
@@ -16,9 +16,6 @@ def pallas_periodic_threshold(histogram,beam,prior,*,bins,interpret=False):
             or beam.shape != (2,128) or prior.shape != (2,128)
             or any(x.dtype != jnp.uint32 for x in (histogram,beam,prior))):
         raise ValueError('invalid periodic threshold ABI')
-    def add(x,y):
-        lo = x[0]+y[0]
-        return lo,x[1]+y[1]+(lo < x[0]).astype(jnp.uint32)
     def scan(h,target,out):
         rows = jnp.broadcast_to(jnp.arange(3,dtype=jnp.int32)[:,None],(3,128))
         lanes = jnp.arange(128,dtype=jnp.int32)
@@ -27,15 +24,8 @@ def pallas_periodic_threshold(histogram,beam,prior,*,bins,interpret=False):
             out[...] = jnp.where(rows == 2,jnp.uint32(0x7fffffff),jnp.uint32(0))
         index = pl.program_id(0)*128+lanes
         values = jnp.where((index < bins)[None],h[...],jnp.uint32(0))
-        # Tuple associative_scan recursively emits uint32[0] slices. Mosaic
-        # rejects those before execution (physical V7). Keep all scan stages
-        # width128 and preserve carry-aware integer addition exactly.
-        low,high = values[0],values[1]
-        for distance in (1,2,4,8,16,32,64):
-            shifted_low = jnp.concatenate((jnp.zeros((distance,),jnp.uint32),low[:-distance]))
-            shifted_high = jnp.concatenate((jnp.zeros((distance,),jnp.uint32),high[:-distance]))
-            low,high = add((low,high),(shifted_low,shifted_high))
-        low,high = add((low,high),(out[0,0],out[1,0]))
+        low,high = inclusive_count_pairs(values[0], values[1])
+        low,high = add_count_pairs(low, high, out[0,0], out[1,0])
         reached = (high > target[1,0])|((high == target[1,0])&(low >= target[0,0]))
         first = jnp.min(jnp.where(reached&(index < bins),index,jnp.int32(0x7fffffff)))
         selected = jnp.minimum(out[2,0],first.astype(jnp.uint32))

@@ -1,6 +1,6 @@
 """Optional compiled original-source differential gate, not a Python mirror.
 
-Set BEAM_SOURCE_ORACLE to the adapter executable built against D:/100XH100.
+Set BEAM_SOURCE_ORACLE to the adapter executable built against the CUDA reference checkout.
 Skipping this test means that source differential evidence was not collected.
 """
 import os

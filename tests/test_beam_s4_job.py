@@ -1,8 +1,10 @@
 import numpy as np
 import jax.numpy as jnp
+import pytest
 
 
-def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram():
+@pytest.mark.parametrize('scatter', [False, True])
+def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram(scatter):
     from tpu_beam_search import beam_s4_commit as module
     assert hasattr(module,'pallas_run_reserved_s4')
     words = np.zeros((8,128),np.uint32)
@@ -13,7 +15,7 @@ def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram():
     c = np.zeros((4,128),np.uint32)
     c[:,0] = (2,2,1,1)
     actual = module.pallas_run_reserved_s4(*map(jnp.asarray,(words,hist_a,hist_b,c)),
-        jnp.array([7],jnp.uint32),bins=128,interpret=True)
+        jnp.array([7],jnp.uint32),bins=128,interpret=True,experimental_scatter_histogram=scatter)
     want = np.zeros_like(words)
     want[6] = np.uint32(0xffffffff)
     want[:,:2] = words[:,[2,1]]
@@ -28,7 +30,7 @@ def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram():
     again_control = np.asarray(actual[3]).copy()
     again_control[2,0] = 1
     again = module.pallas_run_reserved_s4(*actual[:3],jnp.asarray(again_control),
-        jnp.array([0],jnp.uint32),bins=128,interpret=True)
+        jnp.array([0],jnp.uint32),bins=128,interpret=True,experimental_scatter_histogram=scatter)
     empty = np.zeros_like(want)
     empty[6] = np.uint32(0xffffffff)
     again_control[:,0] = (0,0,0,1)

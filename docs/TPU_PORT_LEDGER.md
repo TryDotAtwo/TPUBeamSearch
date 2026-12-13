@@ -3,6 +3,84 @@
 The user's completion condition is the whole architecture plus a GPU/TPU
 comparison, not isolated kernels. No complete-port or performance claim yet.
 
+Current status, 2026-11-18: a live GitHub API recheck found `main` at
+MultiGPUBeamSearch `7583717a1089809d526d880d0ea3e34f2afac0da`, 17 commits past
+the `9bbf23d17ac05a70d0d854e409f6d646bcc4fa51` refresh. Those changes are in
+CNOT/Rust integration and documentation; all five permutation CUDA stream
+files have identical blob hashes to the 9bb pin. The intervening Stream 4
+dirty-merge option predates that pin, is off by default and has no accepted
+full-step gain; it is not the TPU target. Details and hashes are in
+`docs/research/2026-11-18-upstream-refresh.md`. The R10 v5e-4 probe passed one
+forced S3 refusal after a real pre-S3 S4 commit and found unchanged A/B
+histogram rows on all ranks. The stricter R11 rerun then failed: only
+`hist_active` differed, with lane 0 on ranks 0 and 2 changed; the other 26 array
+fingerprints matched. The decoded selectors and raw artifacts are in
+`docs/research/2026-11-18-v5e4-s4-histactive-r11.md`. R10 therefore did not
+establish selector rollback. The R14 diagnostic overlay is pinned to all 143
+R11 source paths and hash-verified locally; its physical run is not done.
+No TPU VM is active; `tpu-vm list` is empty and the only queued resource is
+suspended. Its describe reports `maxRunDuration=36000s` and
+`terminationTimestamp=2026-11-18T04:07:33.748699080Z`, after a
+`2026-11-17T18:07:02.605342921Z` creation, so it reached the full ten-hour
+maximum. At `$0.60` per chip-hour, that adds about `$24` for the four TPU chips.
+Together with the previous `$105.63` TPU-only estimate, the rate-based total is
+about `$129.63` of the `$130` ceiling before ancillary charges. This is not an
+invoice; actual billing and credit attribution remain unverified. No new paid
+run has been started. The S4-during-peer-DMA path's
+matched benchmark remains 2.2362% slower, so it stays experimental and
+disabled. Full architecture and end-to-end CUDA/TPU acceptance are still
+open. See also
+`docs/research/2026-11-18-v5e4-s4-rollback-after-commit.md`.
+
+## TPU Builders allocation and capacity notes
+
+The [November 16 award email](https://mail.google.com/mail/u/?authuser=vanya.litvak%40gmail.com#all/1a1e4f6d4a4968ff)
+confirms that $1,000 in GCP credits was applied to the project's billing
+account, usable for 365 days starting November 16, 2026. The email says a pool
+of Flex-start TPUs was reserved for the program.
+The linked Builders guide clarifies that Flex-start capacity is shared among
+Builders in specific zones; when allocated, a TPU request is assigned to the
+project for its exclusive use. The guide recommends Flex-start for up to
+seven uninterrupted days and says Spot can use the same pool at lower cost,
+with preemption risk. It lists v5e in `us-west4-a` through the legacy queued-
+resource API and warns that provisioning can fail with backend `Code 13`.
+
+There is a documentation distinction to preserve: the Builders guide says
+Spot uses the same capacity pool as Flex-start, while current general Cloud
+TPU documentation describes Flex-start as a dedicated pool and Spot as
+discounted excess capacity. Treat the Builders guide as the program-specific
+allocation guidance; availability equivalence across the two modes remains
+unverified. R11 itself ran on Flex-start, not Spot. Current published prices
+for `us-west4` are $0.60 per chip-hour for Flex-start ($2.40/hour for v5e-4)
+and $0.342218 per chip-hour for Spot (about $1.37/hour for v5e-4); Spot pricing
+is dynamic. Sources: [TPU Builders Getting Started Guide](https://docs.google.com/document/d/1u2W79sxupb1Nm53zONbsnjyHzwcjuu-76urThl-MhRs),
+[Cloud TPU pricing](https://cloud.google.com/tpu/pricing), and
+[Spot TPU pricing](https://cloud.google.com/spot-vms/pricing).
+
+The $1,000 credit award does not change the authorized $130 experiment-spend
+ceiling. Actual billed usage and credit attribution have not been reconciled;
+the existing conservative estimate leaves no safe room for another physical
+run. No instance is active and no new TPU request has been submitted.
+
+A source-bound v5e-4
+session subsequently checked two 128-lane transport rounds at 129 and 255 moves
+with cross-tile duplicates and forced pressure against CUDA kernels run
+serially on one GPU. It also checked a tied-score 524,288-position input,
+full synthetic K2 first-solution searches with 34 and 255 moves, and the
+trained 20-move Megaminx case at beam 16,384. The receipts and precise limits
+are in `docs/research/2026-11-15-many-move-port-design.md` and
+`test_results/v5e4-many-a1b3129f/`. The physical node and queue were deleted.
+This is not an end-to-end multi-GPU CUDA/TPU parity or performance acceptance.
+The older entries below describe earlier snapshots and must be read as history.
+
+Three consecutive fixed-score depths now also agree with the pinned CUDA
+S2/S3/S4 and final-materialization kernels for all 192 selected records per
+depth; final histories independently replay to their states. Four physical v5e
+devices carry the published frontier between depths. The CUDA side used one
+GPU with four serial virtual ranks and host global selection, not the original
+multi-GPU dispatcher or NCCL. The source-bound physical receipt is
+`test_results/v5e4-four-7d74bf55/verified-cuda-four-rank-three-depths.json`.
+
 Collector V2 is now terminal ERROR, not pending. Single and grouped append are
 exact on eight TPU v5 lite devices; full collector fails compilation at dynamic
 VMEM offsets[0,shard_id] (E2003 alignment). Complete outputs are retained in
@@ -2327,3 +2405,848 @@ under `test_results/beam_response_epoch_v6/`; see
 `docs/research/2026-09-28-response-epoch-v6-failure.md`. The first defective
 primitive remains unproven; an isolated physical adapter/grouping gate is
 next. No full-response or throughput claim is warranted.
+
+### 2026-11-06 — pinned CUDA main, response packing and logical A/B selection
+
+The September hardware archive isolates a byte-lane mismatch in the wire-to-planes
+adapter. The updated adapter replays the archived input locally. Final selection
+now merges both clean banks per logical shard and computes a fresh global cutoff.
+Online S5 takes the maximum of the two physical CDFs before summing across
+disjoint domains. Six current single-GPU CUDA cases have recorded inputs,
+metadata winners, thresholds and output ordering. The CPU simulator matched all
+33 response epochs across eight logical ranks. A complete two-rank FINAL also
+replayed the published frontier and history at 150/160/256-byte geometry.
+The next hardware check is an eight-v5e execution of the corrected adapter,
+composed exchange and full depth.
+[Implementation and evidence](research/2026-11-06-cuda-main-parity.md)
+· [Native CUDA fixtures](../tests/fixtures/cuda_logical_union/one_rank.json)
+· [Eight-rank CPU replay](../test_results/beam_ab_parity_20261106/cpu_response_epochs.json)
+
+### 2026-11-06 — pre-S3 admission and pressure threshold
+
+The multi-rank stream round agrees on 0/1/2 before local or incoming appends.
+Pressure flushes both banks under the old cutoff, computes the global K-th
+score over each logical A/B union, then flushes under the published cutoff.
+Admission checks the configured local batch plus the receive slot on every
+logical shard. It includes empty senders and rejects irreducible ties before S3.
+The rank-local native oracle exposes the two physical sweeps, threshold slots,
+queue choice and receive boundaries on a single RTX 3070 Laptop.
+[Implementation, replay and hardware scope](research/2026-11-06-pre-s3-pressure.md)
+
+### 2026-11-14 — bounded model search on four physical v5e chips
+
+The checked publication API now splits actual addressable rank shards into
+single-device final states before history export. BF16 MLP scoring, expansion,
+pressure, final selection, publication and history replay are connected in
+`beam_search_api.search_model_frontiers`. A one-parent/three-empty-rank search
+and a full-frontier two-layer search reached and replayed their goals on v5e-4.
+For the one-parent case an independent oracle checked all unique states in both
+layers. A 32,768-slot model fixture and a 131,072-slot fixed-score fixture
+triggered the full-buffer threshold path on every rank and matched their
+respective host oracles. These do not establish CUDA parity or throughput.
+
+The 120-class tiled hash also matched an independent byte oracle on four v5e
+chips. A real Megaminx graph and an exported trained FP16 Q model, converted to
+BF16 for TPU, solved and replayed a two-move scramble. Model dtype conversion
+and the small puzzle depth mean this does not establish ranking or solve-rate
+parity against the native FP16 GPU implementation. Physical source hashes,
+logs and further test scopes are in `test_results/v5e4-depth2-20261114/`.
+
+### 2026-11-14 — multi-tile frontiers and native command-line inputs
+
+The bounded API allocates frontier, history and coverage tiles according to
+the requested beam instead of stopping at 128 rows per rank. On one four-v5e
+node, a synthetic two-layer test retained and replayed 1000, 8192, and finally
+32,768 global rows, including 8192 rows per rank. Its model assigns identical
+scores and its first depth had 65,536 candidate slots in the largest case.
+The native export loader and CLI separately solved an eight-move Megaminx
+scramble with a trained model converted from FP16 to BF16. These are bounded
+correctness tests, not end-to-end CUDA parity or throughput claims. Exact
+source manifests and scoped evidence: `test_results/v5e4-wide-20261114/`.
+
+### 2026-11-14 — bounded K1/K2 search integration
+
+The main API and CLI now optionally build the K1 inverse neighborhood and K2
+suffix table from the supplied goal, generators and Zobrist words. The model
+depth forwards those tables to the candidate round. All recorded hits are
+reconstructed across rank histories, projected through the suffix, checked
+against the K1 hash and replayed to the actual goal. A detected Hash128
+collision is never returned as a solution; if no recorded hit replays, it is a
+depth error. K1 lookup's program identifier was moved outside a nested Pallas
+loop after an outer-JIT failure.
+
+Single-rank Pallas interpreter tests completed one fixed-score depth with K1
+and with K1/K2, including solved-record replay. Both compositions were also
+abstractly lowered for four v5e devices. Those are local checks, not physical
+execution of this source. The K2 scan is statically unrolled, and table and
+solved-record capacities remain bounded. The exact physical test outcome and
+frozen sources belong in `test_results/v5e4-touch-20261114/`.
+
+The first four-v5e physical compilation of K1 failed: Mosaic could not prove
+that a dynamically selected HBM DMA start was a multiple of 128. The failed
+source snapshot, log and four-device inventory are retained in that directory.
+The current source masks the low seven offset bits and marks the resulting
+offset as a multiple of 128; a multi-tile lookup passed in the Pallas interpreter
+and the hint appears in the abstractly lowered Mosaic module. These checks do
+not yet establish physical compilation or execution. Source review also found
+that CUDA supports K2 without K1. That mode now has local candidate, full-depth
+and replay tests, but it likewise lacks a physical execution result.
+
+### 2026-11-14 — physical K1 pass and K2 compiler abort
+
+The snapshot in `test_results/v5e4-touch2-20261114/input-bundle.tar.gz`
+(SHA-256 `c141f5c088b1527947b8a80b90592c6e38d38a116b2ace80e5afa750e40beb42`)
+ran on four distinct TPU v5e chips. The first case expanded 256 parents per
+rank, 2,048 candidate slots total, with K1 radius one. It found moves `(1, 1)`
+from rank 2, parent 128 and independently replayed them to the goal. Its K1
+table covered 512 words across four 128-word HBM tiles.
+
+The next K1+K2 case aborted in the native compiler in `VectorLayout::join` /
+`inferElementwise` at 05:32:27 UTC. The report remained `running` because the
+process could not flush after the abort; the external timeout later killed the
+process with exit 137. The failing K2 expression is not isolated. The K2-only
+case was prepared but not executed. This is not K2 hardware acceptance or a
+performance measurement. The current source subsequently changed host-side
+solution selection to prefer CUDA's shorter total path and metadata tie order,
+so the archived hardware source and current tree are not identical.
+
+`validation/verify_v5e4_touch2_evidence.py` checked all 117 bundled source
+entries against the report and all eight downloaded result objects against GCS
+lengths and MD5s; `integrity-check.json` records the outcome. Cloud audit events
+show the TPU-side guard requested deletion at 05:34:32 and the operation
+completed at 05:38:30; local DNS had failed during this interval. The node,
+queued resource, guard queue and bucket were confirmed absent, and the
+temporary IAM binding was removed. The conservative catalog bound for six
+runs' TPU READY charges is $9.834843; actual billing, credits and small non-TPU
+charges have not been established.
+
+The current K2 code exposes its unchanged immediate/suffix composition
+expression as a separate Pallas operation. The isolated probe runs projection,
+composition, merge, K2-only and K1+K2 in separate bounded subprocesses,
+preserving partial reports after a native abort. This is preparation for a
+future physical diagnostic, not evidence that K2 compiles.
+
+### 2026-11-14 — scalar child scoring, local acceptance
+
+The native one-output MLP path scores each generated child in parent-major,
+move-minor order and adds `STREAM1_SINGLE_OUTPUT_SCORE_OFFSET = 3.0f` before
+clamping and quantization. Its final scalar head accumulates in FP32 instead
+of rounding the head matrix to BF16 first. The bounded TPU API now detects a
+one-output head, materializes the padded children, and applies those rules;
+the original per-parent, per-move model path is unchanged. CLI loading now
+takes the puzzle move count independently from the scalar model output width.
+The TPU FP32 reduction order is not guaranteed to match the CUDA scalar loop.
+
+Focused CPU/Pallas-interpreter score and CLI tests passed, as did abstract
+four-v5e lowering. An independently computed 8,192-score CPU fixture matched
+every key and zero padding (`local_scalar_score_large_20261114.json`). The
+scalar model's complete one-rank interpreted depth matched an independent
+fixed-score depth across all outputs (`local_scalar_depth_retry_20261114.xml`).
+An earlier attempt hit a local JAX `SystemError`; the unchanged fixed-depth
+control and isolated retry passed. Neither execution is physical TPU evidence.
+
+The initial `v5e4-scalar-preparation-20261114.json` describes a prepared
+32,768-candidate fixture, not a physical run. At that point child tensor size
+scaled with padded parent count times move count. The subsequent optional
+bounded-inference path and revised physical fixture are described below.
+
+### 2026-11-14 — replayed solution collection, host integration
+
+The bounded API and CLI now expose `solution_mode=collect`,
+`collect_extra_depths`, and `max_collected_solutions`. Each solved depth is
+independently replayed and ordered using CUDA `SolveBucketRecordLess` before
+path deduplication and capacity enforcement. The host continues through the
+extra-depth window and reports capacity, window, frontier exhaustion or depth
+limit. The shortest accepted path remains the primary result. In the API's
+multi-root extension, identical move sequences from distinct initial frontier
+entries remain distinct. An initial goal returns at depth zero. The existing
+128-record-per-rank per-depth device limit remains fatal on overflow.
+
+The replay, comparator, deduplication, control validation, CLI depth-zero
+behavior, and real host loop with stubbed device/publication boundaries passed
+local tests (`local_collection_host_20261114.xml`). This does not validate a
+physical TPU run. `validation/tpu_v5e4_collect_search.py` prepares a larger
+four-rank, two-depth hardware check with independent path replay; it was not
+executed on TPU because the approved budget is nearly exhausted.
+
+The one-node continuation suite and runner were prepared but not deployed.
+The suite's local tests check continuation after a simulated compiler abort,
+missing or false evidence, stale files, and actual subprocess timeout. Its
+121-source archive and runner hashes are in
+`test_results/v5e4-suite-package-20261114.json`. The budget and guard plan is
+`docs/research/2026-11-14-v5e4-next-suite.md`.
+
+### 2026-11-14 — bounded model inference, local validation
+
+The API and CLI expose optional `inference_batch`, a positive multiple of the
+candidate `parent_batch`. The default remains the previously tested
+whole-frontier mode. With this option, the model scores a fixed-size parent
+group, then the existing candidate-round scan consumes its scores before the
+next model group. A short final group is padded only for inference: padded
+candidate batches do not invoke the candidate round or advance its collectives.
+This works for scalar child scoring and multi-move output models; it makes no
+claim of asynchronous overlap or measured TPU memory/throughput improvement.
+
+The complete one-rank Pallas-interpreted scalar depth, both for a full group
+and for a full group plus a short tail, matched independent fixed-score depth
+runs across all output leaves (`local_streamed_full_depth_20261114.xml` and
+`local_streamed_full_tail_20261114.xml`). The short-tail composition also
+abstractly lowered for a four-v5e mesh; this is not physical TPU compilation.
+Schedule checks compared scalar and multi-move scores in reference and Pallas
+interpreter modes, and the focused local regression passed 57 tests with four
+expensive/specialized cases deselected (`local_streamed_regression_20261114.xml`).
+
+An independent CPU oracle checked all 8,160 scalar scores for 4,080 parents,
+including a short tail, with zero score or padding mismatches. For this
+score-only CPU fixture, compiled temporary allocation was 554,880 bytes for
+whole-frontier evaluation and 11,240 bytes for bounded evaluation. These values
+are neither full-search memory figures nor TPU HBM measurements; inputs and
+outputs were unchanged. See `local_streamed_scalar_memory_20261114.json` for
+the exact fixture, compiler analysis and source hashes.
+
+The current physical fixture plans 32,640 candidate slots, beam 16,320, and a
+short final group of 112 parents on each rank. Its preparation report and the
+121-source frozen package are `test_results/v5e4-scalar-streamed-bf16-preparation-20261114.json`
+and `test_results/v5e4-suite-package-bf16-20261114.json`. This fixture has not
+run on a physical TPU. The earlier suite archives remain historical.
+
+The subsequently downloaded TPU audit records contain create/delete operations
+but no exact transitions into or out of READY; they do not justify lowering
+the $9.834843 conservative READY-only estimate. Google states that TPU node
+charges accrue in READY: https://cloud.google.com/tpu/pricing. The estimate is
+not actual billing and excludes credits, taxes and minor other services.
+
+### 2026-11-14 — native BF16 exports and precision sensitivity
+
+The model loader and CLI accept the pinned MultiGPU exporter's `bf16` manifest
+and `.bf16` arrays without converting their values. FP16 input retains the
+previous FP16-to-BF16 conversion. The CLI records the input dtype, conversion
+and hashes; malformed sizes and nonfinite BF16 values are rejected. A synthetic
+checkpoint was exported by the exact `export_stream1_mlp.py` blob from
+`c6d2d92b1f6c60ef75f0103e28271495be4c4c0c`. All ten loaded weight and bias
+arrays matched independent PyTorch folding and BF16 bit conversion. Evidence:
+`test_results/native-bf16-exporter-20261114/report.json`. This checks a native
+export and host loader, not physical TPU inference. Identical input BF16 values
+do not guarantee identical GPU and TPU accumulation or search decisions.
+
+The prepared large scalar hardware fixture now passes its model through the
+native BF16 loader. Its suite accepts a scalar PASS only with four distinct v5e
+device identities, the specified 32,640 candidate slots, 16,320 replayed unique
+frontier rows, zero score mismatches and the BF16 source declaration. This is
+a future hardware gate, not a claim that it has run.
+
+On 256 unique legal Megaminx states generated by 8-, 16-, 24- and 32-move
+scrambles, CPU simulations compared the trained FP16 export to its BF16
+conversion with corresponding intermediate rounding. Among 6,144 candidate
+scores, 5,467 quantized keys differed; flattened stable-index top-k overlap
+was 79/80, 251/256 and 1,018/1,024. The BF16 simulation exactly matched the
+JAX CPU reference for all 384 logits in a 16-state control. These are CPU
+diagnostics before candidate deduplication and routing, not CUDA/TPU results,
+full-search parity, or solve-rate evidence. Reproducible scores, legal paths,
+source and input hashes are in `test_results/megaminx_cpu_precision_drift_20261114.json`
+and its companion `.npz`; the independent control is
+`test_results/megaminx_cpu_precision_reference_20261114.json`.
+
+### 2026-11-14 — native CUDA versus JAX CPU Megaminx scoring
+
+The exact `cuda/stream1.cu` and dependent headers from MultiGPUBeamSearch
+`c6d2d92b1f6c60ef75f0103e28271495be4c4c0c` were compiled against NVIDIA's
+`nvidia-cutlass==3.5.1.0` wheel and executed on a local RTX 3070 Laptop GPU.
+The checked source blobs, CUDA probe, binary, model and outputs are identified
+by digest in `test_results/native-cuda-megaminx-20261114/report.json`. The
+probe runs only native Stream1 scoring, not the CUDA search pipeline. Its
+FP16 and BF16 outputs were independently converted to keys on the host.
+
+For 4,096 distinct Megaminx states obtained by independently replayed legal
+8/16/24/32-move scrambles, native CUDA and the port's JAX CPU BF16 reference
+scored all 98,304 parent/move pairs. The BF16 model was rounded from the same
+exported FP16 weights; it is not an independent BF16 checkpoint export. Native
+CUDA BF16 versus JAX CPU BF16 had 850 differing keys, seven different per-parent
+argmins, and stable-index global top-4,096 overlap of 4,091/4,096. Native CUDA
+FP16 versus JAX CPU BF16 had 87,625 differing keys, 164 different per-parent
+argmins, and top-4,096 overlap of 4,044/4,096. Ties use flattened candidate
+index in this diagnostic, and all comparisons precede move filtering,
+deduplication, routing and search. Numerical drift is demonstrated; its effect
+on solved cases or solution quality remains unknown. Data and input hashes:
+`test_results/native-cuda-megaminx-wide-20261114/report.json`.
+
+The same model, states and GPU/JAX baselines are frozen for a future physical
+four-v5e scorer comparison in
+`test_results/v5e4-megaminx-wide-precision-package-v2-20261114.json` (archive
+SHA-256 `aa345c3304e850f2f9e75f92ac09746177ca0291d4b53110c01b4702d9f0cc9c`).
+All 129 archived members were independently checked. The fixture-only check
+replayed every parent and checked all baseline keys; a four-CPU-rank Pallas
+interpreter test checked the probe's rank/move ordering. Full real-model
+four-v5e shapes abstractly lowered, which does not establish physical TPU
+compilation or execution. Evidence:
+`test_results/megaminx-wide-fixture-check-20261114.json`,
+`test_results/local-megaminx-wide-probe-regression-20261114.xml`, and
+`test_results/local-megaminx-wide-precision-abstract-v4-20261114/report.json`.
+This precision package is a separate follow-up to the previously frozen
+search/K2 suite; it has not been run on TPU.
+
+### 2026-11-14 — K2 tiled gather and bounded-graph scan
+
+Deserializing the saved pre-layout Mosaic IR found three one-dimensional
+`dynamic_gather` operations from `vector<256xi32>` to `vector<128xi32>` in the
+previous physical K1+K2 projection. The separate composition stage contains a
+two-dimensional `2x128` gather. Earlier, a different physical packing kernel
+with a rank-one gather triggered the same `VectorLayout::join` assertion, while
+an isolated split rank-two 128-column gather executed exactly on one TPU.
+That history suggests a possible cause but does not prove which K2 operation
+triggered the physical failure. Extracted IR and source/input digests are in
+`test_results/k2-mosaic-ir-20261114/manifest.json`.
+
+Added experimental tiled projection and immediate/suffix composition, including
+state widths above 128. Both use rank-two gathers within 128-column source
+tiles. The projection's abstract Mosaic IR contains three `2x128` gathers;
+it has not passed the physical TPU compiler. The optional `loop_tiled` K2
+scan visits suffixes in the same first-hit order with a fixed-size loop body,
+and is connected to the bounded depth and CLI (`--k2-scan loop_tiled`). The
+existing unrolled path remains the default. The loop still performs multiple
+device operations per suffix, so bounded graph size is not a throughput claim.
+
+Independent host-chain, Pallas-interpreter and component tests passed
+(`test_results/local-k2-integrated-20261114.xml`: 63 passed). The experimental
+scan additionally completed both K2-only and K1+K2 one-rank full-depth tests,
+with solved-record replay; both variants abstractly lowered for four v5e
+(`test_results/local-k2-loop-depth-20261114.xml`: four passed). A baseline
+full-depth test initially aborted during local JAX CPU compilation, including
+one isolated retry. With third-party pytest plugin autoload disabled, the
+baseline and the two new full-depth tests passed. This does not identify the
+specific abort cause and is not evidence of TPU compilation.
+
+The two radius-three K2 probes also passed with four distinct simulated CPU
+devices. Each rank received a different parent permutation and its own
+independently ordered expected outputs; no cross-rank results were exchanged.
+Evidence: `test_results/local-k2-four-cpu-20261114.xml` (two passed). This is
+not a physical four-TPU execution or a full distributed depth.
+
+For identical abstract four-rank, five-move inputs and suffix storage, the
+unrolled graph contains 9 and 45 TPU custom calls at 3 and 15 suffixes;
+the loop graph contains four custom calls and one while at 3, 15 and 156
+suffixes. The recorded StableHLO graphs and measurements are in
+`test_results/k2-graph-scaling-20261114/report.json`. This checks graph size,
+not runtime, TPU compiler acceptance, execution or speed.
+
+The next frozen v5e-4 suite includes original and tiled isolations plus two
+full-search fixtures with 1,024 parents per rank, 8,192 candidates, radius
+three (15 suffixes), and a 4,096-wide beam. Host preparation found no
+immediate hits and independently found four K2-only or six K1+K2 suffix hits;
+the requested solutions were separately replayed. Fixture preparation and
+suite tests: `test_results/k2-loop-large-fixture-k2-only-20261114.json`,
+`test_results/k2-loop-large-fixture-k1-k2-20261114.json` and
+`test_results/local-k2-large-suite-final-20261114.xml`. The frozen archive
+SHA-256 is `2a78b830d65326b7eff907520f81a0e3ae9c6f253539548f962db2366fee21cf`;
+125 members and the runner match the worktree according to
+`test_results/v5e4-suite-k2-loop-package-check-20261114.json`. No new TPU was
+created: current project/zone VM and queued-resource listings were empty, and
+the $10 series cap leaves insufficient conservative allowance for this suite.
+
+### 2026-11-14 — reflected search on the bounded API
+
+`beam_reflection.py` adds `after_original` and `only` orchestration around the
+existing bounded search, following the native adapter at MultiGPUBeamSearch
+`c6d2d92b1f6c60ef75f0103e28271495be4c4c0c`. Reflection requires one initial
+state, equal initial/goal multisets and inverse-closed generators. A provided
+source must solve the initial state. Each reflected solution is replayed in
+both the reflected and original frames; repeated colors can give a stabilizer
+that makes an otherwise valid reflected path invalid in the original frame.
+Such a path raises instead of being published. Duplicate converted paths keep
+the later reflected metadata as in the reference. The combined result keeps
+per-run summaries; its depth/counts/published frontier describe the final run.
+The CLI accepts move names in `--reflection-source`.
+
+`validation/compare_reflection_reference.py` executed the exact pinned Git
+blobs for the native reflection and graph contract against the new host
+orchestrator with scripted search results. All 12,090 cases agreed, including
+9,672 repeated-color cases and 3,120 matching stabilizer rejections. The
+source and validator hashes and full coverage counts are in
+`test_results/reflection-reference-parity-20261114.json`. This is a host
+orchestration comparison, not a real TPU search or a proof for arbitrary graphs.
+The related search, CLI, replay and K2 regression passed 58 tests
+(`test_results/local-reflection-final-20261114.xml`).
+
+The next v5e-4 suite adds one small physical reflection case: original and
+reflected searches each expand two depths and independently replay both paths.
+An independent CPU oracle verifies that the fixture has exactly one shortest
+path in either orientation. The fixture and suite evidence guards passed 13
+local tests (`test_results/local-reflection-suite-20261114.xml`); the physical
+case itself has not run. The 13-case suite and all source hashes are frozen in
+`.local/tpubeam-v5e4-suite-reflection-20261114.tar.gz`, SHA-256
+`1c7898a760e45861b70645c92eddeb2b81cdcdcb44c54bc5748827cddaa1c50c`.
+Archive/worktree integrity was independently verified for 127 source files in
+`test_results/v5e4-suite-reflection-package-check-20261114.json`. The earlier
+125-file K2 archive is a historical snapshot, not the current worktree.
+
+### 2026-11-14 — native folded-input LayerNorm model
+
+The bounded model search now accepts the native folded-input ResMLP LayerNorm
+export from MultiGPUBeamSearch commit `c6d2d92b1f6c60ef75f0103e28271495be4c4c0c`.
+The pinned exporter blob is `e6554a904914b7e27a120a34dae53f6257549bed` and
+the CUDA implementation blob is `4bbdbab85c941caf7012cb0fe3a53ccc3928643f`.
+The implementation follows the two initial dense/LayerNorm/ReLU stages and
+residual blocks, with FP32 bias and LayerNorm and BF16 stage boundaries. It
+supports both the per-move head and scalar child head with the native +3
+offset. FP16 exports are converted to BF16; BF16 exports retain their values.
+This native architecture differs from the existing Artgor LayerNorm model.
+
+The exact pinned exporter was run on a generated checkpoint for both FP16 and
+BF16; folded input tables matched bitwise. On 4,096 reachable parents (8,192
+scores), a staged PyTorch CPU comparison against the JAX CPU path found maximum
+absolute score differences of 0.01953125 and 0.0234375 respectively, with
+125/128 and 124/128 top-candidate overlaps. Exact quantized keys matched for
+3,822 and 3,864 of the 8,192 scores respectively. The tolerance gate passes,
+but ranking or exact-key equivalence does not follow. Full input hashes and
+results are in `test_results/native-layernorm-export-source-parity-v3-20261114/report.json`.
+These are synthetic CPU comparisons, not CUDA/TPU parity measurements.
+
+Both physical fixtures are prepared at 1,024 parents per rank, 8,192 candidate
+slots and beam 8,192, with independent NumPy score comparisons and full replay
+of the published frontier. On CPU, the per-move and scalar score probes both
+matched 127 of 128 best candidates; maximum key differences were 24 and 22
+out of 1024 per unit respectively. Exact key matches were 2,119/8,192 and
+591/8,192. See `test_results/native-layernorm-large-fixture-cpu-v2-20261114.json`
+and `test_results/native-layernorm-scalar-large-fixture-cpu-20261114.json`.
+The two complete four-rank variants abstractly lowered; the tests report no
+physical compiler or runtime result (`test_results/local-native-layernorm-abstract-20261114.xml`).
+The final focused local regression passed 57 tests, with those two previously
+run abstract cases deselected (`test_results/local-native-layernorm-final-20261114.xml`).
+
+The earlier four-CPU reflected search diagnostic timed out after 120 seconds
+without producing a result (`test_results/reflection-four-cpu-attempt-20261114.json`).
+It is neither a pass nor a physical TPU result. The new 15-case archive
+`.local/tpubeam-v5e4-suite-native-ln-20261114.tar.gz` has SHA-256
+`833857e955ff493557a0e23709c673f69dff6f42ea5a62fbf19f1db2c85baf27`;
+129 source members and the runner matched that worktree in
+`test_results/v5e4-suite-native-ln-package-check-20261114.json`. The 127-file
+reflection archive and this 129-file archive are historical snapshots; see
+the later Hamming section for the current package. Neither new native
+LayerNorm case, the reflection case, nor the experimental K2 loop has yet run
+on physical TPU. The conservative previous-run TPU-only estimate is $9.834843
+of the approved $10; it is not an actual invoice and excludes other charges.
+
+### 2026-11-14 — unnormalized native MLP and Hamming artifact
+
+The MultiGPU native adapter can create a scalar Hamming model with
+`normalization=none` and `hidden1`, `hidden2`, `residual_count` fields. The
+TPU loader now accepts this unnormalized format as well as native dimension
+aliases, rejects conflicting aliases or normalization metadata, and preserves
+the model's graph fingerprint. Unnormalized execution shares the affine/ReLU
+stages used for already-folded BatchNorm. The CLI computes MultiGPU's graph
+fingerprint from the ordered permutations and goal, checks any model-declared
+fingerprint before search, and records it separately from the puzzle file hash.
+Missing model fingerprints are reported as absent, not inferred as matches.
+
+`validation/validate_native_hamming_export.py` executed the exact exporter
+and graph-contract blobs from commit `c6d2d92b1f6c60ef75f0103e28271495be4c4c0c`.
+For 4,096 distinct-label and 4,096 repeated-label reachable parents, all 16,384
+scalar score keys matched an independent Hamming calculation on JAX CPU,
+including the native +3 offset. Pinned source, model and state hashes are in
+`test_results/native-hamming-export-source-parity-v2-20261114/report.json`.
+The local Pallas interpreter matched the reference for a small input; the
+streamed full-depth graph abstractly lowered for four v5e devices
+(`test_results/local-hamming-abstract-20261114.xml`). Neither result is a
+physical TPU compiler or runtime result.
+
+The prepared physical Hamming case uses the byte-identical exported artifact,
+4,096 parents on each rank, 32,768 distinct candidates and beam 16,384. It
+checks the best-score multiset and replays every published state. All 32,768
+scores of this fixture matched an independent CPU oracle
+(`test_results/native-hamming-large-fixture-cpu-v3-20261114.json`). The physical
+case has not run. The focused regression passed 67 tests, with three separately
+run abstract-lowering cases deselected
+(`test_results/local-hamming-final-regression-20261114.xml`).
+
+The then-current 16-case suite archive was
+`.local/tpubeam-v5e4-suite-hamming-20261114.tar.gz`, SHA-256
+`1667dc69d7d98e4e1e6916b9fd5cc8a30660c609ca4dd9c5491762229df71b97`.
+Its 130 source members and runner match the worktree according to
+`test_results/v5e4-suite-hamming-package-check-20261114.json`. This verifies
+package integrity only. The case timeouts total 105 minutes before setup and
+cleanup; launch remains subject to the current $10 total-series cap.
+
+### 2026-11-14 — 150-position state storage and current MultiGPU refresh
+
+The bounded search now accepts logical states through 150 positions, with
+storage 128 for lengths through 124 and 256 for lengths 125–150. The four-byte
+final target remains outside the logical state. Host admission, native model
+and graph loading, CLI initialization, depth allocation and multi-depth frontier
+handoff use the selected storage width. The 128-byte S2 hash kernel remains a
+separate existing path. The new 256-byte S2 kernel uses 128-element tile reads
+and equality/reductions for sources crossing the tile boundary; its CPU Pallas
+interpreter output matches independently computed 128-bit hashes and exact
+goal flags for both six and 150 classes, including invalid candidate tails.
+
+One complete fixed-score, single-rank interpreter depth also deduplicated
+repeated children, materialized 256-byte states and published matching history
+for both six and 150 classes. The 150-class result is recorded in
+`test_results/local-wide-state-depth-150classes-20261114.xml`.
+The CPU test does not validate collectives. The host two-depth handoff test
+stubs device execution, and a model-based depth with 150 classes, 30 moves and
+four abstract v5e ranks lowered to JAX TPU IR; it did not invoke the Mosaic
+compiler or run on hardware. The focused prior-path regression passed 64 tests
+(`test_results/local-wide-state-regression-20261114.xml`), and the abstract
+and handoff cases passed in `test_results/local-wide-state-abstract-20261114.xml`.
+
+The source-pinned native Hamming exporter produced 150-position artifacts for
+1,024 distinct-label and 1,024 repeated-label parents. All 4,096 scalar child
+score keys matched an independent CPU Hamming calculation; artifact hashes and
+source pins are in `test_results/native-hamming-wide-export-source-parity-20261114/report.json`.
+The 150-position large-fixture tensor files match the distinct-label exporter
+tensor hashes; the manifest differs because its graph is different.
+
+The new physical case prepares four rank frontiers of 4,096 parents, 30 moves,
+491,520 distinct children and beam 16,384. It requires four real v5e chips,
+checks every returned row by history replay and compares the complete selected
+score multiset. The CPU fixture preparation is recorded in
+`test_results/v5e4-wide-state-preparation-v2-20261114.json`; this case has not run
+on TPU. Its random permutation graph and synthetic Hamming model do not validate
+the Cube555 graph or trained Transformer/ResMLP families.
+
+The 18-case archive `.local/tpubeam-v5e4-suite-wide-state-v4-20261114.tar.gz`
+has SHA-256 `1fb35ec6c7f0ea0afd8f0541a2f8da41fb76a7a483fb7108eed8af5dad7c4256`.
+Its 133 source files and runner were independently verified against the current
+worktree in `test_results/v5e4-suite-wide-state-package-v4-check-20261114.json`.
+Its case timeouts total 145 minutes before startup, installation and cleanup;
+preparation or abstract lowering does not authorize spending above the $10 cap.
+
+Current upstream `main` was fetched as `d60977cc1888955db6ffad37b61cf4658587fa22`.
+The source comparison, default-off experimental sort changes and nine renewed
+CPU C++ oracle checks are documented in
+`docs/research/2026-11-14-current-multigpu-audit.md`. Full TPU parity and physical
+validation for all post-snapshot changes are not established.
+
+### 2026-11-14 — experimental Cube555 ResMLPQ search integration
+
+The programmatic bounded-search API can now take a Cube555 `ResMLPQ` state
+dict converted by `cube555_mlp_from_state_dict`. It preserves the upstream
+150-position, 150-class, 30-action embedding/input/residual structure and
+FP32 Q-head accumulation. To target TPU, FP16-rounded source body and head
+weights are converted to BF16; the FP16-rounded Q-head bias remains FP32.
+Nonfinite Q scores mark a live model batch fatal, as required by the upstream
+ensemble readout, and the padding suffix does not trigger this guard. The
+caller is responsible for graph/checkpoint provenance: neither native
+`features.ts` bundles nor the CLI are connected to this path.
+
+The current upstream `tools/cube555/models.py` source was loaded at commit
+`d60977cc1888955db6ffad37b61cf4658587fa22` for a synthetic CPU comparison:
+1,024 random 150-position permutations yielded 30,720 Q values. JAX/BF16
+versus PyTorch/BF16 had maximum absolute score difference about 0.00101 and
+30,681 identical quantized keys. Versus PyTorch/FP16, 12,171 keys matched;
+the result is not a trained-checkpoint or GPU/TPU numerical-quality measure.
+All source/model/input hashes, score-only top-128 comparison and the precise
+scope are in `test_results/cube555-mlp-source-parity-v2-20261114/report.json`.
+
+The interpreter test in `test_results/local-cube555-mlp-final-20261114.xml`
+ran one model-driven depth on one CPU-interpreted rank and reconstructed the
+eight selected states from published history. The same report includes
+four-rank abstract TPU lowering and model/admission checks. After model-specific
+error-guard dispatch was isolated from other model paths, 24 further checks
+passed in `test_results/local-cube555-mlp-post-refactor-20261114.xml`; strict
+dispatch selection is in `test_results/local-cube555-mlp-strict-20261114.xml`.
+The v4 suite adds a large synthetic ResMLP case with four times 4,096 parents,
+30 moves, 491,520 unique candidate states and beam 16,384. Its independently
+derived expected keys are exactly reproducible for all 16 binary patterns in
+the four positions 0, 127, 128 and 149 on CPU; a physical run would first probe
+3,840 scores and then replay every published row. Preparation of the complete
+fixture is recorded in `test_results/v5e4-cube555-mlp-preparation-20261114.json`
+and 21 suite/fixture checks in `test_results/local-v5e4-18-cases-20261114.xml`.
+This is still a random graph and synthetic model, not trained Cube555. The
+planned case has not executed. Four-rank hardware, Mosaic compilation, learned
+weights and the Transformer/ResMLP ensemble have not been validated, and this
+does not establish production-search parity.
+
+Read-only Google Cloud checks found no TPU VM or queued resource in project
+`tpubeamsearch`, zone `us-south1-a`
+(`test_results/v5e4-project-resource-check-20261114.json`). No new resource was
+created. A BigQuery dataset listing for the project was empty, so that check
+cannot establish actual spend or applied credits
+(`test_results/cloud-billing-export-discovery-20261114.json`).
+
+### 2026-11-14 — portable native Cube555 ResMLP artifact
+
+The experimental ResMLP is now connected to the CLI by an offline converter
+for the MultiGPU `cube555_mlp` feature bundle. It verifies the source file
+hashes, identity-centered graph, layout and ordered move names, then extracts
+the FP16 body and uses the separately exported Q-head files. The resulting
+artifact loads without PyTorch and records both source and portable hashes.
+This is a parameter conversion for trusted upstream-exported TorchScript, not
+proof that arbitrary script behavior or historical training provenance match.
+The Transformer and ensemble remain unsupported.
+
+The checked-out exporter and model blobs matched main commit `d60977cc` and
+created a synthetic source fixture. Its Windows TorchScript save was routed
+through a file object to avoid a Unicode-path failure; upstream source was not
+modified. Local tests covered conversion, a PyTorch/JAX BF16 score comparison,
+authoritative readout files, invalid source metadata and checksums, changed
+move names and portable loading without Torch. The CLI's recorded run reached
+depth zero only (`test_results/cube555-native-synthetic-cli-20261114.json`).
+The current result is 29 passed and one opt-in slow interpreter test skipped
+in `test_results/cube555-native-portable-final-20261114.xml`.
+
+One attempted full interpreter step with this exported fixture aborted inside
+JAX CPU compilation before publication; no JUnit receipt was produced. During
+that run a concurrent Python import also reported `MemoryError`. The precise
+cause of the abort was not established. The older one-rank interpreter result
+in the preceding entry remains a distinct, previously passed model fixture,
+not validation of this particular converted export.
+
+The future large ResMLP case now loads a portable artifact made by the pinned
+upstream exporter, verifies it against the exact synthetic fixture and checks
+its source and graph hashes. CPU preparation generated 491,520 distinct
+candidate states and an independent top-16,384 score oracle
+(`test_results/v5e4-cube555-native-portable-preparation-20261114.json`). This
+is preparation, not a TPU run. The updated 137-file v5 archive has SHA-256
+`8678d1225480b73e65088c03f0a9882a284dcd52e8b3845e2c3b9c60ab5d87ec` and was
+verified in `test_results/v5e4-suite-wide-state-package-v5-check-20261114.json`.
+The 18-case and priority two-case plans are marked prepared, not passed.
+At the end of this work the local C: drive had approximately 250 MiB free;
+heavy CPU compilation was not repeated. No paid cloud instance was launched.
+
+### 2026-11-14 — Cube555 Transformer and explicit ensemble
+
+The portable Cube555 search path now also admits the upstream
+`PieceTransformerQ555` model and an ordered ensemble of Transformer and/or
+ResMLP members. The offline Transformer converter checks serialized layout
+indices against the source layout and uses the separately exported FP16 Q-head
+weights and FP32 bias. The CLI verifies every member's graph and move order,
+requires explicit coefficients, and records those coefficients and artifact
+hashes. The JAX ensemble accumulates the weighted Q-head logits in FP32 before
+one clamp and nearest-even score quantization. These are experimental BF16
+ports: source checks do not establish arbitrary TorchScript semantics or
+trained-checkpoint provenance, and FP16-to-BF16 conversion can change rankings.
+This entry supersedes the earlier statements that Transformer and ensemble
+were not connected.
+
+On CPU, a synthetic upstream-exported Transformer with width 32, four heads,
+two blocks and a multi-orbit layout was mixed with a synthetic ResMLP. For 256
+random 150-value permutations, the 7,680 JAX BF16 ensemble values differed
+from PyTorch BF16 by at most 0.001358; 6,489 quantized scores were equal and
+125 of the score-only best 128 positions matched. Against the source FP16
+model, 5,304 keys and 123 of the best 128 positions matched. Both comparisons
+had score ties at the top-128 boundary. The inputs are not established as legal
+reachable cube states; this is neither a TPU nor full-search result. Source,
+weights, input and implementation hashes are in
+`test_results/cube555-ensemble-source-cpu-v2-20261114/report.json`.
+
+The Transformer full search was abstractly lowered for four v5e devices in
+`test_results/cube555-transformer-rich-20261114.xml`; that is not physical
+Mosaic compilation or execution. The ensemble scorer was also abstractly
+lowered, and a later focused regression run passed 42 checks, with one slow CPU
+interpreter test skipped and the earlier full-search lowering deselected:
+`test_results/cube555-current-v6-20261114.xml`. No assertion here extends the
+earlier single-rank ResMLP interpreter result to the converted ensemble.
+
+A large synthetic ensemble case is prepared for four ranks with 491,520 unique
+candidates, beam 16,384, 3,840 exact probe scores and full history replay:
+`test_results/v5e4-cube555-ensemble-preparation-20261114.json`. The verified
+144-file v6 source archive has SHA-256
+`3dee053117003a48b72db4d34a3f5e3f487c2ef7484b1a6c7e05245152944eac`; see
+`docs/research/2026-11-14-v5e4-next-suite.md` for its two-case and complete
+suite plans. These are prepared only. At this entry, the conservative estimate
+for earlier TPU use is $9.834843 against the user's $10 total-series limit;
+actual billed use and applied credits remain unknown. No new paid instance was
+created, and C: had approximately 169 MiB free during the last checks.
+
+### 2026-11-14 — experimental multiple resident shards
+
+`search_model_frontiers` and the CLI now accept 1–64 resident hash shards per
+rank, defaulting to the previously exercised single shard. Each owns distinct
+A/B metadata banks, controls and two publication versions of each physical
+histogram. The admitted global beam is at most both four times the padded
+per-rank frontier capacity and eight times `shards * bank_capacity`; this is a
+necessary aggregate storage bound, not a per-shard fit guarantee. The existing
+B+R reservation still checks every shard before a multi-rank S3 round. Selection
+merges A/B within each shard and applies one global cutoff and one beam across
+all ranks and shards; no shard-local beam cap was introduced. A concentrated
+hash distribution can still cause an explicit depth failure.
+
+The focused local result `test_results/multishard-final-20261114.xml` has 44
+passed and one resource-intensive full-depth interpreter test skipped. The
+separate component run `test_results/multishard-components-20261114.xml` has
+34 passed and one skipped; it includes three-shard collector admission,
+all-shard reserve checks and two-shard global final selection. A four-rank
+two-shard fixed-score depth was traced with `jax.make_jaxpr`
+(`test_results/multishard-trace-20261114.xml`); tracing is neither TPU lowering
+nor compilation. During an attempted one-rank full-depth CPU interpreter run,
+two other PowerShell processes reported fatal memory errors. Ctrl-C was sent to
+the test, after which Python reported an abort during JAX compilation. The
+ordering does not establish the cause; the run produced no JUnit result
+(`test_results/multishard-interpreter-attempt-20261114.json`). The heavy test
+is opt-in rather than run by the ordinary local suite. No complete multi-shard
+depth has been verified on CPU or physical TPU. A verified redundant Google
+Cloud CLI installer ZIP was subsequently removed to recover disk space; the
+installed CLI was retained (`test_results/gcloud-installer-cache-cleanup-20261114.json`).
+
+The prepared large ensemble fixture retains four ranks, 4,096 parents each and
+491,520 unique candidate states, now with two shards per rank. Its gate requires
+the correct integer shard count as well as four physical chips, 3,840 exact
+score probes and replay of all 16,384 final rows. Preparation is recorded in
+`test_results/v5e4-cube555-ensemble-multishard-preparation-20261114.json`.
+The verified v7 archive has SHA-256
+`668aa64150ca91e8e85757276095a7db31a8a74c5c41d431fb137bd1865ed6f3`;
+the v6 archive is a historical snapshot. No new cloud resource was created.
+See `docs/research/2026-11-14-v5e4-next-suite.md` for the archive receipt and
+cost boundary. During these checks local C: fell below 100 MiB free; no further
+heavy local compilation is safe until the machine has more free space.
+### 2026-11-14 — physical v5e-4 continuation and pressure regression
+
+The user added $20 to the previous $10 series authorization, making the
+total-series cap $30. A single Spot v5e-4, label `ecd8fac3`, was reused in
+`us-south1-a`; the source-pinned v7 suite used archive SHA-256
+`668aa64150ca91e8e85757276095a7db31a8a74c5c41d431fb137bd1865ed6f3`.
+The conservative budget schedule and three deletion guards are recorded in
+`test_results/v5e4-suite-run-ecd8fac3.json`; actual billed spend and applied
+credits were not available from an export. The node must be deleted and its
+absence verified after testing or by the recorded earliest deadline.
+
+The initial physical suite completed with 15 of 19 cases passing; the final
+source-bound report is `test_results/v5e4-suite-ecd8fac3/suite.json`. The
+two-shard synthetic Transformer/ResMLP ensemble processed 491,520 distinct
+one-depth candidate slots and replayed all 16,384 selected states. The separate
+synthetic ResMLP case also replayed 16,384 results. These inputs were synthetic,
+not a trained Cube555 checkpoint. K1/K2 loop-tiled and combined K1/K2
+loop-tiled four-rank searches passed with 8,192 candidate slots, radius three,
+and replay of the resulting solution. Three diagnostic legacy K2 variants and
+the wide-state native MLP case failed compilation; the suite's nonzero exit
+is preserved rather than reported as a complete pass.
+
+The native 150-position model failure was reproduced at both ordinary and
+fused folded-input kernels. The kernels now perform gathers within 128-column
+source banks. Before/after physical device probes are in
+`test_results/v5e4-suite-ecd8fac3/extra-folded-original.json` and
+`test_results/v5e4-suite-ecd8fac3/extra-folded-patched.json`. The patched
+synthetic native Hamming search then passed on the same four chips with
+491,520 unique one-depth candidates, beam 16,384 and full replay:
+`test_results/v5e4-suite-ecd8fac3/extra-wide-state-patched.json`. The test
+does not establish trained Cube555 quality or general performance parity.
+
+The independent two-shard pressure test filled 262,144 physical A/B slots,
+with 49,152 unique logical keys and 16,384 keys shared between A and B. It
+verified an exact union cutoff of 89, versus 76 for the intentionally wrong
+per-bank histogram calculation, and checked 512 incoming records, retained
+record bytes, histogram counts and four-rank fatal rejection on a concentrated
+tie overflow. See `test_results/v5e4-suite-ecd8fac3/extra-multishard-pressure.json`.
+This is a physical single-round pressure test, not a full-search proof.
+
+The public search API and CLI now default to the bounded-graph `loop_tiled`
+K2 path which passed the physical search above. The formerly failing unrolled
+path now shares the tiled projection and 128-column composition; local
+regression results are `test_results/k2-gather-regression-green-20261114.xml`.
+The changed unrolled path then passed four-v5e K2-only and combined K1/K2
+searches with 8,192 candidate slots and solution replay, and a separate
+256-position K2 projection/composition check. See the `k2fix-touch-k2_only`,
+`k2fix-touch-k1_k2` and `k2fix-wide-k2` JSON files in the same results folder.
+A separate synthetic search ran two depths with two shards per rank, beam
+16,384, and replayed all 16,384 final rows; see
+`test_results/v5e4-suite-ecd8fac3/k2fix-multishard-two-depths.json`.
+The first attempt to rerun four isolated K2 probes failed before compilation
+because the direct subprocess omitted the project root from `PYTHONPATH`; their
+logs are retained and the launcher was corrected for a separate rerun.
+
+All four corrected isolated K2 probes subsequently executed on the same four
+chips with exact outputs: projection, composition, K2-only and K1+K2. Their
+individual source-bound files use the `trained-k2-` prefix in
+`test_results/v5e4-suite-ecd8fac3/`; the consolidated dispatch records zero
+exit status and exact comparisons. The initial suite remains 15/19, with its
+failed results preserved.
+
+The trained Megaminx ResMLP from the recorded native FP16 export was converted
+to BF16 and searched on the same four chips, with beam 4,096 and two shards per
+rank. It solved the selected eight-move scramble in eight moves and the returned
+sequence was independently replayed against the goal. The source, graph and
+weight hashes, geometry and layer counts are in
+`test_results/v5e4-suite-ecd8fac3/trained-megaminx-search.json`. This is one
+fixture, not a general solution-rate or CUDA-parity result.
+
+On 4,096 separately prepared parent states and 98,304 candidate scores, the
+training-model inference comparison found a 4,038/4,096 stable-index global
+top-4096 overlap with the saved native CUDA FP16 run and 4,078/4,096 with CUDA
+BF16. Mean absolute score differences were approximately 0.02496 and 0.00320,
+respectively. These comparisons occur before move filtering, deduplication and
+routing; they do not establish identical beam-search results. The raw results
+and methodology are in `trained-megaminx-precision.json` and its NPZ neighbor.
+
+### 2026-11-17 — S4 service during an in-flight peer DMA
+
+The new `experimental_s4_during_peer_dma` hook was compared on one reused
+four-chip v5e-4 Flex-start node. A TPU trace found 74 long peer-start-to-done
+windows per rank and S4 kernels inside every one. The matched benchmark used
+393,216 candidate slots, replayed 16,384 winners, and produced the same 27
+output fingerprints in both modes; the S4-window mode was 2.2362% slower across
+three timed runs. The collect and tied-score pressure fixtures also matched.
+
+The 524,288-slot oversubscribed tied-score fixture passed its individual fatal
+and empty-final-state assertions in both modes. The strict cross-mode comparator
+still fails: only `hist_active` differs; all 26 other arrays match, including
+both histogram banks. R11 reran this comparison after the post-commit rollback
+probe and reproduced the mismatch on the same four-chip node. Decoding the
+selector fingerprints gives rank lanes outside the S4-DMA mode as
+`[(1,0),(1,0),(1,0),(1,1)]`, and inside the mode as
+`[(0,0),(1,0),(0,0),(1,1)]`; lane 0 differs on ranks 0 and 2. The R10 probe
+checked only A/B rows, so it did not verify the selector snapshot/restore. R12
+captures the saved selector, pre-restore selector and restore flag; it has not
+yet run. This is not accepted as full internal-state parity. The option remains
+experimental and disabled by default. See
+`docs/research/2026-11-17-s4-peer-dma-physical-results.md` for hashes, per-rank
+trace timings, decoded selector bits, costs and cleanup evidence. The Flex-start
+queue and TPU node were deleted, and fresh describe requests returned
+`NOT_FOUND` for both resources.
+
+### 2026-11-18 — full trained search at beam 65,536
+
+On the same reused four-chip v5e-4 Flex-start instance, a trained 20-move
+Megaminx search was run with beam 65,536, parent capacity 16,384 per rank,
+two resident shards per rank and bank capacity 8,192. Runs with one and four
+experimental S2-ready queues both solved at depth 20, returned 16,384 states
+per rank, had no solved-record overflow, and passed independent CPU replay.
+The reports matched in every field other than the configured S2-ready count.
+The one-shot wall times were 150 seconds and 155 seconds respectively; no
+warmed speedup or physical overlap is established.
+
+Source/model/graph hashes, runner/comparator hashes, exact report hashes and
+the GCS evidence prefix are recorded in
+docs/research/2026-11-18-v5e4-beam65536-s2-ready-search.md. This strengthens
+trained-search and width evidence, but does not close the documented gap
+between the TPU S2-ready work queue and CUDA's reusable outer ring_count
+pool, nor establish per-depth CUDA parity.
+
+### 2026-11-18 — full trained search at beam 131,072
+
+On the same reused four-chip v5e-4 Flex-start instance, the same trained
+20-move Megaminx search was run at beam 131,072, parent capacity 32,768 per
+rank, two resident shards per rank and bank capacity 16,384. Runs with one and
+four experimental S2-ready queues both solved at depth 20, returned 32,768
+states per rank, had no solved-record overflow and passed independent CPU
+replay. The reports matched in every field other than the configured queue
+count. Whole-process times were 206 and 216 seconds; they include compilation
+and do not establish a warmed speedup.
+
+Source/model/graph hashes, runner/comparator hashes, exact report hashes and
+the complete GCS evidence prefix are recorded in
+docs/research/2026-11-18-v5e4-beam131072-s2-ready-search.md. This establishes
+trained-search execution at twice the previous beam width, but does not close
+the gap between TPU's experimental S2-ready work queue and CUDA's reusable
+outer ring_count pool, or establish per-depth CUDA parity.
+
+### 2026-11-18 — full trained search at beam 262,144
+
+On the same reused four-chip v5e-4 Flex-start instance, the same trained
+20-move Megaminx search was run at beam 262,144, parent capacity 65,536 per
+rank, bank capacity 16,384 and four resident shards per rank. Runs with one
+and four experimental S2-ready queues both solved at depth 20, returned
+65,536 states per rank, had no solved-record overflow and passed independent
+CPU replay. The strict comparator found identical reports except for the
+configured ready-queue count. Whole-process times were 382 and 388 seconds;
+they include compilation and show no warmed speedup.
+
+The same beam was rejected at depth 5 with two resident shards per rank by
+the explicit reserve check: B had 1,484 free entries against a 1,536-entry
+reserve, while A had 903. The device rejected the admission on all ranks before
+an HBM overflow. Four shards passed the trained search. Exact controls, source,
+model and graph hashes, report hashes, per-run timings and GCS evidence are in
+docs/research/2026-11-18-v5e4-beam262144-shards4-s2-ready-search.md. This
+establishes trained-search execution at beam 262,144 with the tested four-shard
+geometry; it does not establish CUDA dispatcher parity, physical overlap, or
+benefit from four experimental S2-ready queues.

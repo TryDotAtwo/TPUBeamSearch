@@ -9,6 +9,8 @@ from .beam_candidate_metadata import pallas_candidate_metadata
 from .beam_stream2 import pallas_hash_goal
 from .beam_stream2_k1 import pallas_hash_k1_goal
 from .beam_stream2_k2 import pallas_hash_k2_goal
+from .beam_stream2_k2_loop import pallas_hash_k2_goal_loop
+from .beam_suffix_projection_tiled import pallas_tiled_suffix_projection
 
 
 class Stream2Batch(NamedTuple):
@@ -24,7 +26,7 @@ class Stream2Batch(NamedTuple):
 def pallas_stream2_batch(parents, generators, central, zobrist, parent_count,
                          scores, parent_base, payload_base, *, k1_table=None,
                          bucket_count=0, suffix_words=None, suffix_count=0,
-                         interpret=False):
+                         k2_scan='unrolled', interpret=False):
     """Preserve ordinary child identity separately from K1/K2 solution identity.
 
     Supplied scores are uint32 keys. No score threshold filters solved flags.
@@ -35,25 +37,33 @@ def pallas_stream2_batch(parents, generators, central, zobrist, parent_count,
     """
     if parent_count.shape != (1,) or parent_count.dtype != jnp.uint32:
         raise ValueError('parent_count must be uint32 [1]')
-    if k1_table is None and (bucket_count or suffix_words is not None or suffix_count):
-        raise ValueError('K2 requires an enabled K1 table')
+    if k1_table is None and bucket_count:
+        raise ValueError('bucket_count requires an enabled K1 table')
     if k1_table is not None and (type(bucket_count) is not int or bucket_count <= 0):
         raise ValueError('enabled K1 requires bucket_count')
     if (suffix_words is None) != (suffix_count == 0):
         raise ValueError('suffix words/count must be supplied together')
+    if k2_scan not in ('unrolled', 'loop_tiled'):
+        raise ValueError('unsupported K2 scan')
 
     # Bound all S2 consumers before lookup. Metadata validation still sees the
     # original count and the safe S2 validity, so it diagnoses the rejected input.
     def bound_count(n, out):
-        out[0] = jnp.where(n[0] <= parents.shape[0], n[0], jnp.uint32(0))
+        out[...] = jnp.where(n[...] <= parents.shape[0], n[...], jnp.uint32(0))
     safe_count = pl.pallas_call(bound_count,
         out_shape=jax.ShapeDtypeStruct((1,), jnp.uint32), interpret=interpret,
         name='beam_s2_bound_parent_count')(parent_count)
     args = (parents, generators, central, zobrist, safe_count)
     if suffix_words is not None:
-        hashes, found, valid, solution, ids = pallas_hash_k2_goal(
-            *args, k1_table, suffix_words, bucket_count=bucket_count,
-            suffix_count=suffix_count, interpret=interpret)
+        if k2_scan == 'loop_tiled':
+            hashes, found, valid, solution, ids = pallas_hash_k2_goal_loop(
+                *args, k1_table, suffix_words, bucket_count=bucket_count,
+                suffix_count=suffix_count, interpret=interpret,
+                projection_fn=pallas_tiled_suffix_projection)
+        else:
+            hashes, found, valid, solution, ids = pallas_hash_k2_goal(
+                *args, k1_table, suffix_words, bucket_count=bucket_count,
+                suffix_count=suffix_count, interpret=interpret)
     else:
         if k1_table is None:
             hashes, found, valid = pallas_hash_goal(*args, interpret=interpret)

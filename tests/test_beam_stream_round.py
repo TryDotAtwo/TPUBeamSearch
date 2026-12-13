@@ -23,11 +23,13 @@ def inputs(full=False):
 
 
 @pytest.mark.parametrize('full',[False,True])
-def test_actual_local_s3_collector_s4_s5_round(full):
+@pytest.mark.parametrize('resident', [False, True])
+def test_actual_local_s3_collector_s4_s5_round(full, resident):
     from tpu_beam_search.beam_runner import make_stream_round_call
     args = inputs(full)
     fn = make_stream_round_call(SimpleNamespace(size=1),bins=8,period=1,
-        clean_ready_threshold=120,dirty_trigger=1,interpret=True)
+        clean_ready_threshold=120,dirty_trigger=1,interpret=True,
+        experimental_resident_collector=resident)
     state,error,jobs = fn(*args)
     assert int(error[0,0]) == int(full)
     if full:
@@ -54,11 +56,13 @@ def test_physical_eight_rank_stream_round_traces_expected_state_abi():
     assert len(trace.out_avals) == 12
 
 
-def test_next_round_consumes_published_threshold_and_dedups_old_and_new_records():
+@pytest.mark.parametrize('resident', [False, True])
+def test_next_round_consumes_published_threshold_and_dedups_old_and_new_records(resident):
     from tpu_beam_search.beam_runner import make_stream_round_call
     args = inputs()
     fn = make_stream_round_call(SimpleNamespace(size=1),bins=8,period=1,
-        clean_ready_threshold=120,dirty_trigger=1,interpret=True)
+        clean_ready_threshold=120,dirty_trigger=1,interpret=True,
+        experimental_resident_collector=resident)
     first,_,_ = fn(*args)
     second,error,jobs = fn(first,*args[1:])
     assert not np.asarray(error).any()

@@ -5,7 +5,8 @@ from tpu_beam_search import beam_receive_batch as module
 
 
 @pytest.mark.parametrize('per_peer',[64,70])
-def test_remote_epoch_snapshots_are_one_admission_not_separate_appends(per_peer):
+@pytest.mark.parametrize('resident', [False, True])
+def test_remote_epoch_snapshots_are_one_admission_not_separate_appends(per_peer, resident):
     assert hasattr(module,'pallas_collect_received')
     wire = np.arange(9*8*128,dtype=np.uint32).reshape(9,8,128)
     wire[:2] = np.uint32(999999)  # reusable slots are not epoch snapshots
@@ -17,7 +18,8 @@ def test_remote_epoch_snapshots_are_one_admission_not_separate_appends(per_peer)
     b = a.copy()
     c = np.zeros((1,8,128),np.uint32)
     aa,bb,cc,f = module.pallas_collect_received(
-        *(jnp.asarray(x) for x in (a,b,wire,c,counts,rank)),interpret=True)
+        *(jnp.asarray(x) for x in (a,b,wire,c,counts,rank)),interpret=True,
+        experimental_resident=resident)
     ea,ec,ef = a.copy(),c.copy(),np.zeros((1,128),np.uint32)
     if per_peer == 64:
         # Epoch1 sender1 precedes epoch0 sender2. Both share one shard.

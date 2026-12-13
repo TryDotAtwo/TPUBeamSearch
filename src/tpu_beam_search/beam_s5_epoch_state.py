@@ -19,8 +19,9 @@ def pallas_s5_local_request(state,force,*,period,interpret=False):
     if not isinstance(period,int) or not 1 <= period <= 0xffffffff:
         raise ValueError('S5 period must fit positive uint32')
     def kernel(s,f,out):
-        request = (s[0,0] >= jnp.uint32(period)) | (f[0] != 0)
-        out[...] = jnp.where(jnp.arange(128)[None] == 0,request.astype(jnp.uint32),jnp.uint32(0))
+        due = (s[0,0] >= jnp.uint32(period)) | (f[0] != 0)
+        request = jnp.where(f[0] == 2, jnp.uint32(2), due.astype(jnp.uint32))
+        out[...] = jnp.where(jnp.arange(128)[None] == 0,request,jnp.uint32(0))
     return pl.pallas_call(kernel,out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
         interpret=interpret,name='beam_s5_local_request')(state,force)
 

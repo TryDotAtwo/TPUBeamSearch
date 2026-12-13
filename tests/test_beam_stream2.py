@@ -48,3 +48,51 @@ def test_stream2_rejects_mismatched_tables():
         pallas_hash_goal(jnp.zeros((1, 4), jnp.uint8), jnp.zeros((2, 5), jnp.int32),
                          jnp.zeros(4, jnp.uint8), jnp.zeros((4, 12), jnp.uint32),
                          jnp.array([1], jnp.uint32), interpret=True)
+
+
+def test_tiled_128_byte_hash_matches_independent_children_and_goal():
+    rng = np.random.default_rng(261114)
+    parents = rng.integers(0, 5, size=(2, 128), dtype=np.uint8)
+    generators = np.broadcast_to(np.arange(128, dtype=np.int32), (2, 128)).copy()
+    generators[1, :4] = [3, 0, 1, 2]
+    central = parents[0].copy()
+    table = rng.integers(0, 2**32, size=(4, 128 * 5), dtype=np.uint32)
+    hashes, goal, valid = map(np.asarray, pallas_hash_goal(
+        *map(jnp.asarray, (parents, generators, central, table, np.array([2], np.uint32))),
+        interpret=True))
+    expected_hash = np.zeros((4, 128), np.uint32)
+    expected_goal = np.zeros((1, 128), np.uint32)
+    for parent in range(2):
+        for move in range(2):
+            index = parent * 2 + move
+            child = parents[parent, generators[move]]
+            address = np.arange(128) * 5 + child
+            expected_hash[:, index] = np.bitwise_xor.reduce(table[:, address], axis=1)
+            expected_goal[0, index] = np.array_equal(child, central)
+    np.testing.assert_array_equal(hashes, expected_hash)
+    np.testing.assert_array_equal(goal, expected_goal)
+    np.testing.assert_array_equal(valid, (np.arange(128) < 4)[None, :])
+
+
+def test_128_byte_hash_with_120_classes_crosses_zobrist_tile_boundaries():
+    rng = np.random.default_rng(261115)
+    parents = rng.integers(0, 120, size=(2, 128), dtype=np.uint8)
+    generators = np.broadcast_to(np.arange(128, dtype=np.int32), (2, 128)).copy()
+    generators[1, :4] = [3, 0, 1, 2]
+    central = parents[0, generators[1]].copy()
+    table = rng.integers(0, 2**32, size=(4, 128 * 120), dtype=np.uint32)
+    hashes, goal, valid = map(np.asarray, pallas_hash_goal(
+        *map(jnp.asarray, (parents, generators, central, table, np.array([2], np.uint32))),
+        interpret=True))
+    expected = np.zeros((4, 128), np.uint32)
+    found = np.zeros((1, 128), np.uint32)
+    for parent in range(2):
+        for move in range(2):
+            index = parent * 2 + move
+            child = parents[parent, generators[move]]
+            expected[:, index] = np.bitwise_xor.reduce(
+                table[:, np.arange(128) * 120 + child.astype(np.int64)], axis=1)
+            found[0, index] = np.array_equal(child, central)
+    np.testing.assert_array_equal(hashes, expected)
+    np.testing.assert_array_equal(goal, found)
+    np.testing.assert_array_equal(valid, (np.arange(128) < 4)[None, :])

@@ -27,7 +27,7 @@ def test_suffix_table_actual_move_counts_and_padding(moves,count):
         prepare_k2_suffix_table(move_count=moves,radius=3,max_count=count-1)
 
 
-@pytest.mark.parametrize('kwargs',[{'move_count':33,'radius':1},
+@pytest.mark.parametrize('kwargs',[{'move_count':256,'radius':1},
     {'move_count':24,'radius':4},{'move_count':0,'radius':1},
     {'move_count':24,'radius':-1},{'move_count':True,'radius':1}])
 def test_suffix_table_rejects_unrepresentable_or_unbounded_geometry(kwargs):

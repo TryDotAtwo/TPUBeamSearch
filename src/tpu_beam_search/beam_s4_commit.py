@@ -6,7 +6,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 
-def pallas_run_reserved_s4(resident,a,b,control,threshold,*,bins,interpret=False):
+def pallas_run_reserved_s4(resident,a,b,control,threshold,*,bins,interpret=False,
+                           experimental_scatter_histogram=False):
     """Execute one exclusively reserved physical buffer; no host count read.
 
     Caller sets processing before entry, excludes sibling S4 jobs and passes a
@@ -15,6 +16,8 @@ def pallas_run_reserved_s4(resident,a,b,control,threshold,*,bins,interpret=False
     """
     from .beam_external_sort import pallas_external_stream4_dedup
     from .beam_s4_histogram import pallas_score_histogram
+    if type(experimental_scatter_histogram) is not bool:
+        raise ValueError('experimental_scatter_histogram must be bool')
     def input_count(c,out):
         total = c[0,0]+c[1,0]
         out[...] = (jnp.arange(128)[None] == 0).astype(jnp.uint32)*total
@@ -23,7 +26,11 @@ def pallas_run_reserved_s4(resident,a,b,control,threshold,*,bins,interpret=False
         in_specs=(pl.BlockSpec((4,128)),),out_specs=pl.BlockSpec((1,128)),
         interpret=interpret,name='beam_s4_clean_dirty_count')(control)
     records,count = pallas_external_stream4_dedup(resident,total[:,0],threshold,interpret=interpret)
-    histogram = pallas_score_histogram(records,count[:,0],bins=bins,interpret=interpret)
+    if experimental_scatter_histogram:
+        from .beam_s4_histogram_scatter_experimental import score_histogram_scatter
+        histogram = score_histogram_scatter(records, count[:, 0], bins=bins)
+    else:
+        histogram = pallas_score_histogram(records,count[:,0],bins=bins,interpret=interpret)
     return pallas_commit_s4(resident,a,b,control,records,histogram,count,interpret=interpret)
 
 

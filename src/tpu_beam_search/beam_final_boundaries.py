@@ -4,6 +4,24 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 
+def pallas_local_target_count(counts, *, interpret=False):
+    """Pick this rank's uint32 count from the agreed FINAL destination counts."""
+    if counts.ndim != 1 or not 1 <= counts.shape[0] <= 127 or counts.dtype != jnp.uint32:
+        raise ValueError('invalid final destination counts')
+    if counts.shape[0] == 1:
+        return counts
+
+    def select(c, out):
+        rank = jax.lax.axis_index('core')
+        lanes = jnp.arange(128)
+        value = jnp.sum(jnp.where(lanes == rank, c[0, :], 0).astype(jnp.int32)).astype(jnp.uint32)
+        out[0, :] = jnp.where(lanes == 0, value, jnp.uint32(0))
+
+    padded = jnp.pad(counts, (0, 128 - counts.shape[0]))[None, :]
+    return pl.pallas_call(select, out_shape=jax.ShapeDtypeStruct((1, 128), jnp.uint32),
+        interpret=interpret, name='beam_final_local_target_count')(padded)[:, 0]
+
+
 def pallas_final_boundaries(keep,prior_error,*,world_size,interpret=False):
     """Return pair-word boundaries, uint32 target counts and error.
 

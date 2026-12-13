@@ -33,13 +33,29 @@ def pallas_score_histogram(words,count,*,bins,interpret=False):
     sorted_scores = pallas_external_bitonic_sort(sorted_scores,key_planes=(0,),interpret=interpret)
     def search(s,out):
         keys = (pl.program_id(0)*128+jnp.arange(128,dtype=jnp.int32)).astype(jnp.uint32)
+        def lookup(index):
+            # Physical TPU gathers are limited to a single 128-lane register.
+            # Each lane can request a different tile during binary search.
+            clipped = jnp.minimum(index, n - 1)
+            tile_ids = clipped // 128
+            positions = jnp.broadcast_to((clipped % 128)[None], (8, 128))
+
+            def visit(tile, result):
+                selected = tile_ids == tile
+                def gather(previous):
+                    window = s[:, pl.ds(tile * 128, 128)]
+                    values = jnp.take_along_axis(window, positions, axis=1)[0]
+                    return jnp.where(selected, values, previous)
+                return jax.lax.cond(jnp.any(selected), gather, lambda previous: previous, result)
+
+            return jax.lax.fori_loop(0, n // 128, visit, jnp.zeros((128,), jnp.uint32))
+
         def lower_bound(key):
             lo = jnp.zeros((128,),jnp.int32)
             hi = jnp.full((128,),n,jnp.int32)
             for _ in range(n.bit_length()):
                 mid = (lo+hi)//2
-                indices = jnp.broadcast_to(jnp.minimum(mid,n-1)[None],(8,128))
-                value = jnp.take_along_axis(s[...],indices,axis=1)[0]
+                value = lookup(mid)
                 right = (lo < hi)&(value < key)
                 next_lo = jnp.where(right,mid+1,lo)
                 hi = jnp.where((lo < hi)&~right,mid,hi)

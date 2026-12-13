@@ -57,7 +57,7 @@ def pallas_compact_final_received(snapshots,counts,error,*,interpret=False):
 
 
 def pallas_materialize_final_snapshots(parents,generators,snapshots,counts,error,target_count,*,state_len,interpret=False,
-                                       return_counts=None):
+                                       return_counts=None,parent_count=None):
     """Compact requests and materialize without a host count/record readback.
 
     Return wire, validation summary, receive controls and packed requests.
@@ -71,5 +71,5 @@ def pallas_materialize_final_snapshots(parents,generators,snapshots,counts,error
     requests,control=pallas_compact_final_received(snapshots,counts,error,interpret=interpret)
     wire,validation=pallas_materialize_final(parents,generators,requests,
         control[0,:1],target_count,state_len=state_len,interpret=interpret,
-        return_counts=return_counts)
+        return_counts=return_counts,parent_count=parent_count)
     return wire,validation,control,requests

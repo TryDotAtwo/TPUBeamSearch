@@ -19,7 +19,7 @@ def clean_ready_threshold(*,capacity,logical_shards,stream3_batch):
 
 
 def pallas_claim_ready(controls,*,capacity,clean_ready_threshold,dirty_trigger,
-                      force_dirty=False,force_clean=False,interpret=False):
+                      force_dirty=False,force_clean=False,receive_reserve=0,interpret=False):
     """CUDA ready selection for one logical A/B pair, including drain modes.
 
     Caller serializes this with collector control publication. Geometry and
@@ -30,7 +30,8 @@ def pallas_claim_ready(controls,*,capacity,clean_ready_threshold,dirty_trigger,
     """
     if controls.shape != (8,128) or controls.dtype != jnp.uint32:
         raise ValueError('controls must be uint32 [8,128]')
-    if not 0 < capacity <= 0xffffffff or not 0 <= clean_ready_threshold <= capacity or dirty_trigger <= 0:
+    if (not 0 < capacity <= 0xffffffff or not 0 <= clean_ready_threshold <= capacity
+            or dirty_trigger <= 0 or not 0 <= receive_reserve <= 0xffffffff):
         raise ValueError('invalid ready geometry')
     def kernel(c,out,job):
         total_a,total_b = c[0,0]+c[2,0],c[1,0]+c[3,0]
@@ -38,6 +39,10 @@ def pallas_claim_ready(controls,*,capacity,clean_ready_threshold,dirty_trigger,
         db = (c[3,0] != 0)&(force_dirty|(c[3,0] >= dirty_trigger)|(total_b >= clean_ready_threshold))
         ra = da|((c[2,0] == 0)&(c[0,0] != 0)&(force_clean|(c[0,0] >= clean_ready_threshold)))
         rb = db|((c[3,0] == 0)&(c[1,0] != 0)&(force_clean|(c[1,0] >= clean_ready_threshold)))
+        if receive_reserve and not (force_dirty or force_clean):
+            limit = jnp.uint32(max(0, capacity - receive_reserve))
+            ra &= (total_b <= limit) & (receive_reserve <= capacity)
+            rb &= (total_a <= limit) & (receive_reserve <= capacity)
         current = c[6,0]&jnp.uint32(1)
         # With two unoccupied siblings, larger sibling space means selecting
         # the fuller buffer. On equal space the non-current candidate wins,

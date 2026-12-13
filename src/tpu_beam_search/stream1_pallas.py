@@ -11,6 +11,23 @@ from jax.experimental.pallas import tpu as pltpu
 from .tpu_layout import pad_to_multiple, validate_matrix_tile
 
 
+def _gather_state_positions(states, position_index):
+    """Gather within 128-column TPU registers, including wide state rows."""
+    width = states.shape[1]
+    if width <= 128:
+        return jnp.take_along_axis(states, position_index, axis=1)
+    local = position_index % 128
+    bank_index = position_index // 128
+    selected = jnp.zeros_like(position_index, dtype=states.dtype)
+    for bank in range((width + 127) // 128):
+        tile = states[:, bank * 128:min((bank + 1) * 128, width)]
+        if tile.shape[1] < 128:
+            tile = jnp.pad(tile, ((0, 0), (0, 128 - tile.shape[1])))
+        values = jnp.take_along_axis(tile, local, axis=1, mode="promise_in_bounds")
+        selected = jnp.where(bank_index == bank, values, selected)
+    return selected
+
+
 def pallas_apply_all_moves(
     parents,
     generators,
@@ -77,7 +94,7 @@ def _folded_input_kernel(
     position = jnp.minimum(position, STATE_LEN - 1)
     states = state_ref[...].astype(jnp.int32)
     position_index = jnp.broadcast_to(position[None, :], (states.shape[0], bk))
-    selected_state = jnp.take_along_axis(states, position_index, axis=1)
+    selected_state = _gather_state_positions(states, position_index)
     one_hot = (selected_state == value[None, :]) & valid[None, :]
     accumulator_ref[...] += jnp.dot(
         one_hot.astype(jnp.bfloat16),
@@ -767,7 +784,7 @@ def _fused_folded_hidden_kernel(
         position_index = jnp.broadcast_to(
             position[None, :], (states.shape[0], bk_input)
         )
-        selected_state = jnp.take_along_axis(states, position_index, axis=1)
+        selected_state = _gather_state_positions(states, position_index)
         one_hot = (selected_state == value[None, :]) & valid[None, :]
         accumulator_ref[...] += jnp.dot(
             one_hot.astype(jnp.bfloat16),

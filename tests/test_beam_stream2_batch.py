@@ -8,7 +8,8 @@ from tpu_beam_search.beam_k1_neighborhood import prepare_k1_neighborhood
 from tpu_beam_search.beam_suffix_table import prepare_k2_suffix_table
 
 
-@pytest.mark.parametrize('mode', ['immediate', 'k1', 'k2'])
+@pytest.mark.parametrize('mode', ['immediate', 'k1', 'k2', 'k2_exact',
+                                  'k2_loop', 'k2_exact_loop'])
 def test_batch_keeps_solved_channel_and_immediate_candidate_hash_separate(mode):
     from tpu_beam_search.beam_stream2_batch import pallas_stream2_batch
     central, generators, table = inputs()
@@ -18,10 +19,14 @@ def test_batch_keeps_solved_channel_and_immediate_candidate_hash_separate(mode):
     neighborhood = prepare_k1_neighborhood(central, generators, table,
         state_len=3, radius=1, max_entries=3, bucket_count=4)
     suffixes = prepare_k2_suffix_table(move_count=2, radius=2)
-    options = {} if mode == 'immediate' else {
+    exact = mode in ('immediate', 'k2_exact', 'k2_exact_loop')
+    has_k2 = mode in ('k2', 'k2_exact', 'k2_loop', 'k2_exact_loop')
+    options = {} if exact else {
         'k1_table': jnp.asarray(neighborhood.table.words), 'bucket_count': 4}
-    if mode == 'k2':
+    if has_k2:
         options.update(suffix_words=jnp.asarray(suffixes.words), suffix_count=suffixes.count)
+    if mode.endswith('_loop'):
+        options['k2_scan'] = 'loop_tiled'
     result = pallas_stream2_batch(*map(jnp.asarray, (parents, generators, central, table)),
         jnp.array([3], jnp.uint32), jnp.full((1, 128), 0xffffffff, jnp.uint32),
         jnp.array([0xffffffff, 2], jnp.uint32), jnp.array([4096], jnp.uint32),
@@ -39,13 +44,13 @@ def test_batch_keeps_solved_channel_and_immediate_candidate_hash_separate(mode):
             immediate = hash_state(child)
             np.testing.assert_array_equal(result.words[:4, lane], immediate)
             expected_solution[:, lane] = immediate
-            for suffix in range(suffixes.count if mode == 'k2' else 1):
+            for suffix in range(suffixes.count if has_k2 else 1):
                 projected = child.copy()
                 packed = int(suffixes.words[0, suffix])
                 for step in range(int(suffixes.words[2, suffix])):
                     projected = projected[generators[(packed >> (5*step)) & 31]]
                 hashed = hash_state(projected)
-                hit = (np.array_equal(projected, central) if mode == 'immediate'
+                hit = (np.array_equal(projected, central) if exact
                        else tuple(map(int, hashed)) in neighborhood.suffix_by_hash)
                 if hit:
                     expected_found[0, lane], expected_ids[0, lane] = 1, suffix
@@ -55,7 +60,7 @@ def test_batch_keeps_solved_channel_and_immediate_candidate_hash_separate(mode):
     np.testing.assert_array_equal(result.suffix_ids, expected_ids)
     np.testing.assert_array_equal(result.solution_hashes, expected_solution)
     assert expected_found.any()  # UINT_MAX scores do not suppress solutions.
-    if mode == 'k2':
+    if has_k2:
         assert expected_ids.any()
 
 

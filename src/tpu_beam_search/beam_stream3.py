@@ -101,12 +101,13 @@ def pallas_stream3_wire_slots(remote, send_count, send_offset, *, local_rank,
         count_value = count_ref[...]
         offset_value = offset_ref[...]
         positions = jnp.arange(capacity, dtype=jnp.uint32)
+        peers = jnp.arange(control_width, dtype=jnp.uint32)
         neutral = jnp.where(jnp.arange(8)[:, None] == 6,
                             jnp.uint32(0xffffffff), jnp.uint32(0))
         for epoch in range(epochs):
             peer = lax.rem(rank + jnp.uint32(epoch + 1),
                            jnp.uint32(world_size))
-            peer_mask = positions == peer
+            peer_mask = peers == peer
             # Dynamic scalar loads from tiled [1,128] refs require an
             # unprovable 128-lane alignment. Select after an aligned load.
             amount = jnp.sum(jnp.where(
@@ -115,9 +116,15 @@ def pallas_stream3_wire_slots(remote, send_count, send_offset, *, local_rank,
             start = jnp.sum(jnp.where(
                 peer_mask, offset_value[0], jnp.uint32(0)).astype(jnp.int32),
                 dtype=jnp.int32).astype(jnp.uint32)
-            source_index = jnp.minimum(
-                start.astype(jnp.int32) + positions.astype(jnp.int32),
-                jnp.int32(capacity - 1))
+            # The send-plan check rejects malformed intervals before payload
+            # DMA. Even their speculative local reads stay inside this buffer.
+            # Mosaic cannot legalize vector unsigned min; both operands below
+            # remain bounded by twice the <=4096-record buffer capacity.
+            last = jnp.uint32(capacity - 1)
+            bounded_start = jnp.where(start < jnp.uint32(capacity), start, last)
+            requested = bounded_start + positions
+            source_index = jnp.where(requested < jnp.uint32(capacity), requested, last)
+            source_index = source_index.astype(jnp.int32)
             gather_index = jnp.broadcast_to(source_index[None, :],
                                             remote_value.shape)
             selected = jnp.take_along_axis(
@@ -138,3 +145,49 @@ def pallas_stream3_wire_slots(remote, send_count, send_offset, *, local_rank,
         out_specs=(pl.BlockSpec(slot_shape), pl.BlockSpec(wire_count_shape)),
         grid=(), interpret=interpret, name='beam_stream3_wire_slots',
     )(remote, send_count, send_offset)
+
+
+def pallas_stream3_send_error(send_count, send_offset, *, local_rank, world_size,
+                              capacity, interpret=False):
+    """The remote groups must partition one contiguous prefix of the send buffer."""
+    if (type(world_size) is not int or not 2 <= world_size <= 256
+            or type(capacity) is not int or not 0 <= capacity <= 0xffffffff
+            or (local_rank is not None and (type(local_rank) is not int or not 0 <= local_rank < world_size))):
+        raise ValueError('invalid Stream3 send geometry')
+    width = (world_size + 128) // 128 * 128
+    if any(x.shape != (1, width) or x.dtype != jnp.uint32 for x in (send_count, send_offset)):
+        raise ValueError('invalid Stream3 send plan')
+
+    def check(counts, offsets, out):
+        rank = lax.axis_index('core') if local_rank is None else jnp.int32(local_rank)
+        lanes = jnp.arange(128, dtype=jnp.int32)
+        failed = offsets[0, 0] != 0
+        for bank in range(0, world_size, 128):
+            amount = counts[0, pl.ds(bank, 128)]
+            start = offsets[0, pl.ds(bank, 128)]
+            if bank + 128 < width:
+                next_first = offsets[0, bank + 128]
+            else:
+                next_first = jnp.uint32(0)
+
+            def select(vector, index):
+                # Select from an aligned register without a dynamic scalar
+                # load or a 1-D vector gather unsupported by Mosaic TPU.
+                return jnp.sum(jnp.where(lanes == index, vector,
+                    jnp.uint32(0)).astype(jnp.int32)).astype(jnp.uint32)
+
+            def check_peer(index, previous):
+                peer_amount = select(amount, index)
+                peer_start = select(start, index)
+                end_in_bank = select(start, (index + 1) & 127)
+                end = jnp.where(index == 127, next_first, end_in_bank)
+                bad = ((peer_amount > jnp.uint32(capacity)) | (end > jnp.uint32(capacity))
+                       | (end < peer_start) | (end - peer_start != peer_amount)
+                       | ((bank + index == rank) & (peer_amount != 0)))
+                return previous | bad
+
+            failed = lax.fori_loop(0, min(128, world_size - bank), check_peer, failed)
+        out[...] = jnp.where(lanes[None] == 0, failed.astype(jnp.uint32), jnp.uint32(0))
+
+    return pl.pallas_call(check, out_shape=jax.ShapeDtypeStruct((1, 128), jnp.uint32),
+        interpret=interpret, name='beam_stream3_validate_send_slot')(send_count, send_offset)
