@@ -114,6 +114,54 @@ def test_native_s4_packs_provenance_with_exact_batch_fallback():
     np.testing.assert_array_equal(result_count, expected_count[1])
 
 
+def test_native_single_s4_eight_rank_routes_and_high_hash_collisions():
+    from tpu_beam_search.beam_s4_merge import sort_s4_batch
+
+    width = 16384
+    max_word = np.uint32(0xffffffff)
+    words = np.zeros((8, width), np.uint32)
+    words[3] = np.arange(width, dtype=np.uint32)
+    words[6] = 17
+    words[7] = 0x07071f
+    words[4] = (1 << 21) - 1
+    words[:4, :4] = 0
+    words[7, :4] = [0x070000, 0x06071f, 0x06061f, 0x060600]
+    words[:4, 4] = max_word
+    words[6, 4] = max_word
+    words[5, -1] = 1  # poison outside the count
+    count = width - 1
+
+    @jax.jit
+    def run(rows, cutoff):
+        return sort_s4_batch(rows[None], jnp.array([0], jnp.uint32),
+                             jnp.array([count], jnp.uint32), cutoff,
+                             eight_rank_routes=True)
+
+    for case in ('packed', 'collision', 'high_parent', 'wide_route', 'wide_parent'):
+        data = words.copy()
+        if case == 'collision':
+            # Only the low hash differs. The short sort must retry on all four words.
+            data[3, 5] = 0
+            data[0, 5] = 1
+            data[6, 5] = 0
+        elif case == 'high_parent':
+            data[5, 3] = 1
+        elif case == 'wide_route':
+            data[7, 3] = 0x080000
+        elif case == 'wide_parent':
+            data[4, 3] = 1 << 21
+        cutoff = max_word if case == 'packed' else np.uint32(17)
+        live = np.flatnonzero(data[6, :count] <= cutoff)
+        order = live[np.lexsort(tuple(data[p, live] for p in (7, 4, 5, 6, 0, 1, 2, 3)))]
+        winners = order[np.r_[True, np.any(data[:4, order[1:]] != data[:4, order[:-1]], axis=0)]]
+        expected = np.zeros_like(data)
+        expected[6] = max_word
+        expected[:, :winners.size] = data[:, winners]
+        out, sizes = run(data, jnp.array([cutoff], jnp.uint32))
+        np.testing.assert_array_equal(out[0], expected, err_msg=case)
+        assert int(sizes[0, 0, 0]) == winners.size
+
+
 @pytest.mark.parametrize('direct_reconstruction', [False, True], ids=['ordinal', 'direct'])
 def test_external_s4_wide_comparator_keeps_exact_winners_and_falls_back(
         monkeypatch, direct_reconstruction):

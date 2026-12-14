@@ -11648,3 +11648,97 @@ eight-v5e comparison of frozen a531 and changed0f3c38e8 was admitted after
 these checks. Reports and provider-confirmed cleanup remain pending. No
 capacity search, new participant run or notebook rebuild is part of this
 comparison.
+
+### 2026-12-15 — eight-rank K1M, late arrivals at S4 and the ordinary search
+
+The resumed job on Google Cloud used eight v5e, one packed96 frontier,
+K=1,048,576, S=16, B=131072, 256 parents/rank/ring, 16 rings/window,
+peer waves of four, 4,096-row delivery chunks and packed moves. The model
+was BF16 ResMLPQ with the same Cube555 weights and exact_split as the paired
+participant inputs. JAX and jaxlib were 0.10.2 and libtpu was 0.0.42.1.
+
+The old XPlane covers all eight ranks and 512 rings with four MAX votes
+per ring. TPU0 spent 402.593 ms in these intervals, of which 392.598 ms
+was the last vote. Summing the time from the latest arrival to the latest
+exit of each vote across the 512 rings gives 3.241, 3.181, 3.373 and
+3.283 ms respectively. The final vote included substantial waiting for
+other ranks. In all 123 rings with more than 100 microseconds of arrival
+spread, the last rank had the largest number of S4 sort passes, including
+ties. Those were precisely the rings with differing pass counts. Across
+the other 389 rings the arrival spread summed to 1.059 ms. The sum of
+per-ring maximum sort times was 423.338 ms, compared with 204.010 ms
+on TPU0. These overlapping intervals cannot be added to derive a speedup.
+
+A is the original `a531be67` source. The first comparison stopped partway
+through compiling B (`0f3c38e8`, checkpoint `605c464a`). The new run
+finished B on another VM of the same type. A and B differ by less than
+the observed range across depths. Fusing the initial agreement and packing
+the 16K comparator did not show a clear benefit on this pair.
+
+C uses B with four production files changed. The 131072-row resident
+bank now uses an XLA sort at width 16384 for both fresh and merged jobs.
+The compact tie key uses 21 parent bits and 3/3/5 source/owner/move bits.
+Out-of-range live fields take the full-width comparator. Equal high
+Hash128 halves with different low halves trigger an exact full-hash sort.
+The private paged request consumer also uses count-bounded DMA for chunks
+over 128 through 16384. It masks unspecified tails before using the rows.
+The generic exchange contract is unchanged. Local tests covered the wide
+fallback, high-half collisions, all eight record words, poisoned tails,
+partial-page balancing and history. Both targeted tests passed.
+
+
+The B and C processes ran in sequence on the same VM. Each ran the public
+paged search from the seeded root. The first five publication counts were
+30, 736, 17,790, 428,613 and 1,048,576. Each measured layer processed
+31,457,280 live moves, published 131,072 rows/rank and finished its history.
+The full input snapshots were taken before the timer. The sample replays
+were performed after it. No profiled or compiling layer entered the median.
+
+| Source | Setup s | Depth 1 s | Backend compile events in depth 1, s | Depths 6 / 7 / 8, s | Median s |
+| --- | ---: | ---: | ---: | --- | ---: |
+| A, earlier VM | 13.028 | 487.145 | 316.399 | 1.536354 / 1.561385 / 1.463422 | 1.536354 |
+| B, resumed | 12.836 | 494.915 | 316.891 | 1.528691 / 1.554928 / 1.457960 | 1.528691 |
+| C, XLA sort and paged request spans | 13.154 | 483.514 | 310.988 | 1.415576 / 1.432862 / 1.340174 | 1.415576 |
+
+All three C layers were 113–122 ms faster than their respective B layers.
+Median latency fell 7.4%, equivalent to 1.080× throughput. This comparison
+measures both changes together. The first layer includes tracing, lowering,
+backend compilation and first execution. For C the JAX compilation log
+records 190.619 s for `call_owned`, 67.431 s for `select_paged_local`,
+30.041 s for `prepare_paged_local`, 10.801 s for `stage` and 8.896 s
+for `materialize`. Both processes missed the cache for the main programs.
+The experimental K1M cache was saved separately from the notebook kits.
+
+All three measured input frontiers matched A and the archived participant
+inputs in both physical and logical bytes. The six sampled cross-rank
+histories and their reconstructed state bytes matched A. All 32 pool slots
+were free after the search. This verifies every input snapshot and a sample
+of output paths. Exhaustive provenance for all three outputs was not checked.
+
+The archived eight-v5e participant median remains 0.858408 s. Its hash64,
+peer quotas, selection and rolling history differ from the ordinary port.
+C took 1.65× as long. Reaching 0.429204 s requires a further 3.30× throughput
+gain. At 49,377,280 dense model operations per parent, C gives 36.58 useful
+TFLOP/s over a whole layer, a model-based rate rather than a hardware
+counter. The prior four-chip wide160 result and the two K100M notebook
+caches belong to their original configurations.
+
+To reproduce C on an installed eight-chip host with the same weights and
+loader, use fresh output and capture directories. JAX compilation logging
+helps distinguish a cache hit from the first execution.
+
+```bash
+JAX_PLATFORMS=tpu JAX_ENABLE_X64=0 JAX_LOG_COMPILES=1 JAX_EXPLAIN_CACHE_MISSES=1 \
+PYTHONPATH=src:. python -B benchmarks/beam_cube555_scale_physical_gate.py \
+  --dataset "$DATASET" --artgor-source "$ARTGOR" --output "$OUT" \
+  --chips 8 --beam 1048576 --parents 256 --shards 16 --rings 16 --final-chunk 4096 \
+  --s3-peer-batch-size 4 --packed-frontier-moves --scramble-seed 20261122 --scramble-depth 20 \
+  --warmup-limit 32 --full-layers 3 --_capacity-probe --projection-depth 111 \
+  --deadline-seconds 1500 --reuse-frontier --paired-frontier-directory "$SNAPSHOTS"
+```
+
+The saved comparison is `.tmp/v5e8-speed-20261215/resume-fused-s4/matched-layers.json`.
+The two scale reports are in the sibling `results/scale` and `results/speed2`
+directories. The per-rank profile analysis is `prior-k1m-rank-timing.json`
+and refers to A. The archived participant report remains the paired reference
+recorded on December 14.

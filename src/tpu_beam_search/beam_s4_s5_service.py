@@ -162,19 +162,25 @@ def _prepare_single_resident_s4(a, b, shard, slot, clean, count, threshold, *, b
             def prepare_default():
                 return prepare(words, count, clean, threshold, dirty_width=dirty_width)
 
-            if capacity == 65536 and width == 16384:
+            if capacity in (65536, 131072) and width == 16384:
                 dirty = count - clean
 
                 def prepare_native():
                     with jax.named_scope('s4_single_native_16k'):
-                        ordered, sizes = sort_s4_batch(words[None], clean[None], dirty, threshold)
+                        ordered, sizes = sort_s4_batch(
+                            words[None], clean[None], dirty, threshold,
+                            eight_rank_routes=capacity == 131072)
                         histogram = compact_score_histogram(ordered[0], sizes[0, :, 0], bins=bins)
                         return ordered[0], histogram, sizes[0]
 
-                # The profiled single-job merge has live rows in both runs.
-                use_native = (clean != 0) & (dirty[0] != 0) & (dirty[0] <= dirty_width)
-                records, histogram, unique = jax.lax.cond(use_native, prepare_native,
-                                                          prepare_default)
+                if capacity == 131072:
+                    # This profile also spends full 16K networks on fresh
+                    # siblings. Use one native sort for the entire live span.
+                    records, histogram, unique = prepare_native()
+                else:
+                    use_native = (clean != 0) & (dirty[0] != 0) & (dirty[0] <= dirty_width)
+                    records, histogram, unique = jax.lax.cond(use_native, prepare_native,
+                                                              prepare_default)
             else:
                 records, histogram, unique = prepare_default()
             # The shared writer reads only complete live tiles from this span.

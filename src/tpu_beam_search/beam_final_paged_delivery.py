@@ -77,7 +77,10 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         schedule = make_final_epoch_schedule(mesh, request_capacity=request_capacity,
             history_capacity=128, chunk_width=chunk, interpret=interpret)
         request_call = make_delivery_chunk_call(mesh, chunk_width=chunk,
-            history_from_requests=True, interpret=interpret)
+            history_from_requests=True, interpret=interpret,
+            # receive() immediately count-masks these private snapshots. Keep
+            # the one-tile ABI and unsupported live-span widths unchanged.
+            _variable_request_tiles=128 < chunk <= 16384)
         return chunk, schedule, request_call
 
     def receive(request_call, prepared, request_intervals, epoch, bad,

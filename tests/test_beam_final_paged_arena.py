@@ -166,12 +166,35 @@ def test_counted_balance_materialization_matches_dense_with_reordered_pages_and_
 
 
 @pytest.mark.parametrize('packed_moves', [False, True])
-def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packed_moves):
+def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packed_moves, monkeypatch):
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from tpu_beam_search.beam_final_delivery import pallas_final_delivery_plan
     from tpu_beam_search.beam_final_delivery_exchange import pallas_prepare_delivery_exchange
     from tpu_beam_search.beam_final_paged_delivery import make_paged_final_delivery
+    from tpu_beam_search import beam_final_delivery_exchange as delivery
+
+    request_modes = []
+    real_exchange = delivery.make_final_chunk_exchange
+
+    def request_exchange(*args, **kwargs):
+        variable = kwargs.get('variable_tiles', False)
+        request_modes.append(variable)
+        call = real_exchange(*args, **kwargs)
+        if not variable:
+            return call
+
+        def poisoned_tail(payload, controls):
+            snapshots, counts, error = call(payload, controls)
+            live = jnp.arange(snapshots.shape[-1])[None, None, :] < counts[:, :1, :1]
+            # The live-span transport does not define raw snapshot padding,
+            # including every payload byte on common error.
+            snapshots = jnp.where(live, snapshots, jnp.uint32(0xabadf00d))
+            return snapshots, counts, error
+
+        return poisoned_tail
+
+    monkeypatch.setattr(delivery, 'make_final_chunk_exchange', request_exchange)
 
     devices = jax.devices('cpu')[:2]
     if len(devices) != 2:
@@ -222,7 +245,8 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
     assert int(prepared[5][1, 0, 0]) == 130
     move_plan = (jax.device_put(prepare_cube555_packed_move_plan(generators), NamedSharding(mesh, P()))
                  if packed_moves else None)
-    stage, apply = make_paged_final_delivery(mesh, capacity=capacity, final_chunk_width=128,
+    stage, apply = make_paged_final_delivery(mesh, capacity=capacity,
+        final_chunk_width=256 if packed_moves else 128,
         move_count=30, include_balance_intervals=True, interpret=interpret, packed_move_plan=move_plan)
     stage_plan = stage(frontier, prepared, targets, old_counts)
     np.testing.assert_array_equal(stage_plan.error, [False, False])
@@ -273,3 +297,4 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
         if packed_moves:
             np.testing.assert_array_equal(witness['packed'][rank], packed_rows)
             np.testing.assert_array_equal(witness['history'][rank], expected_history)
+    assert request_modes and all(mode == packed_moves for mode in request_modes)

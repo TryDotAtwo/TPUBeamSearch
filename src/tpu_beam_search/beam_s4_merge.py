@@ -331,22 +331,29 @@ def merge_sorted_dirty_batch(words, clean, cutoff, dirty, dirty_count, *, interp
     return lax.platform_dependent(*args, tpu=on_tpu, default=on_cpu)
 
 
-def sort_s4_batch(records, clean, dirty, threshold):
+def sort_s4_batch(records, clean, dirty, threshold, *, eight_rank_routes=False):
     """Sort bounded complete siblings and keep the best live row per Hash128."""
     sentinel = jnp.uint32(0xffffffff)
     lane = jnp.arange(records.shape[-1], dtype=jnp.uint32)
     live = (lane[None] < (clean + dirty)[:, None]) & (records[:, 6] <= threshold[0])
     parent, parent_high, route = (records[:, plane] for plane in (4, 5, 7))
-    narrow = (parent_high == 0) & (parent < 1 << 20) & ((route & jnp.uint32(0xfffcfc00)) == 0)
+    # Source precedes owner, then move. Remove only holes in the route
+    # word so unsigned comparisons preserve the complete tie order.
+    route_bits, route_mask = (11, 0x7071f) if eight_rank_routes else (12, 0x303ff)
+    narrow = ((parent_high == 0) & (parent < 1 << (32 - route_bits))
+              & ((route & ~jnp.uint32(route_mask)) == 0))
 
     def ordered(keys):
         masked = tuple(jnp.where(live, key, sentinel) for key in keys)
         return jax.lax.sort(masked, num_keys=len(masked), is_stable=False)
 
     def sort_packed():
-        packed_route = ((route >> 6) & 0xc00) | (route & 0x3ff)
+        if eight_rank_routes:
+            packed_route = ((route >> 8) & 0x700) | ((route >> 3) & 0xe0) | (route & 31)
+        else:
+            packed_route = ((route >> 6) & 0xc00) | (route & 0x3ff)
         keys = (*(records[:, plane] for plane in (3, 2, 1, 0, 6)),
-                (parent << 12) | packed_route)
+                (parent << route_bits) | packed_route)
         masked = tuple(jnp.where(live, key, sentinel) for key in keys)
         h3, h2, score, origin, h1, h0 = lax.sort(
             tuple(masked[i] for i in (0, 1, 4, 5, 2, 3)), num_keys=4, is_stable=False)
@@ -357,8 +364,11 @@ def sort_s4_batch(records, clean, dirty, threshold):
         h3, h2, h1, h0, score, origin = lax.cond(
             jnp.any(collision), lambda: lax.sort(masked, num_keys=6, is_stable=False),
             lambda: (h3, h2, h1, h0, score, origin))
-        packed_parent = origin >> 12
-        unpacked_route = ((origin & 0xc00) << 6) | (origin & 0x3ff)
+        packed_parent = origin >> route_bits
+        if eight_rank_routes:
+            unpacked_route = ((origin & 0x700) << 8) | ((origin & 0xe0) << 3) | (origin & 31)
+        else:
+            unpacked_route = ((origin & 0xc00) << 6) | (origin & 0x3ff)
         return jnp.stack((h0, h1, h2, h3, packed_parent, jnp.zeros_like(h0),
                           score, unpacked_route), axis=1)
 

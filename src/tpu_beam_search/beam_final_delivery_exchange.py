@@ -56,7 +56,8 @@ def pallas_prepare_delivery_exchange(plan, *, world_size, include_balance_interv
     return (*prepared, balance)
 
 
-def make_delivery_chunk_call(mesh,*,chunk_width=128,history_from_requests=False,interpret=False):
+def make_delivery_chunk_call(mesh,*,chunk_width=128,history_from_requests=False,interpret=False,
+                              _variable_request_tiles=False):
     """One common epoch: request exchange, then history exchange.
 
     Every rank calls the same epoch schedule, including exhausted/error ranks.
@@ -66,8 +67,11 @@ def make_delivery_chunk_call(mesh,*,chunk_width=128,history_from_requests=False,
     materialization; history is compacted at its final destination. No frontier
     or host history is published here; no overlap or cross-epoch reuse claim.
     """
+    if _variable_request_tiles and not history_from_requests:
+        raise ValueError('live request snapshots require a private joint-history consumer')
     request_exchange = make_final_chunk_exchange(
-        mesh,planes=4,chunk_width=chunk_width,interpret=interpret)
+        mesh,planes=4,chunk_width=chunk_width,interpret=interpret,
+        variable_tiles=_variable_request_tiles)
     if not history_from_requests:
         history_exchange = make_final_chunk_exchange(
             mesh,planes=5,chunk_width=chunk_width,interpret=interpret)

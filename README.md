@@ -13,7 +13,7 @@ also include the SHA explicitly (some historical artifacts do not).
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
 | Trained short searches | Cube555 rows 36/37/40 returned replay-valid paths of length 2/3/4 on the archived TPU builds and on a real two-T4 LibTorch/NCCL native run. This is a three-case panel, not broad solve-rate evidence. |
-| Participant speed comparison | The archived four-v5e, wide160 comparison achieved 2.30x on matched K1M inputs. The current eight-v5e paged96 S16/P256 profile measured 1.534 s versus 0.858 s for the participant on identical inputs; it misses the 2x target and is being profiled. This comparison preserves their different selection/history contracts. |
+| Participant speed comparison | Eight v5e chips, K=1,048,576, paged96 S16/P256. The median full layer fell from 1.529 to 1.416 s on one VM. The participant took 0.858 s on the same three inputs in an earlier run with different selection and history rules. The 2× target is 0.429 s. The archived 2.30× result used four chips and wide160. |
 | Precompiled notebook | The current frozen K100M eight-v5e kit passed AOT export/load and fresh archive-only replay on Google Cloud: 72/72 cache hits, no new compilation, replay-valid row40 in 33.9 s (67.1 s process). Separately, the earlier S64 notebook completed on all eight actual Kaggle TPU chips: 77/77 cache hits, no misses, replay-valid row40 in 68.5 s (92.9 s fresh process). Both are shallow searches at static K100M profiles; saturated K100M speed and interchangeability of their caches are unverified. |
 
 The current priority is ordinary full-layer speed and notebook delivery. The
@@ -160,7 +160,7 @@ about 22 hours 54 minutes for 111 depths, exceeding the 11.5-hour target.
 This is an extrapolation, not 111 executed depths or a proven Cube555 diameter.
 The documented
 [Kaggle TPU session limit](https://www.kaggle.com/docs/notebooks) is separately
-nine hours. Execution on actual Kaggle remains unverified. These measurements
+nine hours. The 521M profile has not run on Kaggle. These measurements
 and their exact scopes are recorded in [the port ledger](docs/TPU_PORT_LEDGER.md).
 
 A separate physical check of the current tiled TPU initializer allocated the
@@ -353,7 +353,12 @@ materialization and `TPUBS_S3_PEER_BATCH_SIZE=4` selects the eight-chip peer
 waves used in the measured 235M run. These options are recorded in the search
 JSON and executable-cache profile. Missing fields in an old cache mean its
 original defaults; that cache is not reused for different execution options.
-The named profile does not establish a fresh Kaggle timing or cache hit.
+For the Kaggle-tested K100M profile, use the matching S64 notebook and inputs
+from the verified kit. Attach the output of
+[`trydotatwo/tpubeamsearch-kaggle-tpu-cache-20261212`, version 1](https://www.kaggle.com/code/trydotatwo/tpubeamsearch-kaggle-tpu-cache-20261212)
+as a notebook input. Its archive lives under `tpubeamsearch-cache-20261212/`.
+The notebook discovers the single attached archive and adopts its geometry.
+The warm process replayed row 40 with 77 cache hits on eight Kaggle chips.
 
 To package current code from a checkout, without depending on old run folders:
 
@@ -377,11 +382,10 @@ python notebooks/run_cube555_tpu_cache.py --source-tar source.tar.gz \
 
 Attach its `tpubeamsearch-xla-cache.tar.gz` alongside the input ZIP. The
 notebook checks source, model, geometry, runtime, TPU topology and XLA flags.
-A compatible cache was verified on Google Cloud v5e-8; compatibility with
-the actual Kaggle runtime remains unverified. That archived verification
-uses its frozen source and profile, rather than a newly packaged snapshot.
-Missing or incompatible caches
-compile once into writable storage. `TPUBS_REQUIRE_PRECOMPILED=1` instead
+The S32 AOT archive with 72 hits was verified on Google Cloud v5e-8 only.
+Each archive is specific to its frozen source and profile.
+Missing or incompatible caches compile once into writable storage.
+`TPUBS_REQUIRE_PRECOMPILED=1` instead
 requires matching executables and their observed hits. These choices do not
 make an oversized beam or retained history fit the Kaggle host or TPU memory.
 
