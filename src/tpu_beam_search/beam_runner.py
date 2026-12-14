@@ -120,13 +120,14 @@ def make_stream_round_call(mesh, *, bins,period,clean_ready_threshold,dirty_trig
         canonical_bank_tail=canonical_bank_tail,compact_histograms=compact_histograms,
         interpret=interpret)
     def call(state,words,payload,count,beam,force,neutral,valid_mask=None,
-             terminal_stop=None):
+             terminal_stop=None,agreed_request=None):
         if terminal_stop is None:
             terminal_stop = jnp.zeros((1,128),jnp.uint32)
         if terminal_stop.shape != (1,128) or terminal_stop.dtype != jnp.uint32:
             raise ValueError('terminal_stop must be uint32 [1,128]')
+        preflight_options = {} if agreed_request is None else {'agreed_request': agreed_request}
         state,preflight_admitted,preflight_error = preflight(
-            state,beam,terminal_stop,force=force if multi_rank else None)
+            state,beam,terminal_stop,force=force if multi_rank else None,**preflight_options)
         shards = state.a.shape[0]
         if (not 1 <= shards <= MAX_LOGICAL_SHARDS or state.a.ndim != 3 or state.a.shape[1] != 8
                 or state.b.shape != state.a.shape or state.controls.shape != (shards,8,128)
@@ -169,6 +170,9 @@ def make_stream_round_call(mesh, *, bins,period,clean_ready_threshold,dirty_trig
         updated,_,error=final_preflight(state,beam)
         return updated,error
 
+    call.preflight_request = lambda state,beam,terminal_stop,*,force,additional_fatal: (
+        preflight.local_request(state,beam,terminal_stop,
+            force=force if multi_rank else None,additional_fatal=additional_fatal))
     call.flush_final_threshold = flush_final_threshold
     call.freeze_final_resident = make_final_freeze_call(mesh, bins=bins, interpret=interpret)
     return call

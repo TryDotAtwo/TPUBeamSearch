@@ -14,6 +14,7 @@ from .beam_runner import StreamRoundState, make_stream_round_call
 from .beam_stream2_batch import pallas_stream2_batch
 from .beam_stream2_sparse import pallas_sparse_hash_goal_window
 from .beam_solved_service import make_solved_batch_service
+from .beam_s5_request import make_s5_request_call
 from .beam_score import pallas_score_keys
 from .beam_candidate_ring import assemble_candidate_ring
 from .beam_candidate_outer_ring import CandidateOuterRingPool
@@ -58,6 +59,10 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
         compact_histograms=compact_histograms, s3_peer_batch_size=s3_peer_batch_size,
         interpret=interpret)
 
+    fuse_admission = (hasattr(solved,'prepare') and hasattr(solved,'finish')
+                      and hasattr(streams,'preflight_request'))
+    agree_admission = make_s5_request_call(mesh,interpret=interpret,fields=2) if fuse_admission else None
+
     def admission(state,requested_count):
         if any(x.shape != (1,128) or x.dtype != jnp.uint32 for x in (state.error,state.stop)):
             raise ValueError('round error/stop must be uint32 [1,128]')
@@ -89,8 +94,22 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
             count=jnp.where(take,batch.count,jnp.zeros_like(batch.count)),
             error=jnp.where(take,batch.error,jnp.zeros_like(batch.error)),
             found=jnp.where(take,batch.found,jnp.zeros_like(batch.found)))
-        arena,ctl,solved_error,solved_stop = solved(
-            state.solved,state.solved_control,batch,depth,prior)
+        if fuse_admission:
+            arena,ctl,solved_request = solved.prepare(
+                state.solved,state.solved_control,batch,depth,prior)
+            # Adding a local fatal to capacity pressure reproduces the prior
+            # scalar solved agreement followed by fatal controls on all ranks.
+            # A new goal stop must not suppress this already-admitted ring.
+            local_fatal = (solved_request == 2).astype(jnp.uint32)
+            stream_request = streams.preflight_request(
+                state.streams,beam,state.stop,force=force,additional_fatal=local_fatal)
+            decisions = agree_admission(jnp.concatenate((solved_request,stream_request),axis=0))
+            solved_error,solved_stop = solved.finish(decisions[:1])
+            agreed_request = decisions[1:2]
+        else:
+            arena,ctl,solved_error,solved_stop = solved(
+                state.solved,state.solved_control,batch,depth,prior)
+            agreed_request = None
         def fatal_control(c,e,out):
             out[...] = c[...]
             for shard in range(shards):
@@ -100,9 +119,10 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
             out_shape=jax.ShapeDtypeStruct(state.streams.controls.shape,jnp.uint32),
             interpret=interpret,name='beam_candidate_round_common_fatal')(
                 state.streams.controls,solved_error)
+        stream_options = {} if agreed_request is None else {'agreed_request': agreed_request}
         stream,error,jobs = streams(state.streams._replace(controls=controls),
             batch.words,batch.payload,batch.count,beam,force,neutral,
-            valid_mask=valid_mask,terminal_stop=state.stop)
+            valid_mask=valid_mask,terminal_stop=state.stop,**stream_options)
         # Solved records are staged before S3 so a peer can publish a common
         # late transport/collection error. Commit this batch's hits only after
         # the whole stream round returns without fatal; retain earlier hits.

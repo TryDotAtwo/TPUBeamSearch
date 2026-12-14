@@ -334,7 +334,7 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
             out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
             interpret=interpret,name='beam_stream3_pressure_request')(available)
 
-    def call(state,beam,terminal_stop=None,*,force=None):
+    def validate(state,beam,terminal_stop):
         shards = state.controls.shape[0]
         if terminal_stop is None:
             terminal_stop = jnp.zeros((1,128),jnp.uint32)
@@ -357,13 +357,21 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
             raise ValueError('invalid Stream3 pressure state geometry')
         capacity = state.a.shape[2]
         capacity_plan.validate_bank(capacity, shard_count=shards)
+        return terminal_stop,capacity
+
+    def local_request(state,beam,terminal_stop=None,*,force=None,additional_fatal=None):
+        terminal_stop,capacity = validate(state,beam,terminal_stop)
+        if additional_fatal is None:
+            additional_fatal = jnp.zeros((1,128),jnp.uint32)
+        if additional_fatal.shape != (1,128) or additional_fatal.dtype != jnp.uint32:
+            raise ValueError('additional fatal must be uint32 [1,128]')
         capacity_level = capacity_request(state.controls,capacity)
         if force is None:
             force = jnp.zeros((1,),jnp.uint32)
         periodic_level = pallas_s5_local_request(
             state.epoch,force,period=period,interpret=interpret)
-        def combine_request(capacity_request,periodic_request,stop_control,out):
-            pressure = capacity_request[0,0] != 0
+        def combine_request(capacity_request,periodic_request,stop_control,fatal_control,out):
+            pressure = (capacity_request[0,0] != 0) | (fatal_control[0,0] != 0)
             periodic = periodic_request[0,0] != 0
             stopped = stop_control[0,0] != 0
             level = (jnp.uint32(2) if force_request2 else
@@ -376,8 +384,17 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
         local_request = pl.pallas_call(combine_request,
             out_shape=jax.ShapeDtypeStruct((1,128),jnp.uint32),
             interpret=interpret,name='beam_stream3_common_request')(
-                capacity_level,periodic_level,terminal_stop)
-        common_request = agree(local_request)
+                capacity_level,periodic_level,terminal_stop,additional_fatal)
+        return local_request
+
+    def call(state,beam,terminal_stop=None,*,force=None,agreed_request=None):
+        terminal_stop,capacity = validate(state,beam,terminal_stop)
+        if agreed_request is None:
+            common_request = agree(local_request(state,beam,terminal_stop,force=force))
+        else:
+            if agreed_request.shape != (1,128) or agreed_request.dtype != jnp.uint32:
+                raise ValueError('agreed request must be uint32 [1,128]')
+            common_request = agreed_request
 
         def admit(state):
             if not pin_write_buffer:
@@ -533,4 +550,5 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
                                      threshold_a=ta,threshold_b=tb,
                                      threshold_active=active)
         return updated,admitted,error
+    call.local_request = local_request
     return call

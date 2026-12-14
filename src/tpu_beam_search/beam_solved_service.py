@@ -26,7 +26,7 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
         raise ValueError('local rank must fit solved owner byte')
     agree = make_s5_request_call(mesh, interpret=interpret)
 
-    def call(arena, control, batch, depth, prior_error):
+    def prepare(arena, control, batch, depth, prior_error):
         n = batch.words.shape[1]
         immediate = batch.solution_hashes is None
         if immediate != (batch.suffix_ids is None):
@@ -80,8 +80,20 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
         # Fatal implies stop and takes priority over a peer's accepted hit.
         level = jnp.where(local_error, jnp.uint32(2), (control[3, 0] != 0).astype(jnp.uint32))
         request = jnp.where(jnp.arange(128)[None] == 0, level, jnp.uint32(0))
-        decision = agree(request)
+        return arena,control,request
+
+    def finish(decision):
         common_error = (decision == 2).astype(jnp.uint32)
         common_stop = (decision != 0).astype(jnp.uint32)
+        return common_error,common_stop
+
+    def call(arena, control, batch, depth, prior_error):
+        arena,control,request = prepare(arena,control,batch,depth,prior_error)
+        common_error,common_stop = finish(agree(request))
         return arena,control,common_error,common_stop
+
+    # The ordinary candidate caller agrees this local vote together with its
+    # independent admission request. Standalone callers keep the same vote.
+    call.prepare = prepare
+    call.finish = finish
     return call

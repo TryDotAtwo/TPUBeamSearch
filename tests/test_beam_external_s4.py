@@ -118,6 +118,7 @@ def test_native_s4_packs_provenance_with_exact_batch_fallback():
 def test_external_s4_wide_comparator_keeps_exact_winners_and_falls_back(
         monkeypatch, direct_reconstruction):
     from tpu_beam_search import beam_external_sort as module
+    from tpu_beam_search.beam_s4_commit import make_s4_record_preparer
 
     width = 16384
     maximum = np.uint32(0xffffffff)
@@ -167,7 +168,8 @@ def test_external_s4_wide_comparator_keeps_exact_winners_and_falls_back(
         (wide_score, 12, maximum, 9),
         (words, 0, maximum, None),
     )
-    for data, live_count, cutoff, _ in cases:
+    expected_planes = []
+    for data, live_count, cutoff, planes in cases:
         ordered = sorted(
             (tuple(data[3::-1, lane]), tuple(data[[6, 5, 4, 7], lane]), lane)
             for lane in range(live_count) if mask[0, lane] and data[6, lane] <= cutoff)
@@ -184,9 +186,31 @@ def test_external_s4_wide_comparator_keeps_exact_winners_and_falls_back(
                               jnp.array([cutoff], jnp.uint32))
         np.testing.assert_array_equal(actual, expected)
         np.testing.assert_array_equal(count, expected_count)
+        if planes is not None:
+            expected_planes.append(planes)
+
+        if not direct_reconstruction and data is words and live_count == 12:
+            # Cover the ordinary factory, which previously disabled packing
+            # at 16K even when its caller supplied pack_wide_provenance=True.
+            prepare = make_s4_record_preparer(
+                bins=1 << 27, compact_histograms=True, interpret=True,
+                pack_wide_provenance=True)
+            # Resident input is a contiguous live prefix, unlike the direct
+            # transport fixture: exclude its masked poison at lane 11 by count.
+            prepared, histogram, prepared_count = prepare(
+                jnp.asarray(data), jnp.array([live_count - 1], jnp.uint32),
+                jnp.uint32(0), jnp.array([cutoff], jnp.uint32), dirty_width=8192)
+            np.testing.assert_array_equal(prepared, expected)
+            np.testing.assert_array_equal(prepared_count, expected_count)
+            scores = np.full((1, width + 128), maximum, np.uint32)
+            scores[0, :len(winners)] = np.sort(expected[6, :len(winners)])
+            scores[0, width:] = 0
+            scores[0, width] = len(winners)
+            np.testing.assert_array_equal(histogram, scores)
+            expected_planes.append(7)
 
     jax.effects_barrier()
-    assert planes_seen == [planes for *_, planes in cases if planes is not None]
+    assert planes_seen == expected_planes
 
 
 @pytest.mark.skipif(not os.environ.get('BEAM_SOURCE_ORACLE'),reason='source CPU oracle not configured')

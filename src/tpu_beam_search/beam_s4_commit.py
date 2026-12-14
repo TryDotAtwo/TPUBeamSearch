@@ -58,7 +58,10 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
 
     def sort_all():
         return sort_records(words, count, cutoff, interpret=interpret,
-                            pack_wide_provenance=pack_wide_provenance and width >= 524288)
+                            # Ordinary 16K jobs use the same exact eight-rank
+                            # encoding and wide fallback as the large spans.
+                            pack_wide_provenance=pack_wide_provenance
+                            and (width == 16384 or width >= 524288))
 
     def compact_clean():
         return merge_sorted_dirty(words, clean_count, cutoff[0], interpret=interpret)

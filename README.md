@@ -13,13 +13,20 @@ also include the SHA explicitly (some historical artifacts do not).
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
 | Trained short searches | Cube555 rows 36/37/40 returned replay-valid paths of length 2/3/4 on the archived TPU builds and on a real two-T4 LibTorch/NCCL native run. This is a three-case panel, not broad solve-rate evidence. |
-| Participant speed comparison | The archived four-v5e, wide160 comparison achieved 2.30x on matched K1M inputs. The current paged96 eight-chip path still needs its own matched-input measurement. |
-| Precompiled notebook | An archived K100M eight-v5e kit passed fresh-process cache hits and row40 replay on Google Cloud. Actual Kaggle TPU execution and compatibility remain unverified. |
+| Participant speed comparison | The archived four-v5e, wide160 comparison achieved 2.30x on matched K1M inputs. The current eight-v5e paged96 S16/P256 profile measured 1.534 s versus 0.858 s for the participant on identical inputs; it misses the 2x target and is being profiled. This comparison preserves their different selection/history contracts. |
+| Precompiled notebook | The current frozen K100M eight-v5e kit passed AOT export/load and fresh archive-only replay on Google Cloud: 72/72 cache hits, no new compilation, replay-valid row40 in 33.9 s (67.1 s process). Separately, the earlier S64 notebook completed on all eight actual Kaggle TPU chips: 77/77 cache hits, no misses, replay-valid row40 in 68.5 s (92.9 s fresh process). Both are shallow searches at static K100M profiles; saturated K100M speed and interchangeability of their caches are unverified. |
 
 The current priority is ordinary full-layer speed and notebook delivery. The
 [port ledger](docs/TPU_PORT_LEDGER.md) preserves the exact source, hardware,
 input and validation scope of each result. A local change does not inherit a
 physical acceptance from an older bundle.
+
+The [Kaggle notebook run](https://www.kaggle.com/code/trydotatwo/tpubeamsearch-kaggle-tpu-cache-20261212)
+uses source `00d59e0b`, S64/B262144 and its own 77-key cache. The current
+Google Cloud delivery uses source `a531be67`, S32/B524288 and a separate
+72-key AOT archive. Keep each source, notebook profile and cache together.
+The Kaggle run returned `f1,-f3,f0,d0`; replay reached the Cube555 goal.
+Its last published frontier contains 17,790 states, rather than 100 million.
 
 ## Ordinary rank-sharded search API
 

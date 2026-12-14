@@ -11553,3 +11553,98 @@ The first numerical divergence is already in S1: global parent 0, move `f0`, int
 The actual captures used two CUDA scorer ranks versus four TPU scorer ranks. A common two-rank routing view was imposed **offline**, not executed on new devices. This is a bounded numerical/selection diagnosis, not whole-corpus top-K, quality, online request2, a new matched-rank physical dataflow proof or warmed speed. Existing accepted matched-rank fixed-key and trained three-case physical receipts keep their separate scope; this analysis alone requires no repetition of them. Actual S2-to-publication for this particular captured-key cohort has not been run.
 
 Report and ordinary command are `.tmp/offline-native-cutoff-20261214/{report.json,work.md,compare.py}`; the self-contained selected inputs/projections are in `fixture-and-projections.npz` (1736186 B). No whole 30-million-key CPU sort, new validation framework, cloud allocation or notebook version was used.
+
+
+## 2026-12-14 — ordinary paged96 K1M matched eight-v5e speed (paired phase complete)
+
+Actual frozen source `a531be673f0c15980b4113c60b2e4876d26d06b9857244657e656fd0bf97e97a`, bundle `f41f353964560b89636ccf161060c888b6b0a94d88d2b8a62c0ffb32183c89ba`, runs the existing public prepare/session driver from a genuine seeded root, with one packed96 arena, packed moves, R8/P256/S16/B131072/window16/peer4/chunk4096, seed 20261122, scramble20. Numerical kernels are unchanged from the locally accepted strict-request2 source; only three benchmark paths add exact-input capture, a selectable bounded replay sample and the participant rank-count guard. This run establishes this speed profile, not maximum capacity or actual pressure-case coverage.
+
+The ordinary search published 30/736/17790/428613/1048576 while growing. First depth took 486.688584017 s including cold work. Three subsequent input=output=1048576 depths passed ordinary terminal validation with ready accepted history and sampled exact cross-rank source/backpointer/state replay. Input snapshots were exported on the VM before the existing layer timer; frontier dump, upload and sampled CPU replay are excluded from both ready-layer timing scopes.
+
+| Published depth | Pallas complete layer, s | Participant complete layer median, s |
+| --- | ---: | ---: |
+| 6 | 1.534429208 | 0.858408185 |
+| 7 | 1.563780095 | 0.858311575 |
+| 8 | 1.463243995 | 0.858557625 |
+
+Median Pallas 1.534429208 s versus participant 0.858408185 s, ratio participant/Pallas 0.559431599. **This current profile is about 1.79x slower and does not meet the 2x target.** The previous 2.30x/2.01x four-chip wide160 results keep their original source/hardware/ABI scope; they do not establish this paged96 result. History-ready wait alone was 3.27–3.39 ms per ordinary full depth, not the complete history or D2H cost.
+
+The participant executes sequentially after the ordinary TPU process exits, on the exact three actual accepted input files: eight ranks, 131072 parents per rank, same checkpoint 2b540c3e..., single ResMLPQ coefficient1.0, BF16 and all30moves. Its own two warmups and three samples per input include device frontier/rolling hash history plus host4-byte backpointers and goal controls. It starts with empty rolling hash history and unknown incoming moves, so inverse exclusion is off. Pallas includes its accepted paged parent/route history (12-byte transferred provenance). Participant hash64/per-peer quota/local top-K/all-to-all differs from Pallas Hash128/exact global cutoff/ties/surplus-only balancing; output identity is not asserted. All input/model/runtime rank identity checks and participant nonpadding/unique-output checks passed.
+
+Actual paired report is `results/paired-speed.json` under `.tmp/v5e8-speed-20261214/paged-k1m-paired`, with the ordinary scale report and participant depth6/7/8 receipts. At this entry the VM is still executing its bounded notebook phase and the terminal collection is pending. A single existing-driver candidate-window and scalar-final profile on the same VM is the next diagnostic for the observed speed miss; it is not an untraced speed sample. Maximum-width tuning remains stopped by the latest user direction. The current notebook a531 kit has exact source/loader/notebook locally, while its matching warm artifact/fresh acceptance and actual Kaggle execution remain pending.
+
+
+### Same-run speed profile and terminal collection
+
+One existing-driver profile on the same VM/source/geometry covered all32 consumer windows on every one of8 device ranks. Native XPlane231407221B and all eight device summaries reported verified coverage with no coverage errors; each rank had32 assemble/gather/prefix/head/consumer modules. Rank0 producer union0.142071046s and consumer union0.919451656s, other ranks approximately0.124/0.906s. The parser computes a genuine interval union of producer plus consumer, and on every rank their sum equals the joint union: no producer/consumer overlap was observed in this trace. The observer did not insert readiness waits; this remains a statement about the captured execution.
+
+Each rank recorded2048 pmax events, whose summed intervals are about0.403s. These are operation sums and may include waits; they are not an isolated communication throughput measure or guaranteed removable wall time. Confirmed S4 bitonic union was0.204s,5760 events at9 planes and16384 records; S3 collector union0.026s, peer exchange0.015s and wire ordinal handling about0.020s. Nested conditional/while event sums must not be added as independent costs. The instrumented candidate host interval59.384s includes profile initialization/export/processing and must not replace the untraced1.534s median. Scalar final boundaries include selection/routing0.095s, birth plan0.110s, materialize/readiness0.334s and publication0.049s; asynchronous waits and profiling contention affect their scopes.
+
+Source inspection identifies four sequential ordinary agreements per logical ring: solved level, admission request, append-plan error before bank writes, and S4 completion error. Only the first two have independent local inputs available at the same pre-write boundary and are candidates for one two-lane agreement. Pre-append and post-S4 agreement boundaries remain necessary. The first proposed change stays in the ordinary path and preserves prior-stop versus newly found-goal handling, request2 and late-fatal solved rollback; its speed is not yet measured. Within-window S1 batching already operates on4096 parents per rank, so another implementation of that flattening would be redundant; the participant uses16384-row Dense chunks.
+
+The profile command exited0 and resumed the owned parent; the ordinary worker and controller exited0. Mandatory archive3863357440B contains263 experimental cache entries and the full native profile at `gs://tpubeam-suite-464602775770-ecd8fac3/tpubeamsearch/paged-k1m-speed-20261214/artifact-export-yvf33kzs/scale-artifacts.tar`. The SSH report receiver then rejected the legitimate nested profile JSON path. All36 small report/log files were recovered from the already-uploaded356202B small archive, with normalized contained paths and no links; no TPU rerun was needed. The receiver predicate now accepts safe relative directory segments under results for its same report basename; two actual recovered reports pass and four traversal/wrong-basename cases fail. The native profile remains in its complete private archive, rather than downloading another3.86GB cache snapshot to C. **Provider readback confirmed queue and TPU VM both NOT_FOUND at2026-12-13T23:18:11.6185392UTC.**
+
+### Current K100M notebook: actual AOT and strict fresh archive replay
+
+The matching frozen source remains a531be67..., exact source archive675210B. The existing public notebook helper, on the same eight v5e chips, completed owned export, loaded seed and a fresh archive-only loaded-AOT run. Strict fresh verification reported72/72 seeded key hits, zero seeded misses and zero unseeded backend compilations; the existing cache receipt status is passed. Export search/process took575.2970/593.6378s, loaded-seed68.7752/84.3230s and fresh33.9184/67.1289s. Every stage solved row40 by `f1,-f3,f0,d0` with full initial-to-goal byte replay.
+
+This is the static K100000000/R8/P256/S32/B524288/window16/peer4/chunk4096 packed96+packed-move profile on JAX/jaxlib0.10.2 and libtpu0.0.42.1. It stopped before publishing depth4; the last frontier had17790 entries, not100M. Consequently it proves compatible warm startup/public search, not saturated K100M throughput. The archive and receipt were actually uploaded to the existing `paged-k1m-speed-20261214/notebook-aot/` prefix. Local delivery uses the exact frozen source/loader/notebook and this accepted archive; the older complete e728/77-key kit is preserved separately. Existing receipt archive SHA256 is8bbb0533c2d530f1be051b2966d1a921bd2097faa8a4e76b655e4e0cacd59ebd.
+
+The existing Kaggle TPU kernel151667036/v1 still returned QUEUED at2026-12-13T23:08:23UTC. No new version, session or resubmission was made. GCP fresh acceptance does not prove execution or runtime compatibility in Kaggle. The current overall port and2x speed objective remain incomplete; maximum-memory tuning is stopped under the user's latest instruction.
+
+
+### 2026-12-15: actual Kaggle notebook cache and replay acceptance
+
+The previously queued private `trydotatwo/tpubeamsearch-kaggle-tpu-cache-20261212`
+version1 is now COMPLETE. Terminal output `381947584` was retrieved without
+resubmission into `.tmp/kaggle-tpu-cache-20261212/received/`: the existing
+`cache-verification.json`, both search reports and both logs. The worker log
+and search device inventory confirm eight actual TPU v5e chips.
+
+| Scope | Result |
+| --- | --- |
+| Exact source/profile | `00d59e0ba979a4b126fbce1910f7c68418504e6e87a9fbe51bfaa6323215f995`; K100000000, R8/P256/S64/B262144, window16, peer4, chunk4096, one packed96 arena |
+| Runtime | JAX/jaxlib0.10.2, libtpu0.0.42.1, zstandard0.25.0 |
+| Cold build | 465.057734 s process, 397.649618 s search |
+| Fresh seeded process | 92.899631 s process, 68.462638 s search |
+| Cache | 77/77 seeded hits, zero miss keys/new compiled shapes; report status passed |
+| Search and replay | Row40 `f1,-f3,f0,d0` exactly reached goal in both processes |
+| Publication | Stop before depth4 publication; depth3 has17790states, rank counts [2224,2224,2224,2223,2224,2224,2224,2223] |
+
+This closes actual Kaggle execution and fresh-process persistent-cache reuse
+for this earlier frozen kit. It does not certify saturated100M throughput or
+cache interchangeability with the later a531/S32/72-key GCP AOT kit. No TPU
+VM, new kernel version, source export or further compute was started to
+retrieve these terminal results.
+
+
+### 2026-12-15: ordinary ring agreement and 16K S4 changes, local acceptance
+
+The ordinary candidate boundary now combines its independent local solved
+level and admission request into one vector MAX. The rank-common append-plan
+fatal agreement remains before A/B writes, and post-S4 fatal agreement remains
+before accepting the current ring's solved hits. Standalone solved/preflight
+callers retain their scalar behavior. The ordinary eight-rank JAX trace now
+contains three top-level pmax operands: `(2,), (), ()`, rather than four.
+
+The existing two-CPU-rank candidate regression compares every state/job leaf
+with the prior scalar sequence, using the real solved service and full
+preflight: goal ring finishes, periodic request, healthy-hit/peer-fatal rollback
+with a prior accepted hit, successful exact request2 cleanup, and failed
+reservation. That node passed in42.34s; the four affected existing ordinary,
+late rollback, standalone fatal and trace checks passed. No full-suite repeat.
+
+The ordinary width16384 S4 preparer now permits the existing exact packed
+provenance comparator, with unchanged wide fallback; other widths retain their
+previous choice. The existing ordinal fixture also exercises the ordinary
+factory, checking all eight output words, count and compact histogram against
+the same independent oracle, and confirms the seven-plane branch. It passed
+in54.43s, exit0. Packing bounds and wide fallback remain enforced.
+
+The current full candidate trace attributes0.204s union to nine-plane16K S4,
+with2048 pmax events across512rings. Event sums include waits/nesting; neither
+source edit establishes its physical speed benefit. One finite same-VM
+eight-v5e comparison of frozen a531 and changed0f3c38e8 was admitted after
+these checks. Reports and provider-confirmed cleanup remain pending. No
+capacity search, new participant run or notebook rebuild is part of this
+comparison.

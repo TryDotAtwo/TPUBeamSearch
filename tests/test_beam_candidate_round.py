@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from test_beam_stream_round import inputs
 from test_beam_k1_neighborhood import inputs as puzzle_inputs
 
@@ -470,6 +471,118 @@ def test_eight_rank_candidate_round_traces_without_host_counts():
         factory(8,False,max_live_candidates=128,bank_capacity=1024),
         axis_env=[('core',8)])(state,*args)
     assert len(trace.out_avals) == 15
+    # One shared solved/admission vote, followed by the independent append
+    # transaction and S4-completion votes. Pressure-path votes stay nested.
+    votes = [eqn.invars[0].aval.shape for eqn in trace.jaxpr.eqns
+             if eqn.primitive.name == 'pmax']
+    assert votes == [(2,), (), ()]
+
+
+def test_fused_solved_admission_matches_scalar_votes_across_cpu_ranks(monkeypatch):
+    from jax.sharding import Mesh, PartitionSpec as P
+    import tpu_beam_search.beam_candidate_round as candidate_round
+    from tpu_beam_search.beam_stream3_preflight import make_stream3_preflight_call
+    from tpu_beam_search.beam_types import pack_candidates
+
+    devices = jax.devices('cpu')[:2]
+    if len(devices) != 2:
+        pytest.skip('requires two CPU ranks for the common admission vote')
+    mesh = Mesh(np.asarray(devices), ('core',))
+    state, args = fixture()
+    state = state._replace(
+        solved=state.solved.at[:, 0].set(jnp.arange(10, dtype=jnp.uint32) + 70))
+    preflight = make_stream3_preflight_call(
+        mesh, bins=8, candidate_capacity=128, receive_capacity=128,
+        max_live_candidates=128, bank_capacity=256, shard_count=1,
+        clean_ready_threshold=120, dirty_trigger=1, period=1, interpret=True)
+
+    def stream_boundary(state, words, payload, count, beam, force, neutral,
+                        valid_mask=None, terminal_stop=None, agreed_request=None):
+        # Retain the production solved and full pressure/periodic preflight.
+        # ICI and S4 are outside this two-vote boundary fixture.
+        state, admitted, error = preflight(
+            state, beam, terminal_stop, force=force, agreed_request=agreed_request)
+        jobs = jnp.zeros((1, 2, 128), jnp.uint32).at[0, 0, 0].set(admitted)
+        return state, error, jobs
+
+    def make_run(fused):
+        def streams(*values, **options):
+            return stream_boundary(*values, **options)
+
+        if fused:
+            streams.preflight_request = preflight.local_request
+        monkeypatch.setattr(candidate_round, 'make_stream_round_call',
+                            lambda *values, **options: streams)
+        call = candidate_round.make_candidate_round_call(
+            mesh, bins=8, period=1, clean_ready_threshold=120, dirty_trigger=1,
+            stop_on_found=True, candidate_capacity=128, receive_capacity=128,
+            max_live_candidates=128, bank_capacity=256, shard_count=1,
+            score_scale=1, score_max_q=7, interpret=True)
+
+        def local(states, batches, beam):
+            local_state = jax.tree.map(lambda x: x[0], states)
+            local_batch = jax.tree.map(lambda x: x[0], batches)
+            result = call.consume(local_state, local_batch, args[8], beam,
+                                  args[10], args[11])
+            return jax.tree.map(lambda x: x[None], result)
+
+        return call, jax.jit(jax.shard_map(
+            local, mesh=mesh, in_specs=(P('core'), P('core'), P()),
+            out_specs=(P('core'), P('core')), check_vma=False))
+
+    _, scalar_run = make_run(False)
+    call, fused_run = make_run(True)
+    batch = call.produce(*args[:8])
+    batches = jax.tree.map(lambda x: jnp.stack((x, x)), batch)
+    batches = batches._replace(found=batches.found.at[0].set(0))
+    states = jax.tree.map(lambda x: jnp.stack((x, x)), state)
+    beam = args[9].at[0, 0].set(10)
+
+    for case in ('goal', 'periodic', 'peer-fatal', 'pressure', 'refused'):
+        current, current_batch, current_beam = states, batches, beam
+        if case in ('peer-fatal', 'refused'):
+            current = current._replace(solved_control=(
+                current.solved_control.at[:, 0, 0].set(1).at[:, 2, 0].set(1)))
+        if case == 'periodic':
+            current = current._replace(streams=current.streams._replace(
+                epoch=current.streams.epoch.at[:, 0, 0].set(1)))
+        elif case == 'peer-fatal':
+            current_batch = batches._replace(error=batches.error.at[0, 0, 0].set(1))
+        elif case in ('pressure', 'refused'):
+            scores = [0] * (256 if case == 'refused' else 10)
+            scores += [7] * (256 - len(scores))
+            bank_a = pack_candidates(range(256), range(256), scores, [0] * 256,
+                                     capacity=256)
+            bank_b = pack_candidates(range(256, 512), range(256, 512),
+                                     [0 if case == 'refused' else 7] * 256,
+                                     [0] * 256, capacity=256)
+            current = current._replace(streams=current.streams._replace(
+                a=current.streams.a.at[0, 0].set(bank_a),
+                b=current.streams.b.at[0, 0].set(bank_b),
+                controls=current.streams.controls.at[0, 0, :2, 0].set(256)))
+            if case == 'refused':
+                current_beam = beam.at[0, 0].set(512)
+        expected = scalar_run(current, current_batch, current_beam)
+        actual = fused_run(current, current_batch, current_beam)
+        for value, reference in zip(jax.tree.leaves(actual),
+                                    jax.tree.leaves(expected), strict=True):
+            np.testing.assert_array_equal(value, reference, err_msg=case)
+        result, jobs = actual
+        fatal = case in ('peer-fatal', 'refused')
+        np.testing.assert_array_equal(result.error[:, 0, 0], [fatal, fatal])
+        np.testing.assert_array_equal(result.stop[:, 0, 0], [1, 1])
+        if fatal:
+            np.testing.assert_array_equal(result.solved, current.solved)
+            np.testing.assert_array_equal(result.solved_control, current.solved_control)
+        else:
+            # The newly found goal does not reject this already-admitted ring.
+            np.testing.assert_array_equal(jobs[:, 0, 0, 0], [1, 1])
+            np.testing.assert_array_equal(result.solved_control[:, 0, 0], [0, 1])
+        if case == 'pressure':
+            np.testing.assert_array_equal(result.streams.threshold_b[:, :, 0],
+                                          [[0, 1], [0, 1]])
+            np.testing.assert_array_equal(result.streams.controls[:, 0, :2, 0],
+                                          [[10, 0], [0, 0]])
 
 
 def test_eight_rank_float_score_path_traces_without_host_counts():
