@@ -392,7 +392,7 @@ def sort_s4_batch(records, clean, dirty, threshold, *, eight_rank_routes=False):
         return jax.vmap(scatter)(words, keep)
 
     if ((records.shape[0] in (1, 4) and records.shape[-1] == 16384)
-            or records.shape == (4, 8, 8192)):
+            or records.shape in ((1, 8, 32768), (4, 8, 8192))):
         return lax.platform_dependent(sorted_records, keep, tpu=_compact_sorted_tiles,
                                       default=scatter_compact)
     return scatter_compact(sorted_records, keep)

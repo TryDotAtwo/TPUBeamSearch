@@ -56,7 +56,7 @@ def test_s4_clean_filter_uses_ordered_tiles_and_returns_exact_records_and_neutra
     assert executions == [(1, 8, width)]
 
 
-def test_native_dirty_tail_merges_into_unaligned_clean_prefix(monkeypatch):
+def test_native_single_sort_deduplicates_across_unaligned_clean_prefix(monkeypatch):
     from tpu_beam_search import beam_s4_commit as s4
 
     width, clean, dirty, limit = 32768, 16900, 8205, 12
@@ -86,12 +86,12 @@ def test_native_dirty_tail_merges_into_unaligned_clean_prefix(monkeypatch):
 
     monkeypatch.setattr(s4, 'sort_s4_batch', observe)
     prepare = s4.make_s4_record_preparer(
-        bins=32, compact_histograms=True, interpret=False, native_dirty_16k=True)
+        bins=32, compact_histograms=True, interpret=False, native_merge_32k=True)
     with jax.disable_jit():
         actual, histogram, count = prepare(
             jnp.asarray(words), jnp.asarray([total], jnp.uint32), jnp.uint32(clean),
             jnp.asarray([limit], jnp.uint32), dirty_width=16384)
-    assert observed == [((1, 8, 16384), dirty)]
+    assert observed == [((1, 8, 32768), dirty)]
     assert int(count[0, 0]) == int(histogram[0, width]) == len(winners)
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(histogram[0, :width], np.sort(expected[6]))

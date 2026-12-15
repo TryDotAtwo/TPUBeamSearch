@@ -11858,3 +11858,102 @@ also passed with the real Cube555 permutations and the register kernel
 forced in CPU interpretation, checking 130 rows per destination, three
 surplus rows, complete history words and invalid-parent rejection. A new
 full eight-rank compiled measurement with this dispatch is pending.
+
+### 2026-12-15 — integrated packed moves on eight v5e
+
+Source `5e134f98cc28a5b94cf61f1ce9e7cde851d7d402` changed only the
+packed Cube555 move implementation relative to the native-tail measurement.
+The same single-host profile uses R8, K=1,048,576, S16/B131072, P256,
+16 rings per window, peer waves of four, chunk 4096 and one 96-byte arena.
+Run the scale command above with `--full-layers 4 --candidate-trace-after-full-layers 3
+--candidate-trace-windows 32 --paired-reference "$CONTROL_JSON"` in place
+of the phase profiling options. The reference is the native-tail run.
+
+| Production path | Depth 6 s | Depth 7 s | Depth 8 s | Median s |
+| --- | ---: | ---: | ---: | ---: |
+| Previous packed implementation | 1.089632 | 1.069486 | 1.019158 | 1.069486 |
+| Register gathers | 0.912893 | 0.904265 | 0.863242 | 0.904265 |
+| Archived participant, different selection/history | 0.858408 | 0.858312 | 0.858558 | 0.858408 |
+
+The change reduced the median time through publication and history readiness
+by 15.45% across two VMs of the same type. Setup took 13.151 s. The first
+synchronized depth took 494.162 s, including 313.219 s of logged backend
+compilation. Each timed layer processed 31,457,280 moves from 131,072
+parents per rank and published the same width with no further compilation.
+All three ordered input snapshots and six sampled cross-rank replay chains
+matched the control. All 32 slots were free at completion. There is no
+exhaustive check of the output on depth 8 in the traced variant.
+
+The separate depth 9 native XPlane covered 32 windows and 512 rings on
+each of eight ranks. It shows 123.70–140.92 ms of producer modules and
+411.63–424.43 ms of consumer modules with no measurable same-chip overlap.
+The S3 ICI exchange interval was 13.84–16.72 ms per chip, including waits.
+The final MAX vote per ring had 212.024 ms cumulative arrival spread and
+3.276 ms from last arrival to last exit. On each ring's latest rank, S4
+operations covered 177.159 ms of the spread, including 48.789 ms of native
+dirty sorting and 39.503 ms in the merge. On rank 0 the separate ordinal
+scatter at `beam_s4_merge.py:293` took 17.021 ms across 112 calls. The
+gather on the following line took 5.602 ms. These durations overlap with
+the module intervals. The trace layer is excluded from ordinary timings.
+
+Local evidence under `.tmp/v5e8-speed-20261215/register-flow` includes
+`results/scale/beam_cube555_scale_physical_gate.json`, `critical.json`
+and `scopes.json`. The 0.904265 s result is 5.34% longer than the archived
+participant median. The four-chip wide160 result has a different scope.
+
+### 2026-12-15 — one native sort for the bounded 32K sibling
+
+The same VM then ran the same root, model and geometry. For a 131,072-row
+resident bank, the single-job 32,768-column branch with a sorted clean
+prefix and 1–16,384 new records now sorts the complete bounded sibling.
+It skips the separate tail gather and sort, co-ranking, ordinal scatter
+and record gather. The one-job tile compactor accepts this span. The
+Hash128 collision check, full-width fallback for provenance, grouping,
+S4 commit, request 2 and final selection are unchanged. The existing CPU
+fixture on 16,900 clean and 8,205 dirty rows passed with the new span,
+including all eight output words, neutral padding and the score row.
+
+Use the native-tail phase timing command above, with the same control
+JSON as the register build. The two processes used one VM and persistent
+cache. The second process logged 73 hit events and 14 misses. The main
+consumer and final programs were recompiled, so this is not a warm-start
+cache result. Setup took 12.430 s and the first depth took 480.555 s,
+including 306.511 s of backend compilation. The main consumer compilation
+accounted for 192.574 s.
+
+| Depth, K=1,048,576 | Register gathers and tail merge, s | Register gathers and one 32K sort, s |
+| --- | ---: | ---: |
+| 6 | 0.912893 | 0.821335 |
+| 7 | 0.904265 | 0.803711 |
+| 8 | 0.863242 | 0.771585 |
+| Median | 0.904265 | 0.803711 |
+
+The median fell another 11.12%. Compared with the 1.069486 s native-tail
+baseline before both changes, latency fell 24.85% and throughput rose
+1.331×. The new median corresponds to 64.42 useful dense TFLOP/s across
+the whole search at 49,377,280 model operations per parent. This estimate
+includes time outside inference and is not an MXU counter.
+
+All four full attempts through depth 9 matched the native-tail control
+on the complete ordered inputs, including the output bytes of depths 5
+through 8. Two cross-rank chains per attempt also matched the control
+and replayed to their published children. All four layers had ready
+history, 131,072 parents and children per rank, and no backend compile
+events. All 32 ring slots were free at the end. The checks cover sampled
+provenance and do not establish a new solve-rate result.
+
+The separate phase measurement at depth 9 took 728.00 ms. Candidate
+S1–S5 took 517.19 ms, final selection and routing 80.71 ms, birth planning
+16.68 ms, materialization through readiness 86.55 ms and remaining history
+wait 2.89 ms. The previous native-tail depth 9 spent 238.22 ms in
+materialization. Both timings exclude capture and CPU replay. Phase
+timing uses existing driver boundaries and stays outside the median.
+The native XPlane above describes the earlier tail merge, not this build.
+
+The archived eight-chip participant median on the same inputs is 858.41 ms.
+The throughput ratio is **1.068×** with the selection and history differences
+described above. The 2× goal still requires 429.20 ms per layer, a further
+1.873× increase in throughput. Even the separate candidate phase exceeds
+that budget. Evidence is in
+`.tmp/v5e8-speed-20261215/register-flow/whole32/results/whole32/beam_cube555_scale_physical_gate.json`
+and the corresponding `whole32.log`.
