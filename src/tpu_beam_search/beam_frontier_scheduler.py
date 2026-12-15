@@ -219,7 +219,8 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                                 suffix_words_example=None, suffix_count=0,
                                 rings_per_consume=1, compact_immediate_solutions=False,
                                 implicit_window_ordinals=False, frontier_codec=None,
-                                decoded_state_width=160, ring_relative_payload=False):
+                                decoded_state_width=160, ring_relative_payload=False,
+                                direct_word_features=False):
     """Build rank-local producer and collective consumer ``shard_map`` calls.
 
     ``frontier_counts`` is a replicated host-published vector. Each producer
@@ -448,9 +449,11 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
         if score_ring is not None and rings_per_consume > 1:
             width = rings_per_consume
             window_slots = width * slot_count
-            # Opt in only for the labelled Cube555 parent-Q benchmark. The
-            # exact prefix consumes logical IDs; S2 still needs the zero tail.
-            word_features = (os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES') == '1'
+            # Only a scorer accepting 150 logical labels may bypass the
+            # 160-byte decode. S2 still receives its neutral ten-byte tail.
+            feature_override = os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES')
+            use_words = direct_word_features if feature_override is None else feature_override == '1'
+            word_features = (use_words
                              and getattr(frontier_codec, 'arithmetic', None) is not None
                              and slot_count == 1 and move_count == 30
                              and decoded_state_width == 160 and parents_per_slot % 8 == 0)

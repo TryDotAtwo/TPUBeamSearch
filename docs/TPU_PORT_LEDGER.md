@@ -12320,3 +12320,141 @@ The direct CLI check returned 2 for `--rings 32`. The default and an
 explicit 16 still produced the same accepted geometry. The frozen
 notebook calls the existing 16-ring path.
 
+
+### 2026-12-15 — Eight-rank P512 profile and paired changes
+
+The [completion plan](TPU_R8_COMPLETION.md) uses the three paired, full
+K=1,048,576 Cube555 inputs from depths 6–8. Every comparison here includes
+ready history, 8 × 131,072 parents, 31,457,280 live children and
+33,554,432 storage lanes. The runs use 16 shards per rank, two siblings
+of 131,072 rows, 512 parents per ring, 4,096-row chunks, packed moves,
+peer waves of four and one packed96 arena. All times exclude input dumps,
+profile capture and host verification. The first-depth and compilation
+columns overlap. Setup and first depth are outside the warm median.
+
+| Run | Depths 6 / 7 / 8 (ms) | Median (ms) | Setup / first depth / backend compile (s) |
+| --- | --- | ---: | --- |
+| wave-direct, W16 control | 568.53 / 520.26 / 498.81 | 520.264 | 13.737 / 501.942 / 333.461 |
+| direct-critical, W16 control before profiling | 571.85 / 523.50 / 501.02 | 523.502 | 14.099 / 492.183 / 321.100 |
+| fast-balance, direct response slots | 562.76 / 515.78 / 495.45 | 515.776 | 13.566 / 489.677 / 318.293 |
+| split-score, W32 transport with W16 scorer halves | 566.62 / 517.45 / 496.59 | 517.449 | 10.753 / 502.599 / 326.176 |
+| route19, two-key S3 with prefix collision fallback | 575.77 / 527.70 / 505.43 | 527.698 | 13.377 / 489.360 / 318.826 |
+
+Results are under `.tmp/v5e8-speed-20261215/<run>/` in the scale report.
+All three timed depths in each row had zero backend compilations,
+full input and output, the expected logical frontier digest, ready
+history and two sampled cross-rank paths per layer. The terminal replay
+was exact and all pool slots were free. These checks cover input bytes in
+order and sampled provenance. They cannot prove every history byte.
+
+Direct 150-label feature extraction is selected for the public paged
+parent-Q K1M/R8/P512/W16 profile. S2 still receives 160 bytes including
+its zero tail. `TPUBS_EXPERIMENTAL_WORD_FEATURES=0` retains the previous
+decoder. The raw factory and other automatic shapes keep their default.
+The fast-balance experiment routed each response directly to its stable
+peer and subepoch slot. In the separate depth-9 measurement, materialization
+fell from 62.288 to 59.510 ms. The measured scope includes readiness.
+The code keeps the previous implementation outside the verified packed
+R8 layout. The recipient still checks source, owner, move and target.
+Local retirement and the ready/ACK protocol are unchanged. The local
+regression covers a full chunk plus a tail, padding and an invalid final
+record which must suppress the first transfer too.
+
+The `route19` experiment sorted a 24-bit hash prefix, 7-bit route,
+19-bit score and 14-bit ordinal. An alias among distinct hashes triggers
+the complete comparison. It passed the forced-collision CPU checks, then
+lost on every TPU input. The wider production comparison stays in place.
+
+#### Scorer shape and the nine changed states
+
+The `split-score` control kept the 32-ring experimental consumer from
+`wave-compact` and split each rank's inference into two calls of 8,192
+parents. It compared both scorer shapes at depth 5 outside timing.
+`scale/window-s1.json` covers 428,613 parents and all 12,858,390 live
+moves. The 150-byte inputs were identical. Raw Q differed in 839 positions
+and 839 integer keys differed. The first difference in ring/source/parent/move
+order was ring 3, source 3, parent 1,847, move 0, live ordinal 424,050.
+The narrow call returned 30.625 (key 31,360) and the wide call 31 (31,744).
+The split version restored the reference frontiers through the measured
+layers. This localizes the first measured difference to inference before
+S2 selection. It does not identify the responsible Dense or reduction.
+The 517.449 ms median is close to W16 timing variation and the two-key
+S4 experiment also differs from the production code. Keep the W16 guard.
+
+#### Critical path including pressure retries
+
+The direct-critical search completed. Its auxiliary fixed-three-vote
+script then exited 1 because the second window contained 52 votes. The
+native 250,525,190-byte XPlane was replayed offline. The integrated
+[analyzer](../benchmarks/beam_candidate_xplane_summary.py) matches each
+exchange to its preflight and two later votes, allowing exactly four
+additional votes for a completed pressure retry. It reports pressure
+coverage only when all device timelines have matching ring IDs. The
+original trace and the older auxiliary failure are preserved.
+
+Every chip covered all 16 windows and 256 exchanges. Each chip performed
+784 votes. Request 2 occurred on zero-based rings 18, 42, 93 and 194.
+The table is for rank 0 on the instrumented ninth depth. Each nested
+interval is already included in its parent.
+
+| Scope | Device time (ms) |
+| --- | ---: |
+| Producer modules | 126.641 |
+| Consumer modules | 227.283 |
+| Producer + consumer union | 353.924 |
+| S3 exchange including waits inside consumer | 6.093 |
+| Four pressure paths inside consumer | 119.465 |
+| Dirty drain before first extra vote | 55.886 |
+| Exact Hash128 A/B score union before second extra vote | 33.081 |
+| Threshold publication and clean drain | 29.584 |
+| Reserve recheck | 0.006 |
+| Four groups of four extra votes, including waits | 0.908 |
+
+The exact union includes 16.103 ms in scatter and 9.991 ms in the
+score merge. The last regular vote's cumulative arrival spread was
+9.809 ms, with 6.042 ms of S4 on the late ranks inside that spread.
+The three regular votes combined took 4.839 ms from last arrivals
+to completion. On this profile, dirty and clean processing under
+pressure dominate the earlier S4 load imbalance. The diagnostic
+53.426 s wall time includes profiling. It is excluded from the speed
+comparison. No transfer byte rate is inferred from these intervals.
+
+### 2026-12-15 — Bounded pressure drain and direct balance
+
+`drain-live` uses the direct input and response paths above. With the
+same 8-v5e inputs, resident storage, reserve, exact threshold, final
+selection and history, the only additional experiment is the S4 drain.
+The materializer, S3 grouping and model are unchanged from fast-balance.
+
+| Depth | Fast balance (ms) | Bounded drain (ms) |
+| --- | ---: | ---: |
+| 6 | 562.76 | 504.92 |
+| 7 | 515.78 | 458.85 |
+| 8 | 495.45 | 437.11 |
+
+All four full inputs, including the one before the separate phase profile
+on depth 9, matched the reference logical and padded frontier digest.
+Each layer published K, had ready history and completed sampled cross-rank
+replay. All 32 slots were free. Setup took 12.837 s. Depth 1 took
+494.624 s including 321.417 s observed backend compilation. There were
+no backend compilation events on the measured layers. Allocator high
+water was 1,843,098,112 bytes. The median fell by 56.922 ms to
+458.854 ms. This is 1.871× the archived 858.408 ms comparison.
+The separately synchronized ninth layer took 428.278 ms including
+301.471 ms in S1–S5, 25.562 ms in selection and routing, 15.390 ms in
+birth planning, 59.791 ms in materialization, 1.920 ms in publication
+and 2.805 ms of outstanding history transfer. Using that depth as the
+median would incorrectly claim the 2× target.
+
+The bounded path enumerates only pending physical siblings in shard
+and A/B order. It stages at most 16,384 or 32,768 records per job,
+uses the existing full-hash-checked winner sort for dirty input and
+the ordered-run filter for clean input, then commits the new histogram
+version and count. The fallback handles larger live ranges, invalid
+controls and epoch limits. The distributed request, exact A/B threshold,
+reserve retry and publication checks are unchanged. The release gates
+this path on the ordinary R8/P512/S16/B131072 capacity plan and rejects
+invalid selectors from the shortcut. The experiment used a broader
+static selector. The release gate is covered by the
+[CPU Pallas comparison](../tests/test_beam_r8_pressure_drain.py) with
+the general drain, including parent64 and both sibling versions.

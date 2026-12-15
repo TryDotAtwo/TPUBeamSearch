@@ -213,6 +213,53 @@ def test_counted_balance_materialization_matches_dense_with_reordered_pages_and_
         np.testing.assert_array_equal(actual, expected)
 
 
+def test_direct_balance_only_on_eight_rank_packed_profile():
+    from tpu_beam_search.beam_final_paged_delivery import _use_direct_response
+
+    plan = object()
+    assert _use_direct_response(8, 131072, 4096, True, plan)
+    assert not _use_direct_response(4, 131072, 4096, True, plan)
+    assert not _use_direct_response(8, 262144, 4096, True, plan)
+    assert not _use_direct_response(8, 131072, 2048, True, plan)
+    assert not _use_direct_response(8, 131072, 4096, False, plan)
+    assert not _use_direct_response(8, 131072, 4096, True, None)
+
+
+def test_direct_balance_keeps_peer_order_across_chunks_and_suppresses_invalid_live():
+    from tpu_beam_search.beam_final_paged_delivery import _response_chunk, _response_slots
+
+    ranks, chunk = 8, 4096
+    width = ranks * chunk
+    peers = np.full(chunk + 1 + 129, 2, np.uint32)
+    peers[:2 * 129:2] = 6
+    requests = np.zeros((5, width), np.uint32)
+    requests[3] = 0xffffffff  # malformed padding must stay inactive
+    requests[3, :peers.size] = peers | (29 << 16)
+    words = np.random.default_rng(555).integers(0, 2**32, (32, width), dtype=np.uint32)
+    words[28:] = 0
+
+    @jax.jit
+    def send(requests, words, epoch, prior):
+        peer, ordinal, live, counts, bad = _response_slots(requests, peers.size, prior, ranks)
+        return _response_chunk(words, peer, ordinal, live, counts, epoch, bad, chunk)
+
+    for epoch in (0, 1):
+        payload, controls = map(np.asarray, send(requests, words, epoch, False))
+        assert not controls[:, 1].any() and not controls[:, 0, 1:].any()
+        for rank in range(ranks):
+            indices = np.flatnonzero(peers == rank)[epoch * chunk:(epoch + 1) * chunk]
+            assert controls[rank, 0, 0] == len(indices)
+            np.testing.assert_array_equal(payload[rank, :, :len(indices)], words[:, indices])
+            assert not payload[rank, :, len(indices):].any()
+
+    # A bad live request in the second chunk must suppress even the first DMA.
+    for prior, last in ((False, ranks), (False, 1 << 24), (True, 2)):
+        requests[3, peers.size - 1] = last
+        payload, controls = map(np.asarray, send(requests, words, 0, prior))
+        assert np.all(controls[:, 1, 0] == 1)
+        assert not payload.any() and not controls[:, 0].any()
+
+
 @pytest.mark.parametrize('packed_moves', [False, True])
 def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packed_moves, monkeypatch):
     from jax.experimental.pallas import tpu as pltpu

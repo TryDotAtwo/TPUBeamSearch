@@ -292,6 +292,22 @@ def test_scale_cli_exports_terminal_artifacts(tmp_path, monkeypatch, capsys, mod
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["run_directory"] == str(output.resolve())
 
 
+def test_candidate_pressure_votes_are_anchored_to_each_exchange():
+    from benchmarks.beam_candidate_xplane_summary import _pressure_profile
+
+    # One ordinary ring, then a pressure retry before the next exchange.
+    bounds = [(7, 1), (8, 1)], [(0, 8), (9, 40)], [(2, 3), (30, 31)]
+    votes = [(t, t+1) for t in (0, 4, 6, 10, 12, 15, 19, 24, 32, 35)]
+    profile = _pressure_profile(*bounds, votes)
+    assert profile['rings'] == [8]
+    assert profile['seconds'] == 14e-12
+    assert profile['stage_seconds'] == dict(dirty_drain=1e-12, exact_union=2e-12,
+                                            publish_and_clean=3e-12, reserve_retry=4e-12,
+                                            agreement=4e-12)
+    with pytest.raises(ValueError, match='ring 8'):
+        _pressure_profile(*bounds, votes[:4] + votes[5:])
+
+
 def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
     from benchmarks import beam_cube555_scale_physical_gate as scale
 

@@ -216,7 +216,49 @@ def _plane_timelines(data, extent):
     return lines, entries, stat_names
 
 
-def _device_profile(data, extent, sampled, leading, lookahead):
+def _pressure_profile(windows, consumers, exchanges, votes):
+    """Identify the owned consumer's request-2 path by its four extra votes.
+
+    Every ring has a request vote before the exchange and two votes after it.
+    Between the request and the exchange, only a pressure retry adds votes
+    for dirty drain, exact union, publication/clean drain and re-admission.
+    Reject partial or unfamiliar schedules instead of guessing phase times.
+    """
+    exchanges = sorted(exchanges)
+    votes = sorted(votes)
+    if any(a[1] > b[0] for a, b in zip(votes, votes[1:])):
+        raise ValueError('overlapping consumer votes')
+    stages = ('dirty_drain', 'exact_union', 'publish_and_clean', 'reserve_retry')
+    elapsed = Counter()
+    rings = []
+    exchange_idx = vote_idx = 0
+    for (first, count), (start, end) in zip(windows, consumers, strict=True):
+        for ring in range(first, first + count):
+            if exchange_idx >= len(exchanges):
+                raise ValueError(f'missing S3 exchange for ring {ring}')
+            a, b = exchanges[exchange_idx]
+            exchange_idx += 1
+            before = vote_idx
+            while vote_idx < len(votes) and votes[vote_idx][1] <= a:
+                vote_idx += 1
+            if (vote_idx - before not in (1, 5) or vote_idx + 2 > len(votes)
+                    or not start <= votes[before][0] < a < b <= votes[vote_idx][0]
+                    or votes[vote_idx + 1][1] > end):
+                raise ValueError(f'incomplete or unexpected vote sequence for ring {ring}')
+            if vote_idx - before == 5:
+                rings.append(ring)
+                for i, stage in enumerate(stages, before):
+                    elapsed[stage] += votes[i + 1][0] - votes[i][1]
+                    elapsed['agreement'] += votes[i + 1][1] - votes[i + 1][0]
+            start = votes[vote_idx + 1][1]
+            vote_idx += 2
+    if vote_idx != len(votes) or exchange_idx != len(exchanges):
+        raise ValueError('unmatched consumer votes or S3 exchanges')
+    return {'rings': rings, 'seconds': sum(elapsed.values()) / 1e12,
+            'stage_seconds': {k: v / 1e12 for k, v in elapsed.items()}}
+
+
+def _device_profile(data, extent, sampled, leading, lookahead, windows=None):
     lines, entries, stat_names = _plane_timelines(data, extent)
     if len(lines['XLA Modules']) != 1 or not lines['XLA Ops']:
         raise ValueError('missing or ambiguous XLA Modules/Ops device timelines')
@@ -236,6 +278,7 @@ def _device_profile(data, extent, sampled, leading, lookahead):
     candidate_ends = [end for _, end in candidate]
     consumer_ends = [end for _, end in consumer]
     ops, operation_time, hits = [], Counter(), Counter()
+    votes = []
     phase_events, sort_events, s4_parents = defaultdict(list), [], []
     for line in lines['XLA Ops']:
         for metadata_id, name, start, end in _events(data, line, names):
@@ -248,6 +291,8 @@ def _device_profile(data, extent, sampled, leading, lookahead):
             name = _OP_INSTANCE.sub('', name)
             operation_time[name] += elapsed
             hits[name] += 1
+            if windows and name == 'pmax' and any(_intersections(start, end, consumer, consumer_ends)):
+                votes.append((start, end))
             if metadata_id not in phases:
                 continue
             clipped = list(_intersections(start, end, consumer, consumer_ends))
@@ -278,7 +323,16 @@ def _device_profile(data, extent, sampled, leading, lookahead):
         observed_windows += index < len(ops) and ops[index][0] < end
     if observed_windows != len(consumer):
         raise ValueError(f'XLA operations cover only {observed_windows}/{len(consumer)} sampled consumer windows')
+    details = {}
+    if windows:
+        exchanges = [span for event in phase_events.get('s3_ici_exchange', ()) for span in event]
+        try:
+            details['request2'] = _pressure_profile(windows, consumer, exchanges, votes)
+        except ValueError as error:
+            # Module coverage can still be complete for another consumer ABI.
+            details['request2_error'] = str(error)
     return {
+        **details,
         'sampled_consumer_windows': len(consumer),
         'sampled_consumer_windows_with_device_ops': observed_windows,
         'observed_module_counts': {name: len(modules[name]) for name in (*_PRODUCER, _CONSUMER)},
@@ -465,7 +519,8 @@ def summarize_paged_apply_xplane(path, *, expected_ranks):
     }
 
 
-def summarize_candidate_xplane(path, *, first, stop, trace_start, total_windows, expected_ranks):
+def summarize_candidate_xplane(path, *, first, stop, trace_start, total_windows, expected_ranks,
+                               windows=None):
     """Report verified device module coverage independently of the host manifest."""
     if not (trace_start == max(0, first - 1) <= first < stop <= total_windows and expected_ranks > 0):
         raise ValueError('invalid candidate capture bounds')
@@ -489,7 +544,7 @@ def summarize_candidate_xplane(path, *, first, stop, trace_start, total_windows,
                     seen.add(rank)
                     try:
                         rows[rank] = _device_profile(data, plane, stop - first, first - trace_start,
-                                                     int(stop < total_windows))
+                                                     int(stop < total_windows), windows)
                     except (TypeError, ValueError) as error:
                         errors[name] = str(error)
         except (OSError, TypeError, ValueError) as error:
@@ -497,7 +552,14 @@ def summarize_candidate_xplane(path, *, first, stop, trace_start, total_windows,
     expected = set(range(expected_ranks))
     if seen != expected:
         errors['ranks'] = f'expected {sorted(expected)}, found {sorted(seen)}'
+    phase_check = {}
+    if windows:
+        paths = {tuple(row['request2']['rings']) for row in rows.values() if 'request2' in row}
+        phase_check['request2_coverage_verified'] = (
+            not errors and set(rows) == expected and len(paths) == 1
+            and all('request2' in row for row in rows.values()))
     return {
+        **phase_check,
         'trace': path.name,
         'trace_bytes': size,
         'requested_window_range': [first, stop],

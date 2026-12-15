@@ -59,24 +59,27 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
                                      for x in (parents, scores, counts, bases, payload)])
             return ring._replace(batch=ring.batch._replace(words=words[None]))
 
-    def produce(enabled):
-        monkeypatch.setenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', str(int(enabled)))
+    def produce(enabled, *, disable=False):
+        monkeypatch.delenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', raising=False)
+        if disable:
+            monkeypatch.setenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', '0')
 
         def score(states, weights):
-            assert states.shape == (896, 150 if enabled else 160)
+            assert states.shape == (896, 150 if enabled and not disable else 160)
             return states[:, :150].reshape((896, 30, 5)).sum(axis=-1, dtype=jnp.uint32)
 
         calls = make_sharded_frontier_calls(
             Capture(), mesh, state_specs=None, score_ring=score, parents_per_slot=448,
             slot_count=1, move_count=30, weights_example=(), rings_per_consume=2,
-            frontier_codec=codec, ring_relative_payload=True)
+            frontier_codec=codec, ring_relative_payload=True, direct_word_features=enabled)
         return calls.consumer_block.produce_window(
             frontier, jnp.uint32([553]), jnp.uint32([0]), jnp.uint32(2),
             (), jnp.int32(0), jnp.uint8(0), jnp.uint32(0), None, None)
 
-    reference, direct = produce(False), produce(True)
-    for actual, expected in zip(jax.tree.leaves(direct), jax.tree.leaves(reference), strict=True):
-        np.testing.assert_array_equal(actual, expected)
+    reference = produce(False)
+    for result in (produce(True), produce(True, disable=True)):
+        for actual, expected in zip(jax.tree.leaves(result), jax.tree.leaves(reference), strict=True):
+            np.testing.assert_array_equal(actual, expected)
 
 
 def test_sharded_frontier_scheduler_routes_global_counts_into_each_local_producer():

@@ -9,14 +9,19 @@ from jax.sharding import PartitionSpec as P
 from .beam_final_chunk import IndexedFinalPayload
 from .beam_final_delivery_exchange import make_delivery_chunk_call
 from .beam_final_epoch_schedule import make_final_epoch_schedule
+from .beam_final_exchange import make_final_chunk_exchange
+from .beam_final_group import _group_final_positions, scatter_final_payload
 from .beam_final_paged_arena import (
+    PACKED_BYTES,
     PagedFrontier,
+    _bytes_to_words,
+    _words_to_bytes,
     append_paged_balance,
     materialize_paged_locals,
     materialize_paged_rows,
     prepare_paged_local_schedule,
 )
-from .beam_final_receive import partition_final_requests
+from .beam_final_receive import partition_final_requests, pallas_compact_final_received
 from .beam_final_response_chunk import make_final_response_chunk_call
 from .beam_final_response_routing import pallas_prepare_final_response_exchange
 from .beam_final_transport import pallas_wire_to_planes
@@ -46,6 +51,44 @@ def _history_words(requests, rank):
     move = requests[3] >> jnp.uint32(16)
     route = (rank.astype(jnp.uint32) << jnp.uint32(16)) | (requests[4] << jnp.uint32(8)) | move
     return jnp.stack((requests[0], requests[1], route))
+
+
+def _use_direct_response(ranks, capacity, chunk, include_balance_intervals, move_plan):
+    """Only the measured eight-rank packed96 delivery uses direct peer slots."""
+    return (ranks == 8 and PACKED_BYTES == 96 and capacity == 131072 and chunk == 4096
+            and include_balance_intervals and move_plan is not None)
+
+
+def _response_slots(outgoing, remote, bad, ranks):
+    """Convert stable grouped positions into source ordinals within each peer."""
+    n = outgoing.shape[1]
+    lane = jnp.arange(n, dtype=jnp.int32)
+    route = outgoing[3]
+    peer = route & jnp.uint32(65535)
+    live = lane < remote
+    bad |= ((remote < 0) | (remote > n)
+            | jnp.any(live & ((peer >= ranks) | (route >> jnp.uint32(24) != 0))))
+    valid = (live & ~bad)[None, :].astype(jnp.uint32)
+    positions, bases, counts, invalid = _group_final_positions(
+        outgoing, peer[None, :], valid, ranks)
+    peer = jnp.where(valid[0] != 0, peer, 0).astype(jnp.int32)
+    ordinal = jnp.where(valid[0] != 0, positions - bases[peer], 0).astype(jnp.int32)
+    return peer, ordinal, live, counts.astype(jnp.int32), bad | (invalid != 0)
+
+
+def _response_chunk(words, peer, ordinal, live, counts, subepoch, bad, chunk):
+    """Scatter directly into the current [peer,32,chunk] transfer slots."""
+    ranks = counts.shape[0]
+    first = subepoch * chunk
+    lengths = jnp.where(bad, 0, jnp.clip(counts - first, 0, chunk))
+    keep = live & ~bad & (ordinal >= first) & (ordinal < first + chunk)
+    slot = peer * chunk + ordinal - first
+    packed = scatter_final_payload(words, slot, keep[None, :])
+    payload = packed[:, :ranks * chunk].reshape(32, ranks, chunk).transpose(1, 0, 2)
+    controls = jnp.zeros((ranks, 2, 128), jnp.uint32)
+    controls = controls.at[:, 0, 0].set(lengths.astype(jnp.uint32))
+    controls = controls.at[:, 1, 0].set(bad.astype(jnp.uint32))
+    return payload, controls
 
 
 def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
@@ -163,8 +206,13 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         quota = counts[rank].astype(jnp.int32)
         deficit = plan.local_count < quota
         chunk, epoch_schedule, request_call = delivery_calls(prepared)
-        respond = make_final_response_chunk_call(mesh, wire_width=128,
-            chunk_width=chunk, variable_tiles=True, interpret=interpret)
+        direct = _use_direct_response(ranks, capacity, chunk, include_balance_intervals, move_plan)
+        if direct:
+            exchange = make_final_chunk_exchange(mesh, planes=32, chunk_width=chunk,
+                                                 variable_tiles=True, interpret=interpret)
+        else:
+            respond = make_final_response_chunk_call(mesh, wire_width=128,
+                chunk_width=chunk, variable_tiles=True, interpret=interpret)
         common_outgoing = agree(plan.outgoing != 0)
         request_intervals = prepared[5] if include_balance_intervals else prepared[1]
         n, error = epoch_schedule(request_intervals, prepared[3], prepared[4])
@@ -181,7 +229,11 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                 if include_balance_intervals and move_plan is not None
                 and ranks > 1 and capacity <= 131072 and ranks * chunk <= 32768 else 0)
         defer = (deficit & (quota - plan.local_count <= span)) if span else None
-        pending = jnp.zeros((2 * span, 128), jnp.uint8) if span else None
+        if direct:
+            # Only the state and target need to survive local page retirement.
+            pending = jnp.zeros((25, 2 * span), jnp.uint32)
+        else:
+            pending = jnp.zeros((2 * span, 128), jnp.uint8) if span else None
         early = (deficit & ~defer) if span else deficit
         with jax.named_scope('paged_final_deficit_locals'):
             frontier = write_local(frontier, early & ~bad)
@@ -198,36 +250,57 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                 outgoing = requests
             else:
                 outgoing = jnp.take(requests, lanes + local, axis=1, mode='clip')
-            flag = _flag(bad)
-            wire_count = jnp.where(bad, 0, remote).astype(jnp.uint32)
-            control = jnp.zeros((2, 128), jnp.uint32).at[0, 0].set(wire_count)
+            if direct:
+                peer, ordinal, sending, lengths, bad = _response_slots(outgoing, remote, bad, ranks)
 
             def prepare():
                 parents = jnp.where(lanes < remote, outgoing[0], jnp.uint32(0))
                 moves = jnp.where(lanes < remote, outgoing[3] >> jnp.uint32(16), jnp.uint32(0))
                 packed = materialize_paged_rows(arena, parents, moves, generators,
                                                 packed_move_plan=move_plan, count=remote)
+                if direct:
+                    return _bytes_to_words(packed).T
                 return jnp.pad(packed, ((0, 0), (0, 32)))
 
-            wire = lax.cond((remote != 0) & ~bad, prepare,
-                            lambda: jnp.zeros((nrows, 128), jnp.uint8))
-            # The aligned target and three history words fit the 128-byte row.
-            target = lax.bitcast_convert_type(outgoing[2], jnp.uint8)
-            wire = wire.at[:, 96:100].set(target)
-            grouped, intervals, response_error = pallas_prepare_final_response_exchange(
-                wire, outgoing[:4], control, jnp.pad(flag, ((0, 1), (0, 0))),
-                world_size=ranks, history=_history_words(outgoing, rank), state_len=96,
-                interpret=interpret)
-            rounds = (jnp.max(intervals[1, :ranks]).astype(jnp.int32) + chunk - 1) // chunk
-            rounds = agree(rounds)
-            bad = agree(bad | (response_error[0, 0] != 0))
+            if direct:
+                states = lax.cond((remote != 0) & ~bad, prepare,
+                                  lambda: jnp.zeros((24, nrows), jnp.uint32))
+                # Preserve target and provenance at words 24..27 in the 128-byte row.
+                words = jnp.concatenate((states, outgoing[2:3], _history_words(outgoing, rank),
+                                         jnp.zeros((4, nrows), jnp.uint32)), axis=0)
+                rounds = agree((jnp.max(lengths) + chunk - 1) // chunk)
+                bad = agree(bad)
+            else:
+                flag = _flag(bad)
+                wire_count = jnp.where(bad, 0, remote).astype(jnp.uint32)
+                control = jnp.zeros((2, 128), jnp.uint32).at[0, 0].set(wire_count)
+                wire = lax.cond((remote != 0) & ~bad, prepare,
+                                lambda: jnp.zeros((nrows, 128), jnp.uint8))
+                target = lax.bitcast_convert_type(outgoing[2], jnp.uint8)
+                wire = wire.at[:, 96:100].set(target)
+                grouped, intervals, response_error = pallas_prepare_final_response_exchange(
+                    wire, outgoing[:4], control, jnp.pad(flag, ((0, 1), (0, 0))),
+                    world_size=ranks, history=_history_words(outgoing, rank), state_len=96,
+                    interpret=interpret)
+                rounds = (jnp.max(intervals[1, :ranks]).astype(jnp.int32) + chunk - 1) // chunk
+                rounds = agree(rounds)
+                bad = agree(bad | (response_error[0, 0] != 0))
 
             def receive_balance(subepoch, state):
                 arena, history, cursor, bad, pending = state
-                wire, status = respond(grouped, intervals, _flag(bad),
-                                       jnp.asarray([subepoch], jnp.uint32))
+                if direct:
+                    payload, controls = _response_chunk(
+                        words, peer, ordinal, sending, lengths, subepoch, bad, chunk)
+                    snapshots, received, error = exchange(payload, controls)
+                    planes, status = pallas_compact_final_received(
+                        snapshots, received, error, interpret=interpret)
+                    rows = _words_to_bytes(planes[:24].T)
+                else:
+                    wire, status = respond(grouped, intervals, _flag(bad),
+                                           jnp.asarray([subepoch], jnp.uint32))
+                    planes = pallas_wire_to_planes(wire, interpret=interpret)
+                    rows = wire[:, :96]
                 delivered = status[0, 0].astype(jnp.int32)
-                planes = pallas_wire_to_planes(wire, interpret=interpret)
                 targets, provenance = planes[24], planes[25:28]
                 route = provenance[2]
                 source = route >> jnp.uint32(16)
@@ -243,16 +316,17 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                 bad = agree(bad)
                 delivered = jnp.where(bad, 0, delivered)
                 arena, append_error = append_paged_balance(
-                    arena, wire[:, :96], targets, delivered, cursor, target_count=quota,
+                    arena, rows, targets, delivered, cursor, target_count=quota,
                     defer_write=defer)
                 bad = agree(bad | append_error)
                 if span:
                     # The receive prefix is contiguous. The ignored part
                     # can extend into scratch but never over earlier rows.
+                    staged = planes[:25, :span] if direct else wire[:span]
                     pending = lax.cond(
                         defer & ~bad & (delivered > 0),
                         lambda buf: lax.dynamic_update_slice_in_dim(
-                            buf, wire[:span], cursor - plan.local_count, axis=0),
+                            buf, staged, cursor - plan.local_count, axis=1 if direct else 0),
                         lambda buf: buf, pending)
                 indices = jnp.where(lanes < delivered, targets, jnp.uint32(capacity))
                 history = history.at[:, indices].set(provenance, mode='drop')
@@ -271,11 +345,16 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             frontier = write_local(frontier, ~early & ~bad)
         if span:
             with jax.named_scope('paged_final_deferred_append'):
-                rows = pending[:span]
-                targets = pallas_wire_to_planes(rows, interpret=interpret)[24]
+                if direct:
+                    rows = _words_to_bytes(pending[:24, :span].T)
+                    targets = pending[24, :span]
+                else:
+                    rows = pending[:span]
+                    targets = pallas_wire_to_planes(rows, interpret=interpret)[24]
+                    rows = rows[:, :96]
                 count = jnp.where(defer & ~bad, cursor - plan.local_count, 0)
                 frontier, invalid = append_paged_balance(
-                    frontier, rows[:, :96], targets, count, plan.local_count, target_count=quota)
+                    frontier, rows, targets, count, plan.local_count, target_count=quota)
                 bad = agree(bad | invalid)
         return (jax.tree.map(lambda value: value[None, ...], frontier), history[None], bad[None])
 

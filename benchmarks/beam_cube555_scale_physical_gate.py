@@ -1027,12 +1027,15 @@ class _CandidateWindowTrace:
             self.summary_task.start()
 
     def _summarize(self, traces):
+        windows = [(row['first_ring'], row['logical_ring_count']) for row in self.profile['windows']
+                   if row['sampled'] and 'first_ring' in row]
         for path in traces:
             output = path.with_suffix('.summary.json')
             try:
                 summary = summarize_candidate_xplane(
                     path, first=self.first, stop=self.stop, trace_start=self.profile['trace_start_window'],
-                    total_windows=self.total_windows, expected_ranks=self.expected_device_ranks)
+                    total_windows=self.total_windows, expected_ranks=self.expected_device_ranks,
+                    windows=windows if len(windows) == self.stop - self.first else None)
             except (OSError, ValueError) as error:
                 summary = {'device_coverage_verified': False, 'coverage_errors': {'input': str(error)}}
             try:
