@@ -12458,3 +12458,45 @@ invalid selectors from the shortcut. The experiment used a broader
 static selector. The release gate is covered by the
 [CPU Pallas comparison](../tests/test_beam_r8_pressure_drain.py) with
 the general drain, including parent64 and both sibling versions.
+
+### 2026-12-15 — Paired batched pressure histogram
+
+The first `batch-union` bundle mixed an older frontier gather with the newer
+scheduler and stopped at import, before the search. The corrected
+`union-abi` archive ran the ordinary CLI after an import check on the
+packaged source. Of the 137 included Python modules in `src/tpu_beam_search`,
+only `beam_histogram_snapshot.py` differed from the published `6f33d61`
+checkpoint, ignoring line endings. This is a comparison with `drain-live`,
+whose release guards were tightened when publishing that checkpoint.
+
+The trial combines 16 local shard unions in the pressure histogram when
+both clean runs on every shard fit 16,384 entries. The 48-bit prefix and
+15-bit slot number give a compact sort key. A live maximal key sorts
+before padding. Distinct full hashes that share the prefix force the
+general union. The strict input order check rejects a duplicate within
+one sibling. Across siblings the lower score contributes once. The
+experiment keeps the original full-width path for larger runs and keeps
+the same global threshold and admission protocol.
+
+| Depth | Bounded drain (ms) | Batched union (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| 6 | 504.92 | 523.14 | +18.22 |
+| 7 | 458.85 | 479.57 | +20.71 |
+| 8 | 437.11 | 457.90 | +20.79 |
+
+All four paired inputs matched the reference and every full layer had
+ready history, exact sampled replay and zero backend compile events.
+All eight sampled route chains matched the bounded drain through depth 9.
+All 32 slots were free. Setup took 13.441 s and the first depth took
+500.952 s including 329.643 s of observed backend compilation. Allocator
+high water was 1,848,370,688 bytes. The separate depth-9 profile measured
+451.623 ms with 321.104 ms in S1–S5, up 19.633 ms from the corresponding
+bounded-drain phase. These measurements do not isolate the time spent
+in the extra sort, verification or fallback.
+
+Reject the batched implementation. Every timed layer regressed and
+the median rose from 458.854 to 479.568 ms. Keep the bounded drain and
+the existing exact per-shard histogram. The paired reports are under
+`.tmp/v5e8-speed-20261215/{drain-live,union-abi}/` in the scale outputs.
+The best verified ratio is 1.871× on this eight-chip comparison. The
+remaining gap to the 429.204 ms target is 29.650 ms per median layer.

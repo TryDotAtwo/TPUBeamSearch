@@ -6,6 +6,11 @@ measured 531.814 ms. Direct input features measured 520.264 ms, leaving
 91.060 ms to remove. The older four-chip result uses a different frontier
 layout. It cannot isolate strong scaling.
 
+**Outcome.** The best accepted variant measured **458.854 ms**, a
+13.7% reduction from 531.814 ms and **1.871×** the participant throughput.
+The 2× goal remains open by **29.650 ms**. The diagnostic ninth depth
+reached 428.278 ms, outside the three paired inputs used for acceptance.
+
 ## Comparison contract
 
 Use the same initial scramble (20261122, 20 moves), checkpoint, action
@@ -88,6 +93,29 @@ claim is needed for the eight-chip latency target.
   improvement on the same three inputs. The
   [ledger](TPU_PORT_LEDGER.md#2026-12-15--eight-rank-p512-profile-and-paired-changes)
   records timing, bounds and observed failures.
+
+## Retained changes and next measurement
+
+Retain direct input features, stable response slots and the bounded S4
+drain. The drain reduced all three layers by 56.92–58.34 ms against
+the direct response build. Keep the per-shard exact A/B histogram.
+Batching the 16 unions preserved the paired input bytes and eight
+sampled route chains but cost another 18.22–20.79 ms on every timed
+input. The [paired result](TPU_PORT_LEDGER.md#2026-12-15--paired-batched-pressure-histogram)
+includes setup and compile time. Full history equality for every one of
+the million records remains outside the sampled comparison.
+
+The earlier 119.46 ms pressure timeline predates the bounded drain.
+For the next speed change, capture its remaining dirty, union, clean and
+retry intervals on the retained build. Count live rows per sibling and
+the wide fallbacks. If the repeated histogram updates still dominate,
+measure accumulating the scores of the existing exact per-shard merge
+into one bounded scatter, retaining the same merge and overflow handling.
+Reject a change that moves a threshold epoch, changes ordered states or
+backpointers, breaks replay, or fails to improve the three paired layers.
+If pressure no longer accounts for the gap, split the measured 59.79 ms
+materialization interval into local page retirement and remote transfers
+before changing their schedule.
 
 ## Reproduce the ordinary comparison
 
