@@ -742,8 +742,10 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
     peers = (rank + jnp.arange(1, world_size, dtype=jnp.uint32)) % jnp.uint32(world_size)
     peer_buckets = peers + (peers < rank).astype(jnp.uint32)
     widths = _stream3_sort_widths(capacity)
-    native_pack = (implicit and (capacity, world_size, shard_count) == (16384, 4, 64)
-                   and not interpret)
+    # These implicit profiles can sort original lane IDs and explicit
+    # peer gaps instead of scattering once for admission and again for ICI.
+    native_pack = (implicit and not interpret and (capacity, world_size, shard_count) in (
+        (16384, 4, 64), (8192, 8, 16), (16384, 8, 16)))
 
     def add_route(keys):
         owner = hash128_owner(keys[:4], world_size)

@@ -13,7 +13,7 @@ also include the SHA explicitly (some historical artifacts do not).
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
 | Trained short searches | Cube555 rows 36/37/40 returned replay-valid paths of length 2/3/4 on the archived TPU builds and on a real two-T4 LibTorch/NCCL native run. This is a three-case panel, not broad solve-rate evidence. |
-| Participant speed comparison | Eight v5e chips, K=1,048,576, paged96 S16/P256. Packed register gathers and one native 32K S4 sort reduced the ready-layer median from 1.069 s to 0.804 s. The archived participant took 0.858 s on the same three inputs with different selection and history rules. The current ratio is 1.068×. The 2× target is 0.429 s. The older 2.30× result used four chips and wide160. |
+| Participant speed comparison | Eight v5e chips, K=1,048,576, one 96-byte frontier. The S16/P448 run took 0.688 s per ready layer (median) against 0.804 s before S3 packing and ring tuning. The archived participant took 0.858 s on the same three inputs with different selection and history rules. The ratio is 1.247×. The 2× target is 0.429 s. The older 2.30× result used four chips and wide160. |
 | Precompiled notebook | The current frozen K100M eight-v5e kit passed AOT export/load and fresh archive-only replay on Google Cloud: 72/72 cache hits, no new compilation, replay-valid row40 in 33.9 s (67.1 s process). Separately, the earlier S64 notebook completed on all eight actual Kaggle TPU chips: 77/77 cache hits, no misses, replay-valid row40 in 68.5 s (92.9 s fresh process). Both are shallow searches at static K100M profiles; saturated K100M speed and interchangeability of their caches are unverified. |
 
 The current priority is ordinary full-layer speed and notebook delivery. The
@@ -42,6 +42,26 @@ session = prepare_permutation_search(
 )
 result, solutions = session.search(start)
 ```
+
+For labelled Cube555 on eight v5e chips, the following options select the
+measured one-arena path with 30 Q outputs per parent. The scorer and
+weights use the same interface as above.
+
+```python
+session = prepare_permutation_search(
+    generators, goal, score_ring, weights, mesh=mesh,
+    beam_width=1_048_576, max_steps=111, reuse_frontier=True,
+    packed_frontier_moves=True, sparse_s2=True, s3_peer_batch_size=4,
+)
+result, solutions = session.search(start)
+```
+
+At this width the automatic plan chooses 16 shards of 131,072 entries,
+448 parents per ring, 16 rings per window and chunks of 4,096. The
+[measurement](docs/TPU_PORT_LEDGER.md) pinned these dimensions and timed
+three full layers. The 111-step budget is an example. To reproduce an
+older placement, pin both `shard_count` and `parents_per_slot`. Changing
+shard count can affect the traversal order for tied scores.
 
 The mesh has one local axis named `core`. A generator row gives the input
 position of each output byte, so move `m` applies as `state[generators[m]]`.

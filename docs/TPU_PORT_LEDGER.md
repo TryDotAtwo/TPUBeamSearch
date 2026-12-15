@@ -11957,3 +11957,123 @@ described above. The 2× goal still requires 429.20 ms per layer, a further
 that budget. Evidence is in
 `.tmp/v5e8-speed-20261215/register-flow/whole32/results/whole32/beam_cube555_scale_physical_gate.json`
 and the corresponding `whole32.log`.
+
+### 2026-12-15 — eight-rank S3 ordinal packing with a paged Cube555 frontier
+
+The trained BF16 run on eight v5e chips uses the previous `056eb43e`
+control and the implicit S3 admission and wire packing change in
+`beam_external_sort.py`. Two increasing ordinal sorts replace destination
+scatters at the measured geometry. The wire keeps its peer gaps and the
+full Hash128, score, parent and route words. Both runs use the existing
+parent reader, S4, threshold service and surplus-only placement. A separate
+reader probe returned exact states, but three aligned slices took 20.574 ms
+for scattered parents against 1.679 ms for the original. Neither full
+search used the slower reader.
+
+Reproduce the P256 search with the ordinary scale driver. For a standalone
+timing, omit the optional comparison file and capture directory. The paired
+comparison uses the retained full-input checks in the control JSON.
+
+```bash
+PYTHONPATH=src:. python -B benchmarks/beam_cube555_scale_physical_gate.py \
+  --dataset "$PAYLOAD" --artgor-source "$ARTGOR" --output "$RESULTS" \
+  --chips 8 --beam 1048576 --shards 16 --parents 256 --rings 16 \
+  --final-chunk 4096 --s3-peer-batch-size 4 --reuse-frontier \
+  --packed-frontier-moves --scramble-seed 20261122 --scramble-depth 20 \
+  --warmup-limit 32 --full-layers 4 --projection-depth 111 \
+  --paired-reference "$CONTROL" --paired-frontier-directory "$CAPTURE" \
+  --candidate-trace-after-full-layers 3 --candidate-trace-windows 32
+```
+
+For timing only, remove both trace options and use `--full-layers 3`.
+The gate disables immediate solution termination to measure full layers.
+All three timed inputs matched the control's complete ordered physical
+and logical states. Two cross-rank history chains per timed output also
+matched and replayed. All 32 slots were free after the run. Each timed
+depth processed 1,048,576 parents and 31,457,280 logical moves, published
+131,072 children per rank and finished history with no compilation. Depth 9
+with tracing is excluded. Its publication has no paired full-output check.
+
+| Depth | Prior 32K S4 build, s | Native S3 ordinal packing, s |
+| --- | ---: | ---: |
+| 6 | 0.821335 | 0.786962 |
+| 7 | 0.803711 | 0.767447 |
+| 8 | 0.771585 | 0.737125 |
+| Median | 0.803711 | 0.767447 |
+
+The observed median fell 4.51% across separate allocations of the same
+accelerator type. This represents 67.47 useful dense TFLOP/s including
+all other search work. The archived participant median is 0.858408 s,
+or a 1.119× throughput ratio. The participant uses a different filter and
+rolling history. The 2× budget is 0.429204 s. Setup took 13.782 s and
+the first depth took 487.755 s, including 312.849 s of backend compile
+events (189.864 s in `call_owned`).
+
+The separate XPlane captured 32 windows of 16 rings on each chip. The
+summed arrival spread before the last vote was 149.11 ms. On the last
+arriving rank, S4 occupied 120.40 ms within those intervals, including
+77.88 ms in the 32K sort. The sum from last arrival to vote completion
+was 3.27 ms. These nested measurements describe the traced run. They
+cannot be added to the ordinary layer times or interpreted as guaranteed
+savings.
+
+### 2026-12-15 — 448 parents per ring on the same eight v5e chips
+
+For the second process on that VM, change `--parents 256` to
+`--parents 448`, set separate output and capture directories, and replace
+both trace options with `--profile-paged-phases`. Keep the same control
+JSON, seed, model and 16 shards. The count of logical rings drops from
+512 to 293 and the number of 16-ring windows drops from 32 to 19.
+The final ring contains 256 parents per rank. The pitch grows from
+8,192 to 16,384. The nominal per-shard reservation is 8,192 resident
+plus 13,440 local plus 94,080 incoming, leaving 15,360 slots.
+
+| Depth | P256, s | P448, s |
+| --- | ---: | ---: |
+| 6 | 0.786962 | 0.702294 |
+| 7 | 0.767447 | 0.688343 |
+| 8 | 0.737125 | 0.656746 |
+| Median | 0.767447 | 0.688343 |
+
+The P448 process matched all four full inputs, covering the ordered
+physical and logical outputs of depths 5–8 against `056eb43e`. The eight
+sampled cross-rank history chains also matched and replayed to the selected
+children. All four full layers published K with ready history and no
+backend compilation. All 32 slots were free. The timing improvement is
+10.31% over P256 in the same allocation and 14.35% over the prior build
+before both changes. At 75.22 useful dense TFLOP/s across the search,
+throughput is 1.247× the archived participant. A further 1.604× is needed
+to reach the 2× goal. This is a full-layer comparison on GCP. The existing
+Kaggle notebook and precompiled artifacts retain their original profiles.
+
+Setup took 11.640 s. The first depth took 379.966 s including 209.935 s of
+backend compilation. The second process reused the same writable cache,
+with 197.881 s compiling `call_owned`. The separate depth 9 took 633.12 ms
+including 421.03 ms in candidate processing, 83.37 ms in selection and
+routing, 16.55 ms in birth planning, 87.33 ms in materialization through
+readiness and 3.27 ms in the remaining history wait. These component
+timers are from depth 9 only. The XPlane above describes P256.
+
+The local planner also compares the one-tile directory when the first
+two-tile paged eight-rank geometry has less than one 128-lane tile of
+nominal slack. It accepts the deeper layout only within the phase budget
+and lane work estimate at P256. For that eligible S16/B131072 family,
+the default 16-ring, 4096-entry chunk profile then widens to P448 only
+when its reserve fits. Only K=1,048,576 was timed. At K=1,048,576, switching from 32 shards of
+65,536 to 16 of 131,072 keeps the same total number of bank slots. At
+P256 the reserved count per shard is 8,192 resident plus 7,680 local plus
+53,760 incoming, leaving 61,440 slots. The runtime still checks real
+skew and request 2. The change applies to the automatic plan. Supply
+both axes to reproduce a historical run. The physical comparison pins
+S16 throughout and does not measure S32. Changing shard count can change
+tie traversal. The CPU planning cases include the lower-memory
+31-shard fallback for K=1,000,000. The two CPU wire cases cover all eight
+words at both pitches with the seven remote spans and their alignment gaps.
+
+Evidence is under `.tmp/v5e8-speed-20261215/packed-window/results/` in
+`scale/beam_cube555_scale_physical_gate.json`,
+`wider/beam_cube555_scale_physical_gate.json`, `critical.json` and
+`gather.json`. The private archive is
+`tpubeamsearch/packed-window-20261215/small-reports.tar.gz` in the
+project's results bucket. The local S4 filtering experiment is excluded
+from both measurements and the public implementation.

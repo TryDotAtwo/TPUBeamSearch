@@ -289,12 +289,17 @@ def test_directory_verified_hash_prefix_matches_exact_wire(word, value, collisio
         np.testing.assert_array_equal(got, expected)
 
 
-@pytest.mark.parametrize('world', [4, 8])
-def test_directory_wire_fills_aligned_span_of_narrow_sort(world):
-    capacity, span, rank, shards = 16384, 2048, 2, 64
+@pytest.mark.parametrize('world,capacity,shards,pitch', [
+    pytest.param(4, 16384, 64, None, id='4'),
+    pytest.param(8, 16384, 64, None, id='8'),
+    pytest.param(8, 8192, 16, 7680, id='implicit-256'),
+    pytest.param(8, 16384, 16, 13440, id='implicit-448'),
+])
+def test_directory_wire_fills_aligned_span_of_narrow_sort(world, capacity, shards, pitch):
+    span, rank = capacity // 8, 2
     quotas = (1,) * (world - 1) + (span - world + 1,)
     rng = np.random.default_rng(963)
-    lanes = rng.choice(capacity, span, replace=False)
+    lanes = rng.choice(pitch or capacity, span, replace=False)
     records = rng.integers(0, 2**32, (8, capacity), dtype=np.uint32)
     records[6] %= 128
 
@@ -336,11 +341,11 @@ def test_directory_wire_fills_aligned_span_of_narrow_sort(world):
 
     mask = np.zeros((1, capacity), np.uint32)
     mask[0, lanes] = 1
-    payload = jnp.arange(capacity, dtype=jnp.uint32)[None] + 8192
+    payload = None if pitch else jnp.arange(capacity, dtype=jnp.uint32)[None] + 8192
     peers = [(rank + offset) % world for offset in range(1, world)]
     send = np.zeros((world - 1, 128), np.uint32)
     send[:, 0], send[:, 1] = directory[peers, 0], starts[peers]
-    for bounds in (None, (128, capacity)):
+    for bounds in (None, (128, pitch or capacity)):
         actual = module.pack_stream3_shard_directory(
             jnp.asarray(records), payload, jnp.array([capacity], jnp.uint32),
             jnp.array([127], jnp.uint32), local_rank=rank, world_size=world,

@@ -26,6 +26,31 @@ def test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve():
     assert plan(8, (1 << 24) + 1).bank_capacity == 65536
 
 
+def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
+    options = dict(rank_count=8, move_count=30, state_width=160, reuse_frontier=True)
+
+    def plan(beam=1 << 20, **kwargs):
+        return plan_permutation_search_geometry(beam_width=beam, **options, **kwargs)
+
+    auto = plan()
+    assert auto == plan(shard_count=16, parents_per_slot=448)
+    assert (auto.bank_capacity, auto.resident_reserve, auto.receive_capacity) == (131072, 8192, 94080)
+    assert auto.max_live_candidates == 13440 and auto.candidate_capacity == 16384
+    assert auto.bank_capacity - auto.resident_reserve - auto.max_live_candidates - auto.receive_capacity == 15360
+    pinned = plan(shard_count=32)
+    assert pinned == plan(parents_per_slot=256)
+    assert pinned.bank_capacity == pinned.resident_reserve + pinned.max_live_candidates + pinned.receive_capacity
+    assert auto.known_device_bytes_per_rank <= pinned.known_device_bytes_per_rank
+
+    # A partly filled second directory tile can make the deeper layout
+    # more expensive. Only the smaller 31-shard profile fits this budget.
+    small = plan(1_000_000, shard_count=31)
+    assert plan(1_000_000) == plan(1_000_000, shard_count=16, parents_per_slot=448)
+    budget = small.estimated_device_peak_bytes_per_rank
+    limited = plan(1_000_000, hbm_budget_bytes=budget)
+    assert limited.shard_count == 31 and limited.estimated_device_peak_bytes_per_rank == budget
+
+
 @pytest.mark.parametrize('solution_mode,raw_capacity', [(None, 128), ('first', 1024)])
 def test_public_single_rank_uses_donor_s5_period(monkeypatch, solution_mode, raw_capacity):
     from tpu_beam_search import beam_permutation_search

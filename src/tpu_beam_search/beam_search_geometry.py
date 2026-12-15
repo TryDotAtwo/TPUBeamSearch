@@ -300,6 +300,12 @@ def plan_permutation_search_geometry(
             return False
         return True
 
+    def work(count, capacity, parents, reserve):
+        return _large_geometry_cost(
+            ranks=rank_count, beam=beam_width, frontier=frontier_capacity,
+            moves=move_count, shards=count, bank=capacity, parents=parents,
+            resident=reserve)
+
     for shards in shard_options:
         resident = (frontier_capacity + shards - 1) // shards
         max_bank = _record_bank_limit(rank_count, shards)
@@ -318,17 +324,40 @@ def plan_permutation_search_geometry(
         bank = next_power_of_two(resident + wave_per_parent * parents)
         if (shards == shard_options[0] and (shard_count is not None or bank <= 65536)
                 and phase_fits(shards, bank)):
-            # Preserve the established small-bank layout and manual profiles.
             best = shards, resident, parents, bank
+            # For paged Cube555, two directory tiles can leave less than
+            # one lane tile free after reserving an unpruned eight-rank wave.
+            # Compare one directory tile at the same ring size before
+            # accepting that small-bank shortcut. Keep manual axes intact.
+            if (reuse_frontier and rank_count == 8 and not maximum_requested
+                    and shard_count is None and parents_per_slot is None
+                    and 128 < rank_count * shards <= 256
+                    and bank - resident - wave_per_parent * parents < 128):
+                compact = 128 // rank_count
+                rows = _ceil_div(frontier_capacity, compact)
+                needed = rows + wave_per_parent * parents
+                deeper = next_power_of_two(needed)
+                # The compact directory is already power-of-two. Require
+                # its lane work to fit even without a slow-route penalty.
+                if (needed + 128 <= deeper <= _record_bank_limit(rank_count, compact)
+                        and phase_fits(compact, deeper)
+                        and work(compact, deeper, parents, rows)[1]
+                        <= work(shards, bank, parents, resident)[1]):
+                    # The measured R8/S16 family trades more padded lanes
+                    # for fewer synchronized windows. Only widen in this
+                    # bank tier and keep a full tile of unreserved space.
+                    if (parents == 256 and deeper == 131072 and target_parents == 448
+                            and rings_per_consume in (None, 16) and final_chunk_width in (None, 4096)
+                            and rows + wave_per_parent * target_parents + 128 <= deeper):
+                        parents = target_parents
+                    best = compact, rows, parents, deeper
             break
         largest = min(target_parents, (physical_limit - resident) // wave_per_parent)
         for parents in range(minimum_parents, largest + 1, alignment):
             bank = next_power_of_two(resident + wave_per_parent * parents)
             if not phase_fits(shards, bank):
                 continue
-            cost = _large_geometry_cost(
-                ranks=rank_count, beam=beam_width, frontier=frontier_capacity, moves=move_count,
-                shards=shards, bank=bank, parents=parents, resident=resident)
+            cost = work(shards, bank, parents, resident)
             if best_cost is None or cost < best_cost:
                 best = shards, resident, parents, bank
                 best_cost = cost
