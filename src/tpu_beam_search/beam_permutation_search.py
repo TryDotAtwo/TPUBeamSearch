@@ -44,6 +44,34 @@ def _collected_solution_order(solution):
             hit.parent.route_packed, lo0 | (lo1 << 32), hi0 | (hi1 << 32), hit.suffix_id)
 
 
+def _select_first_hit(result, neighborhood):
+    """Apply the native single-winner order, distinct from bucket collection."""
+    solved = result.solved
+    if result.status != 'stop':
+        # Keep diagnostic counts and the device arena on fatal/overflow, but
+        # never publish a path from the rejected attempt.
+        return result._replace(solved=solved._replace(hits=()))
+    if not solved.hits:
+        raise ValueError('first-solution stop without a solved record')
+
+    def order(hit):
+        # This entry supports immediate and K1 hits. A K2 suffix needs a
+        # separate table and must not silently receive a zero-length score.
+        if hit.suffix_id != 0:
+            raise ValueError('a nonempty suffix ID requires the K2 suffix table')
+        total = hit.depth
+        if neighborhood is not None:
+            try:
+                total += len(neighborhood.suffix_by_hash[hit.solution_hash])
+            except KeyError as exc:
+                raise ValueError('solved touch hash is absent from the K1 neighborhood') from exc
+        return (total, hit.parent.parent_idx, hit.parent.route_packed,
+                hit.solution_hash[::-1], hit.suffix_id, hit.rank)
+
+    winner = min(solved.hits, key=order)
+    return result._replace(solved=solved._replace(hits=(winner,)))
+
+
 class _BoundedSolutionCollection:
     """Host policy for one search. Hits from an uncommitted depth are staged."""
 
@@ -105,6 +133,7 @@ class PermutationSearchSession:
     _max_steps: int
     geometry: PermutationSearchGeometry
     _collect_limits: tuple[int, int] | None = None
+    _first: bool = False
 
     def search(self, start, *, history_directory=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
         """Return the ordinary search result and byte-verified logical paths.
@@ -140,7 +169,9 @@ class PermutationSearchSession:
                 move_count=self._generators.shape[0], replay=replay)
         result = self._session._search_from_root(
             start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
-            solution_collection=collection)
+            solution_collection=collection, stop_on_depth_hit=self._first and self.geometry.rank_count > 1)
+        if self._first:
+            result = _select_first_hit(result, self._session.k1_neighborhood)
         return result, (replay(result) if collection is None or result.status == 'already_at_goal'
                         else collection.solutions)
 
@@ -170,7 +201,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     The K1 entry limit bounds the full inverse move tree. Sparse S2 is
     available with direct goal checks.
     Explicit ``solution_mode='first'`` or ``'collect'`` takes precedence over
-    ``stop_on_found``. Collect stops before publication when the number of
+    ``stop_on_found``. First returns one replayed path. Multiple ranks drain
+    the first successful depth and choose by total length, parent, route,
+    Hash128, suffix and rank. A single rank keeps its ring-level stop.
+    Collect stops before publication when the number of
     unique replayed paths reaches ``max_collected_solutions`` or the search
     has processed ``collect_extra_depths`` forward depths after its first hit.
     ``solved_capacity`` separately bounds the raw hits on each rank. In
@@ -229,8 +263,11 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     if type(max_collected_solutions) is not int or not 1 <= max_collected_solutions <= 1_000_000:
         raise ValueError('max_collected_solutions must be in [1, 1000000]')
     collect = solution_mode == 'collect'
+    first = solution_mode == 'first'
     if solution_mode is not None:
-        stop_on_found = solution_mode == 'first'
+        # CUDA's multirank dispatcher checks the global stop after draining
+        # the depth. Legacy callers still use their own ring-level policy.
+        stop_on_found = first and mesh.size == 1
     if solved_capacity is None:
         solved_capacity = 1024 if solution_mode is not None else 128
     if (type(solved_capacity) is not int or not 128 <= solved_capacity < 1 << 31
@@ -360,4 +397,4 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         touch_bfs_max_entries=touch_bfs_max_entries, sparse_s2=sparse_s2, frontier_codec=codec)
     generators.flags.writeable = goal.flags.writeable = False
     collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
-    return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits)
+    return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits, first)

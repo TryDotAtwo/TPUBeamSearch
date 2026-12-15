@@ -78,7 +78,7 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
                 with jax.named_scope('s4_single_native_32k'):
                     rows, sizes = sort_s4_batch(
                         words[None], clean_count[None], dirty_count[None],
-                        cutoff, eight_rank_routes=True)
+                        cutoff, eight_rank_routes=True, ordinal_sort=True)
                     return rows[0], sizes[0]
             # A dynamic slice would clamp the start of a partial tail.
             dirty_indices = clean_count.astype(jnp.int32) + jnp.arange(dirty_width)

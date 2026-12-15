@@ -169,7 +169,8 @@ def _prepare_single_resident_s4(a, b, shard, slot, clean, count, threshold, *, b
                     with jax.named_scope('s4_single_native_16k'):
                         ordered, sizes = sort_s4_batch(
                             words[None], clean[None], dirty, threshold,
-                            eight_rank_routes=capacity == 131072)
+                            eight_rank_routes=capacity == 131072,
+                            ordinal_sort=capacity == 131072)
                         histogram = compact_score_histogram(ordered[0], sizes[0, :, 0], bins=bins)
                         return ordered[0], histogram, sizes[0]
 

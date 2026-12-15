@@ -67,6 +67,8 @@ def test_full_arena_retires_shrinking_pages_before_fanout_and_appends_partial_ti
     assert not bool(schedule.error)
     np.testing.assert_array_equal(schedule.retiring, [1, 2, 0])
     np.testing.assert_array_equal(schedule.counts, [40, 50, 180])
+    ordered = np.lexsort((targets[:local_count], np.array([2, 0, 1])[parents // 128]))
+    np.testing.assert_array_equal(schedule.lane_moves, (parents % 128 + 128 * moves[:local_count])[ordered])
 
     remote_parents = rng.integers(capacity, size=capacity - local_count, dtype=np.int32)
     remote_packed = jax.jit(materialize_paged_rows)(arena, remote_parents, moves[local_count:], generators)
@@ -159,6 +161,17 @@ def test_root_padding_zero_edges_and_duplicate_append_leave_old_bytes_intact(mon
     np.testing.assert_array_equal(received.locator, arena.locator)
     jax.effects_barrier()
     assert spans_seen == [512, 512]
+
+    # During exchange the old parent pages and their locator are live.
+    # A target can reuse an old index, but a repeated target must still
+    # abort before another round, even if the actual write is deferred.
+    check = jax.jit(lambda selected: append_paged_balance(
+        arena, incoming, selected, 129, 1, defer_write=jnp.bool_(True)))
+    for selected, rejected in ((targets.at[0].set(0), False), (targets.at[128].set(1), True)):
+        staged, error = check(selected)
+        assert bool(error) == rejected
+        np.testing.assert_array_equal(staged.arena, arena.arena)
+        np.testing.assert_array_equal(staged.locator, arena.locator)
 
 
 def test_counted_balance_materialization_matches_dense_with_reordered_pages_and_zero_tail():

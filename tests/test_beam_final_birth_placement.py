@@ -64,6 +64,58 @@ def test_birth_quota_precedes_low_numbered_targets_with_asymmetric_quotas():
     ])
 
 
+def test_paged_routing_short_prefix_and_one_owner_overflow(monkeypatch):
+    from types import SimpleNamespace
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from tpu_beam_search import beam_final_depth
+    from tpu_beam_search.beam_frontier_scheduler import candidate_round_state_specs
+
+    devices = jax.devices('cpu')[:8]
+    if len(devices) != 8:
+        pytest.skip('requires eight CPU devices to exercise the rank collective')
+    mesh = Mesh(np.asarray(devices), ('core',))
+    observed = []
+    prepare = beam_final_depth.pallas_final_delivery_plan
+
+    def observe(rows, *args, **kwargs):
+        if not kwargs['reuse_packed']:
+            width = rows.shape[1]
+            jax.debug.callback(lambda r: observed.append((int(r), width)),
+                               jax.lax.axis_index('core'))
+        return prepare(rows, *args, **kwargs)
+
+    monkeypatch.setattr(beam_final_depth, 'pallas_final_delivery_plan', observe)
+    width = 512
+    final = beam_final_depth.make_sharded_final_depth_call(
+        mesh, SimpleNamespace(freeze_final_resident=object()),
+        state_specs=candidate_round_state_specs(), state_len=150, move_count=30,
+        max_beam_count=width, final_birth_placement=True, paged_capacity=128, interpret=True)
+    for count, routed_width in ((128, 128), (129, width)):
+        # Only owner 7 crosses the short boundary. The two score phases
+        # share births and inactive request lanes contain poisoned words.
+        packed = np.full((8, 6, width), 0xa5a5a5a5, np.uint32)
+        packed[:, 5] = 0
+        lane = np.arange(count, dtype=np.uint32)
+        packed[7, :, :count] = [lane + 7, lane + 9, ((lane % 3) << 16) | (7 << 8) | (lane % 30),
+                                lane, lane * 0, lane * 0 + 1]
+        keep = np.zeros((2, 128), np.uint32)
+        keep[0, 0] = count
+        counts = np.zeros_like(keep)
+        counts[:, 7] = (39, count - 39)
+        error = np.zeros((8, 1, 128), np.uint32)
+        routed, targets = final.paged_routing(packed, keep, error, counts)
+        private = jax.device_put(packed.copy(), NamedSharding(mesh, P('core', None, None)))
+        full, full_targets = final.owned_paged_routing(private, keep, error, counts)
+        np.testing.assert_array_equal(routed[4], 0)
+        np.testing.assert_array_equal(routed[0].words, full[0].words[:, :4])
+        np.testing.assert_array_equal(routed[0].ordinals, full[0].ordinals)
+        np.testing.assert_array_equal(routed[0].ordinals[7, 0, count:], width)
+        jax.tree.map(np.testing.assert_array_equal, (routed[1:], targets), (full[1:], full_targets))
+        jax.effects_barrier()
+        assert sorted(observed) == [(r, routed_width) for r in range(8)]
+        observed.clear()
+
+
 @pytest.mark.parametrize("joint_history", [False, True])
 def test_four_cpu_ranks_prepare_donor_placement_and_reject_invalid_birth(joint_history):
     from types import SimpleNamespace

@@ -56,19 +56,27 @@ def test_s4_clean_filter_uses_ordered_tiles_and_returns_exact_records_and_neutra
     assert executions == [(1, 8, width)]
 
 
-def test_native_single_sort_deduplicates_across_unaligned_clean_prefix(monkeypatch):
+@pytest.mark.parametrize('case', ['ordinal', 'hash-inversion', 'wide-parent'])
+def test_native_single_sort_deduplicates_across_unaligned_clean_prefix(monkeypatch, case):
     from tpu_beam_search import beam_s4_commit as s4
+    from tpu_beam_search import beam_s4_merge as merge
 
     width, clean, dirty, limit = 32768, 16900, 8205, 12
     total = clean + dirty
     words = np.zeros((8, width), np.uint32)
     lanes = np.arange(total, dtype=np.uint32)
-    # Repeated high halves, duplicates within the tail and across the seam.
+    # Duplicates within the tail and across the seam. In the collision
+    # case, the score order of some groups inverts the full hash order.
     hashes = np.where(lanes < clean, lanes, 15000 + lanes % 5000)
-    words[3, :total], words[0, :total] = hashes // 4, hashes % 4
+    words[3, :total] = hashes // 4
+    if case != 'hash-inversion':
+        words[2, :total] = (hashes % 4) << 30
+    words[0, :total] = hashes % 4
     words[4, :total] = 131071 - lanes
     words[6, :total] = lanes % 17
     words[7, :total] = ((lanes % 8) << 16) | (7 << 8) | (lanes % 30)
+    if case == 'wide-parent':
+        words[5, 1] = 1
     words[6, total:] = 0  # Unwritten tail must not enter the sort.
 
     live = np.flatnonzero(words[6, :total] <= limit)
@@ -77,24 +85,42 @@ def test_native_single_sort_deduplicates_across_unaligned_clean_prefix(monkeypat
     expected = np.zeros_like(words)
     expected[6] = np.uint32(0xffffffff)
     expected[:, :len(winners)] = words[:, winners]
-    native = s4.sort_s4_batch
+    native = merge._sort_s4_ordinals
     observed = []
 
-    def observe(rows, clean_counts, dirty_counts, threshold, **kwargs):
-        observed.append((rows.shape, int(dirty_counts[0])))
-        return native(rows, clean_counts, dirty_counts, threshold, **kwargs)
+    def observe(rows, live):
+        result, fallback = native(rows, live)
+        observed.append((rows.shape, bool(fallback)))
+        return result, fallback
 
-    monkeypatch.setattr(s4, 'sort_s4_batch', observe)
+    monkeypatch.setattr(merge, '_sort_s4_ordinals', observe)
     prepare = s4.make_s4_record_preparer(
         bins=32, compact_histograms=True, interpret=False, native_merge_32k=True)
     with jax.disable_jit():
         actual, histogram, count = prepare(
             jnp.asarray(words), jnp.asarray([total], jnp.uint32), jnp.uint32(clean),
             jnp.asarray([limit], jnp.uint32), dirty_width=16384)
-    assert observed == [((1, 8, 32768), dirty)]
+    assert observed == [((8, 32768), case != 'ordinal')]
     assert int(count[0, 0]) == int(histogram[0, width]) == len(winners)
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(histogram[0, :width], np.sort(expected[6]))
+
+
+def test_single_16k_ordinal_sort_keeps_last_lane_and_excludes_padding():
+    from tpu_beam_search.beam_s4_merge import sort_s4_batch
+
+    width = 16384
+    words = np.zeros((1, 8, width), np.uint32)
+    words[:, 6] = 42
+    words[0, 6, [2, 5, -1]] = [1, 2, 1]
+    words[0, 3, [2, 5, -1]] = [7, 1, 7]
+    words[0, 4, [2, 5, -1]] = [131071, 6, 5]
+    records, counts = sort_s4_batch(jnp.asarray(words), jnp.array([0], jnp.uint32),
+        jnp.array([width], jnp.uint32), jnp.array([2], jnp.uint32),
+        eight_rank_routes=True, ordinal_sort=True)
+    assert int(counts[0, 0, 0]) == 2
+    np.testing.assert_array_equal(records[0, :, :2], words[0][:, [5, -1]])
+    assert np.all(np.asarray(records[0, 6, 2:]) == 0xffffffff)
 
 
 def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram():

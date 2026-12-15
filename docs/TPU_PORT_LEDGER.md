@@ -12077,3 +12077,110 @@ Evidence is under `.tmp/v5e8-speed-20261215/packed-window/results/` in
 `tpubeamsearch/packed-window-20261215/small-reports.tar.gz` in the
 project's results bucket. The local S4 filtering experiment is excluded
 from both measurements and the public implementation.
+
+
+## 2026-12-15 — Eight-rank speed, pressure and trained comparison
+
+The ordinary runs below use the public permutation session, a single
+packed 96-byte frontier, birth placement, surplus-only state balancing
+and a completed host history. The private run folders are below
+`.tmp/v5e8-speed-20261215/`. Each speed row refers to a particular
+source bundle and its `beam_cube555_scale_physical_gate.json`. Results
+across rows do not automatically carry over to a combined build.
+
+### Paired K1M inputs and the critical path
+
+All speed rows used 8 v5e, K=1,048,576, 16 shards per rank, 131,072
+entries per physical sibling, final chunks of 4,096 and a peer wave of
+four. The start used 20 moves at seed 20261122. Compare ordinary depths
+6–8 after the accepted depth-5 frontier. Each layer expands 31,457,280
+logical children. Reference inputs and sampled cross-rank replay are
+checked outside the timed interval. The separate ninth layer measures
+phases or captures a trace. It never contributes to a median.
+
+| Run and variant | Parents | Depth 6 / 7 / 8 (ms) | Median (ms) | First depth / observed backend compile (s) |
+| --- | ---: | --- | ---: | ---: |
+| overlap-final, scale | 448 | 679.28 / 627.88 / 610.52 | 627.88 | 488.26 / 320.22 |
+| overlap-final, extra S4 filtering | 448 | 684.65 / 627.37 / 620.43 | 627.37 | 362.71 / 198.61 |
+| trace-p448, control | 448 | 683.86 / 630.63 / 614.86 | 630.63 | 487.50 / 315.84 |
+| trace-p448, p512 | 512 | 592.66 / 546.86 / 523.98 | 546.86 | 365.27 / 198.93 |
+| s4-ordinal, single 32K sibling | 448 | 608.51 / 546.62 / 535.95 | 546.62 | 496.85 / 319.12 |
+| wave-scatter, issue outgoing data before incoming counts | 448 | 677.34 / 625.52 / 609.11 | 625.52 | 496.61 / 325.90 |
+
+Each paired variant passed the recorded comparisons. The additional
+S4 filter lost on two of three layers and stays out of the engine.
+The exchange change was smaller than the variation between the two
+P448 controls. It preserves separate receive counts, bounded spans,
+semaphores and completion waits. The single-sibling sort packs a
+34-bit prefix of Hash128, score, parent, route and source ordinal into
+three unsigned 32-bit keys. It gathers the full eight-word records,
+verifies monotonicity of the complete hash and uses the previous exact
+sort on inversion or unsupported fields. The 32K change cut the phase
+timed S1–S5 interval from 415.06 to 349.12 ms at depth 9. The selector
+and routing boundary was 75.26 and 75.27 ms respectively.
+
+`trace-p448/critical.json` covers 19 windows and 293 ICI exchanges on
+each rank. Rank 0 recorded 123.633 ms producer and 276.515 ms consumer,
+400.147 ms combined with rounding. No same-chip overlap was observed.
+The S3 exchange interval there was 12.690 ms including waits. At the
+third rendezvous, summing the earliest-to-latest arrival differences
+over rings gave 131.461 ms, with 1.871 ms from the last arrival to
+completion. Within that spread, the last rank spent 107.064 ms in S4
+including 74.983 ms in its 32K sort. Those nested intervals are already
+part of the critical path. The trace-instrumented 44.5 s layer includes
+the profiler and is excluded from ordinary timing.
+
+P512 produced 256 rings in 16 windows with 16,384 candidate lanes per
+source. Its nominal reserve used 8,192 resident, 15,360 local and 107,520
+incoming slots per shard. The runtime still checks skew before writes.
+Depth 9 took 378.10 ms in S1–S5 and 30.24 ms in selection and routing.
+P448 and P512 had identical request tables on this layer. The full
+schedule had 918,136 remote requests in six epochs, 14,690,176 logical
+bytes and 14,739,456 tile-rounded bytes. The surplus schedule covered
+42,958 children and 39,480 remote requests in three epochs, 631,680
+logical and 645,120 tile-rounded bytes. These are request payload sizes.
+The timing difference cannot be attributed to fewer final requests.
+Hardware ICI traffic and MXU idle counters remain unmeasured.
+
+### Exact pressure and quality
+
+`r8-pressure-wide/pressure-result/owned-pressure.json` passed on all
+eight chips. Four ranks were empty. After an exact cross-bank threshold
+of 2, round 18 rejected 384 incoming records at limit 383. The accepted
+sibling counts remained 2 and 1. Retry with 383 completed 18 rings,
+including the second consumer window. The published parents were
+(source 1, owner 2, destination 0, parent 2053) and (3, 2, 4, 2053).
+The test is in `benchmarks/beam_owned_pressure_physical_gate.py`.
+
+The [profile matrix](TPU_SUPPORTED_PROFILES.md) separates raw-key,
+fixed-key and solution quality evidence. The trained CUDA comparison
+uses the native two-T4 result from private kernel 152337795 v1 and
+`wave-scatter/small-reports/quality/tpu-panel-report.json` from two
+v5e ranks. All 24 paths passed CPU replay, with 12/12 matched lengths
+and 8/12 identical paths. The model difference is visible already at
+the embedding table in the separate CPU diagnostic.
+
+On the previously matched frozen full layer recorded on 12 December,
+51.77583075328 useful TFLOP per input divided by host-ready time gives
+14.77 TFLOP/s on 2 T4 (11.36% of nominal FP16 peak) and 72.86 TFLOP/s
+on 4 v5e (9.25% of nominal BF16 peak). The isolated score-key endpoint
+gave 13.94% and 45.71%. These count logical Dense work only.
+
+### Working width
+
+`r8-pressure-wide/results/scale` ran K=236,978,176 with S32, B1,048,576,
+P256, 16-ring windows and file-backed history. The seventh layer had
+29,622,272 parents on each chip and published all K in 253.144344 s
+without compilation. The sample replay was exact and all 32 slots
+were free. Allocator peak was 9,576,722,944 B on the busiest rank.
+Setup took 13.963 s. The first depth took 557.961 s including 369.087 s
+of backend compilation. The previous S64/B524288 run took 385.514 s
+at this width on an earlier build. The difference includes code changes.
+
+The measured seven-layer prefix took 900.643 s. Adding setup and 104
+full-layer estimates gives 27,241.617 s, about 7 h 34 min over 111 depths.
+At five retained bytes per record the projected payload is
+125,652,221,145 B plus filesystem overhead. This is a GCP estimate for
+a fixed horizon and requires sufficient storage. The Kaggle notebook's
+short replay does not test that amount of history.
+

@@ -229,8 +229,7 @@ def prepare_paged_local_schedule(frontier, old_count, parents, moves, targets, c
     valid = (in_range & (old_slots >= 0) & (old_slots < capacity) & (page_ordinals < old_pages))
     keep = live & valid & ~bad_counts
     target_index = jnp.where(keep, targets.astype(jnp.int32), capacity)
-    marks = jnp.zeros((capacity,), jnp.int32).at[target_index].add(1, mode='drop')
-    error = bad_counts | jnp.any(live & ~valid) | jnp.any(marks > 1)
+    error = bad_counts | jnp.any(live & ~valid)
 
     used_pages = jnp.where(keep, parent_pages, pages)
     child_counts = jnp.zeros((pages,), jnp.int32).at[used_pages].add(1, mode='drop')
@@ -250,12 +249,27 @@ def prepare_paged_local_schedule(frontier, old_count, parents, moves, targets, c
     retire_ord = jnp.empty((pages,), jnp.int32).at[retiring].set(ids)
     keys = jnp.where(keep, jnp.take(retire_ord, parent_pages, mode='clip'), pages)
     lane_moves = old_slots % page_size + moves.astype(jnp.int32) * page_size
-    _, target_order, descriptors = lax.sort((keys, target_index, lane_moves), num_keys=2,
-                                            is_stable=False)
+    # A page ordinal and logical destination fit in one unsigned sort key
+    # on the 8-chip K1M profile. Reserve the last ordinal for padding, and
+    # retain both keys at widths where a 32-bit key could wrap.
+    target_bits = (capacity - 1).bit_length()
+    if pages << target_bits < (1 << 32):
+        packed = ((keys.astype(jnp.uint32) << target_bits)
+                  | jnp.where(keep, target_index, 0).astype(jnp.uint32))
+        ordered, descriptors = lax.sort_key_val(packed, lane_moves, is_stable=False)
+        target_order = jnp.where(ordered < jnp.uint32(pages << target_bits),
+                                 (ordered & jnp.uint32((1 << target_bits) - 1)).astype(jnp.int32),
+                                 capacity)
+    else:
+        _, target_order, descriptors = lax.sort((keys, target_index, lane_moves), num_keys=2,
+                                                is_stable=False)
     emitted = jnp.arange(parents.size, dtype=jnp.int32)
     output_page = jnp.take(allocation, emitted // page_size, mode='clip')
     output_slot = output_page * page_size + emitted % page_size
     locator = jnp.full((capacity,), -1, jnp.int32).at[target_order].set(output_slot, mode='drop')
+    # Each live request must occupy a distinct destination. A collision
+    # leaves fewer marked slots regardless of which scatter writer wins.
+    error |= jnp.sum(locator >= 0, dtype=jnp.int32) != count
     return PagedLocalSchedule(allocation, retiring, starts, counts, descriptors, locator,
                               old_pages, count, error)
 
@@ -325,10 +339,14 @@ def materialize_paged_locals(frontier, schedule, generators, *, packed_move_plan
                          jnp.where(schedule.error, frontier.page_ids, schedule.page_ids))
 
 
-def append_paged_balance(frontier, packed_rows, targets, count, offset, *, target_count=None):
+def append_paged_balance(frontier, packed_rows, targets, count, offset, *, target_count=None,
+                         defer_write=None):
     """Append an incoming checked 96-byte chunk into the receiver's free pages.
 
-    The receiver must have retired all old pages. An open partial output
+    With defer_write true, the caller has checked occupied targets in the
+    new history. Check this chunk's bounds and duplicates now, leaving
+    the old arena and locator intact until the deferred append.
+    An immediate receiver must have retired all old pages. An open output
     page is read and updated as one tile, keeping previously emitted lanes.
     Returned ``error`` is rank-local and must participate in global commit.
     """
@@ -345,7 +363,10 @@ def append_paged_balance(frontier, packed_rows, targets, count, offset, *, targe
     indices = jnp.arange(width, dtype=jnp.int32)
     live = indices < count
     existing = jnp.take(frontier.locator, targets, mode='clip')
-    valid = (targets >= 0) & (targets < limit) & (existing < 0)
+    available = existing < 0
+    if defer_write is not None:
+        available |= defer_write
+    valid = (targets >= 0) & (targets < limit) & available
     target_index = jnp.where(live & valid, targets.astype(jnp.int32), capacity)
 
     # All lanes beyond count are the same out-of-range sentinel. Sorting
@@ -372,7 +393,8 @@ def append_paged_balance(frontier, packed_rows, targets, count, offset, *, targe
 
     rows = _bytes_to_words(packed_rows)
     lanes = jnp.arange(page_size, dtype=jnp.int32)
-    need = jnp.where(error, 0, count)
+    skip = error if defer_write is None else error | defer_write
+    need = jnp.where(skip, 0, count)
 
     def step(state):
         arena, consumed = state
@@ -395,5 +417,5 @@ def append_paged_balance(frontier, packed_rows, targets, count, offset, *, targe
     physical = offset + indices
     slots = (jnp.take(frontier.page_ids, physical // page_size, mode='clip') * page_size
              + physical % page_size)
-    locator = frontier.locator.at[jnp.where(error, capacity, target_index)].set(slots, mode='drop')
+    locator = frontier.locator.at[jnp.where(skip, capacity, target_index)].set(slots, mode='drop')
     return PagedFrontier(arena, locator, frontier.page_ids), error

@@ -2,9 +2,9 @@
 
 Pallas/JAX port and TPU validation of the MultiGPUBeamSearch pipeline.
 
-The implementation is developed here first. Kaggle launchers clone an exact
-Git commit; published run reports preserve source pins. New result JSON should
-also include the SHA explicitly (some historical artifacts do not).
+The Kaggle notebook loads a packaged source tree and a pinned model loader.
+The [profile matrix](docs/TPU_SUPPORTED_PROFILES.md) records which search
+modes have been exercised on CPU, TPU or matched CUDA and TPU inputs.
 
 ## Verified scope
 
@@ -12,8 +12,8 @@ also include the SHA explicitly (some historical artifacts do not).
 | --- | --- |
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
-| Trained short searches | Cube555 rows 36/37/40 returned replay-valid paths of length 2/3/4 on the archived TPU builds and on a real two-T4 LibTorch/NCCL native run. This is a three-case panel, not broad solve-rate evidence. |
-| Participant speed comparison | Eight v5e chips, K=1,048,576, one 96-byte frontier. The S16/P448 run took 0.688 s per ready layer (median) against 0.804 s before S3 packing and ring tuning. The archived participant took 0.858 s on the same three inputs with different selection and history rules. The ratio is 1.247×. The 2× target is 0.429 s. The older 2.30× result used four chips and wide160. |
+| Trained short searches | Two T4 and two TPU ranks each solved all 12 inputs on the [fixed quality panel](benchmarks/beam_cube555_trained_quality_panel.py). All 24 paths replayed, 12 lengths matched and 8 move sequences matched. Three inputs are original rows and nine use fixed prefixes. |
+| Participant speed comparison | Eight v5e chips, K=1,048,576, one 96-byte frontier. The 32K ordinal sort measured 0.5466 s per ready layer at S16/P448. The archived participant took 0.8584 s on the same three inputs with different selection and history rules. The ratio is 1.57×. The 2× target is 0.4292 s. The older 2.30× result used four chips and wide160. |
 | Precompiled notebook | The current frozen K100M eight-v5e kit passed AOT export/load and fresh archive-only replay on Google Cloud: 72/72 cache hits, no new compilation, replay-valid row40 in 33.9 s (67.1 s process). Separately, the earlier S64 notebook completed on all eight actual Kaggle TPU chips: 77/77 cache hits, no misses, replay-valid row40 in 68.5 s (92.9 s fresh process). Both are shallow searches at static K100M profiles; saturated K100M speed and interchangeability of their caches are unverified. |
 
 The current priority is ordinary full-layer speed and notebook delivery. The
@@ -57,7 +57,7 @@ result, solutions = session.search(start)
 ```
 
 At this width the automatic plan chooses 16 shards of 131,072 entries,
-448 parents per ring, 16 rings per window and chunks of 4,096. The
+512 parents per ring, 16 rings per window and chunks of 4,096. The
 [measurement](docs/TPU_PORT_LEDGER.md) pinned these dimensions and timed
 three full layers. The 111-step budget is an example. To reproduce an
 older placement, pin both `shard_count` and `parents_per_slot`. Changing
@@ -100,7 +100,12 @@ publication, including its checks, transfer, packing and writes; this is not
 an isolated disk-throughput measurement. Omitting the option uses the RAM
 backend. The directory is a runtime input, separate from compiled geometry.
 
-For donor-style bounded collection, select the mode when preparing a session:
+For one donor-ordered solution pass `solution_mode="first"`. Multi-rank
+search finishes the hit depth before choosing one winner. The ordering
+includes the K1 suffix length, parent index, packed route, hash, suffix ID
+and rank. A fatal error or raw hit overflow suppresses the result.
+
+For donor-style bounded collection, select the mode when preparing a session.
 
 ```python
 session = prepare_permutation_search(
@@ -182,6 +187,13 @@ The documented
 [Kaggle TPU session limit](https://www.kaggle.com/docs/notebooks) is separately
 nine hours. The 521M profile has not run on Kaggle. These measurements
 and their exact scopes are recorded in [the port ledger](docs/TPU_PORT_LEDGER.md).
+
+On the same eight-chip class, the S32/B1048576 run at K=236,978,176
+completed a full layer in 253.144 s with file-backed history. Its six
+ramp layers plus one full measurement and 104 extrapolated layers give
+7 h 34 min for 111 depths including setup. History payload alone would
+reach 125.65 GB. Check available space on the actual host before relying
+on the time budget. The measured run used Google Cloud.
 
 A separate physical check of the current tiled TPU initializer allocated the
 same arena capacity in 0.748 s, including 0.527 s backend compilation, with
@@ -386,17 +398,18 @@ To package current code from a checkout, without depending on old run folders:
 python notebooks/run_cube555_tpu_cache.py --package-source dist/cube555_tpu_beam_q_inputs.zip
 ```
 
-This copies the pinned model loader from the shipped input ZIP and packages
-the current Python sources. It does not carry an old executable cache into
-the changed release. The shipped ZIP remains unchanged unless selected as
-the output explicitly.
+The command includes `notebooks/wide-artgor.tar.gz` and the current Python
+sources. Omitting the path after `--package-source` refreshes the shipped ZIP.
+The `k1m` and `k100m` presets set the geometry explicitly. The default
+`auto` adopts a compatible seed and otherwise uses K=1000.
 
 For precompiled startup on a compatible TPU, use the same launcher to build
 a cache and verify its hits in a fresh process:
 
 ```bash
-python notebooks/run_cube555_tpu_cache.py --source-tar source.tar.gz \
-  --artgor-source /path/to/pinned-loader --dataset /path/to/cube555-data \
+python notebooks/run_cube555_tpu_cache.py \
+  --inputs-zip notebooks/cube555_tpu_beam_q_inputs.zip \
+  --profile k100m --owned-aot --dataset /path/to/cube555-data \
   --output /path/to/verified-cache
 ```
 

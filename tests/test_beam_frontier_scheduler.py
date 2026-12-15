@@ -28,6 +28,57 @@ def _ring(count, *, capacity=128):
     )
 
 
+def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
+    from tpu_beam_search.beam_cube555_frontier_codec import prepare_cube555_frontier_codec
+    from tpu_beam_search.beam_final_paged_arena import create_paged_frontier
+    from tpu_beam_search.beam_frontier_scheduler import make_sharded_frontier_calls
+
+    # Six 24-label orbits plus six centres, with ordinal boundaries crossing
+    # words. Random bytes also exercise invalid ordinals and unused tail bits.
+    identity = np.arange(150, dtype=np.int32)
+    generator = identity.copy()
+    for offsets in [*(range(i, i + 4) for i in range(0, 24, 4)), (24,)]:
+        orbit = (25 * np.arange(6)[:, None] + offsets).reshape(-1)
+        generator[orbit] = np.roll(orbit, 1)
+    codec = prepare_cube555_frontier_codec(generator[None], identity)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    rng = np.random.default_rng(555)
+    rows = rng.integers(0, 256, size=(1024, 96), dtype=np.uint8)
+    frontier = create_paged_frontier(1024, packed=rows)
+    frontier = frontier._replace(locator=jnp.asarray(rng.permutation(1024), jnp.int32))
+    frontier = jax.tree.map(lambda value: value[None], frontier)
+
+    class Capture:
+        candidate_capacity = 16384
+
+        def produce_ring(self, parents, generators, central, zobrist, counts, scores,
+                         bases, payload, **kwargs):
+            ring = _ring(counts[0], capacity=self.candidate_capacity)
+            # Return every S2 input, including the ten-byte padding tail.
+            words = jnp.concatenate([x.ravel().astype(jnp.uint32)
+                                     for x in (parents, scores, counts, bases, payload)])
+            return ring._replace(batch=ring.batch._replace(words=words[None]))
+
+    def produce(enabled):
+        monkeypatch.setenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', str(int(enabled)))
+
+        def score(states, weights):
+            assert states.shape == (896, 150 if enabled else 160)
+            return states[:, :150].reshape((896, 30, 5)).sum(axis=-1, dtype=jnp.uint32)
+
+        calls = make_sharded_frontier_calls(
+            Capture(), mesh, state_specs=None, score_ring=score, parents_per_slot=448,
+            slot_count=1, move_count=30, weights_example=(), rings_per_consume=2,
+            frontier_codec=codec, ring_relative_payload=True)
+        return calls.consumer_block.produce_window(
+            frontier, jnp.uint32([553]), jnp.uint32([0]), jnp.uint32(2),
+            (), jnp.int32(0), jnp.uint8(0), jnp.uint32(0), None, None)
+
+    reference, direct = produce(False), produce(True)
+    for actual, expected in zip(jax.tree.leaves(direct), jax.tree.leaves(reference), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
 def test_sharded_frontier_scheduler_routes_global_counts_into_each_local_producer():
     from jax.sharding import Mesh, PartitionSpec as P
     from tpu_beam_search.beam_candidate_outer_ring import CandidateOuterRingPool
@@ -247,7 +298,8 @@ def test_real_candidate_round_sharded_producer_and_consumer_trace_their_abi():
     assert window_status.shape == (2,)
 
 
-def test_sparse_s2_matches_dense_ring_words_in_external_scorer_window():
+@pytest.mark.parametrize('floating', (False, True), ids=('uint32', 'bf16'))
+def test_sparse_s2_matches_dense_ring_words_in_external_scorer_window(floating):
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from tpu_beam_search.beam_candidate_round import make_candidate_round_call
     from tpu_beam_search.beam_frontier_scheduler import (
@@ -269,11 +321,17 @@ def test_sparse_s2_matches_dense_ring_words_in_external_scorer_window():
         dirty_trigger=1, stop_on_found=True, candidate_capacity=128,
         receive_capacity=0, bank_capacity=256, score_scale=1,
         score_max_q=7.0, interpret=True)
+
+    def score_ring(parents, _):
+        values = (parents[:, :1].astype(jnp.uint32) + jnp.arange(4, dtype=jnp.uint32)) % 7
+        if floating:
+            return jnp.where(parents[:, :1] == 255, jnp.bfloat16(jnp.nan),
+                             values.astype(jnp.bfloat16))
+        return jnp.where(parents[:, :1] == 255, jnp.uint32(8), values)
+
     calls = make_sharded_frontier_calls(
         round_call, mesh, state_specs=candidate_round_state_specs(),
-        score_ring=lambda parents, _: jnp.where(
-            parents[:, :1] == 255, jnp.uint32(8),
-            (parents[:, :1].astype(jnp.uint32) + jnp.arange(4, dtype=jnp.uint32)) % 7),
+        score_ring=score_ring,
         parents_per_slot=32, slot_count=1, move_count=4,
         weights_example=(), rings_per_consume=2, compact_immediate_solutions=True,
         implicit_window_ordinals=True)
@@ -315,6 +373,8 @@ def test_sparse_s2_matches_dense_ring_words_in_external_scorer_window():
 
     sparse = compare(35, 0, 2)
     np.testing.assert_array_equal(sparse.live_count[:, :, 0, 0], ((128, 0), (12, 0)))
+    np.testing.assert_array_equal(sparse.valid_mask[1, 0, 0], np.arange(128) < 12)
+    assert not np.asarray(sparse.valid_mask[:, 1]).any()
     np.testing.assert_array_equal(sparse.batch.found[1, 0, 0, :4], [0, 0, 1, 0])
     assert not np.asarray(sparse.batch.found[:, 1]).any()
 

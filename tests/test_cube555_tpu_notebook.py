@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import tarfile
+import tempfile
+import urllib.request
 
 import pytest
 
@@ -70,8 +72,12 @@ def _legacy_archive(path, profile):
 
 
 def test_notebook_forwards_measured_execution_options_to_public_preparation(monkeypatch, tmp_path):
-    namespace = _configure(monkeypatch, tmp_path, S3_PEER_BATCH_SIZE=4,
-                           PACKED_FRONTIER_MOVES=1, REUSE_FRONTIER=1)
+    other = _configure(monkeypatch, tmp_path / 'other', PROFILE='k100m')
+    assert (other['BEAM'], other['SHARDS'], other['PARENTS_PER_RING']) == (100_000_000, 32, 256)
+    stale = tmp_path / 'old-source.tar.gz'
+    _legacy_archive(stale, dict(other['cache_profile'], source_sha256='old-source'))
+    namespace = _configure(monkeypatch, tmp_path, PROFILE='k1m', CACHE_TAR=stale)
+    assert namespace['cache_seed_state'] == 'profile_mismatch'
     assert namespace['cache_profile']['s3_peer_batch_size'] == 4
     assert namespace['cache_profile']['packed_frontier_moves'] is True
 
@@ -79,6 +85,9 @@ def test_notebook_forwards_measured_execution_options_to_public_preparation(monk
         pass
 
     def prepare(*args, **kwargs):
+        assert kwargs['beam_width'] == 1_048_576
+        assert kwargs['shard_count'] == 16 and kwargs['parents_per_slot'] == 512
+        assert kwargs['rings_per_consume'] == 16 and kwargs['final_chunk_width'] == 4096
         assert kwargs['s3_peer_batch_size'] == 4
         assert kwargs['packed_frontier_moves'] is True
         assert kwargs['reuse_frontier'] is True
@@ -94,6 +103,32 @@ def test_notebook_forwards_measured_execution_options_to_public_preparation(monk
                      NamedSharding=lambda *_: None, P=lambda: None)
     with pytest.raises(Prepared):
         exec(compile(CELLS['cube555-4'], 'notebook-search', 'exec'), namespace)
+
+
+def test_shipped_notebook_zip_loads_current_public_api_before_downloading_model(monkeypatch, tmp_path):
+    # Exercise the actual Kaggle attachment resolution against an unrelated
+    # extracted archive. Stop at the first network request, after loader validation.
+    bundle = NOTEBOOK.with_name(cache_harness.INPUTS_NAME)
+    (tmp_path / 'source.tar.gz').write_bytes(b'unrelated release')
+    namespace = _configure(monkeypatch, tmp_path, INPUT=tmp_path, INPUTS_ZIP=bundle)
+    extraction_dir = ('\\\\?\\' if sys.platform == 'win32' else '') + str(tmp_path)
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: extraction_dir)
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    namespace['sys'] = sys
+
+    class Download(Exception):
+        pass
+
+    def stop(*args):
+        raise Download
+
+    monkeypatch.setattr(urllib.request, 'urlretrieve', stop)
+    with pytest.raises(Download):
+        exec(compile(CELLS['cube555-3'], 'notebook-attachments', 'exec'), namespace)
+    for module in ('beam_permutation_search.py', 'beam_owned_aot.py'):
+        name = Path('src/tpu_beam_search') / module
+        assert (namespace['source'] / name).read_text(encoding='utf-8') == (
+            NOTEBOOK.parents[1] / name).read_text(encoding='utf-8')
 
 
 def test_notebook_legacy_cache_uses_old_defaults_and_rejects_changed_options(monkeypatch, tmp_path):
@@ -216,6 +251,11 @@ def test_notebook_extracts_optional_aot_from_same_archive_and_preserves_legacy_o
     optout = _configure(monkeypatch, tmp_path / 'optout', CACHE_TAR=archive_path, OWNED_AOT=0)
     assert optout['cache_seed_state'] == 'profile_mismatch'
     assert optout['OWNED_AOT'] is False
+    with monkeypatch.context() as different_python:
+        different_python.setattr(sys, 'version_info', (3, 99, 0))
+        fallback = _configure(different_python, tmp_path / 'python', CACHE_TAR=archive_path)
+    assert fallback['cache_seed_state'] == 'profile_mismatch'
+    assert not fallback['OWNED_AOT'] and not fallback['expected_cache_keys']
 
 
 @pytest.mark.parametrize(('strict', 'miss_kind', 'error'), [
@@ -333,6 +373,11 @@ def test_cache_harness_seeds_actual_backend_programs_after_owned_aot_export(monk
     def execute(script, notebook, work, env, **kwargs):
         calls.append((work.name, env, kwargs))
         assert env['TPUBS_OWNED_AOT'] == '1'
+        assert env['TPUBS_PROFILE'] == 'k100m'
+        assert env['JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS'] == '0'
+        assert Path(env['TPUBS_INPUTS_ZIP']) == NOTEBOOK.with_name(cache_harness.INPUTS_NAME)
+        assert not env['TPUBS_SOURCE_TAR'] and not env['TPUBS_ARTGOR_SOURCE']
+        assert Path(env['TPUBS_DATASET']) == work.parent / 'aot-export/payload'
         if work.name == 'aot-export':
             assert kwargs['owned_aot_write'] is True
             assert kwargs['existing_cache'] == cache_dir
@@ -347,21 +392,22 @@ def test_cache_harness_seeds_actual_backend_programs_after_owned_aot_export(monk
         return warm, 3
 
     monkeypatch.setattr(cache_harness, 'execute_phase', execute)
-    args = SimpleNamespace(output=tmp_path / 'output', notebook=NOTEBOOK,
-                           source_tar=tmp_path / 'source.tar.gz', artgor_source=tmp_path,
-                           dataset=tmp_path, existing_cache=cache_dir, owned_aot=True)
+    output = tmp_path / 'output'
+    monkeypatch.setattr(sys, 'argv', [
+        'run_cube555_tpu_cache.py', '--inputs-zip', str(NOTEBOOK.with_name(cache_harness.INPUTS_NAME)),
+        '--profile', 'k100m', '--owned-aot', '--output', str(output), '--existing-cache', str(cache_dir)])
     if warm_status != 'loaded':
         with pytest.raises(ValueError, match='Owned consumer AOT was not loaded'):
-            cache_harness.build_and_verify(args)
-        assert not (args.output / 'cache-verification.json').exists()
+            cache_harness.main()
+        assert not (output / 'cache-verification.json').exists()
     else:
-        cache_harness.build_and_verify(args)
-        receipt = json.loads((args.output / 'cache-verification.json').read_text())
+        cache_harness.main()
+        receipt = json.loads((output / 'cache-verification.json').read_text())
         assert receipt['required_keys'] == 1
         assert receipt['owned_aot'] == {'enabled': True, 'warm_status': 'loaded'}
         assert [stage['mode'] for stage in receipt['seed_stages']] == [
             'owned_aot_export', 'backend_seed_with_owned_aot']
-        with tarfile.open(args.output / cache_harness.CACHE_NAME) as archive:
+        with tarfile.open(output / cache_harness.CACHE_NAME) as archive:
             manifest = json.load(archive.extractfile('cache-profile.json'))
             assert manifest['keys'] == [key]  # The skipped backend lookup is not a cache hit.
             assert manifest['owned_aot']['backend_seed_stage'] == 'backend_seed_with_owned_aot'

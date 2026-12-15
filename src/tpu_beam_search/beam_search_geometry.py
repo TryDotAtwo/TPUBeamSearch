@@ -179,13 +179,29 @@ def _large_geometry_cost(*, ranks, beam, frontier, moves, shards, bank, parents,
     # Non-power-of-two routing hashes use serial remainder, and large
     # directories fall back to repartitioning the received owner segments.
     slow_route = int(bool(shards & (shards - 1))) + int(ranks * shards > 512)
-    # B1M now has an accepted ordinary T512 path. Within a routing class,
-    # compare the estimated work of fewer large banks and more small banks;
-    # a historical bank-tier preference must not override that estimate.
     # These lane counts are a heuristic, not measured per-depth seconds.
-    # Routing class still has priority until its cost is calibrated.
     return (slow_route, ring_work + s4_work + final_scan + delivery,
             _resident_bytes(shards, bank), rings)
+
+
+def _paged_eight_rank_cost(work, *, shards, bank, parents):
+    """Prefer the v5e-8 bulk layouts before comparing estimated lane work.
+
+    The packed runs in TPU_PORT_LEDGER used 256 parents with 512K siblings
+    and then 1M siblings on 64 shards. A 2M sibling on 32 shards extended
+    capacity; 4M failed at consumer load. The estimator counts lanes but
+    cannot price that program/scratch jump. Do not extrapolate across it
+    just because fewer shards reduce the directory work.
+    """
+    slow_route, *lane_cost = work
+    beyond_measured_banks = max(0, bank - (1 << 21))
+    # S32/B512K and S64/B1M are established families. Allow S32/B1M
+    # between them, but avoid assigning the same total A/B storage to
+    # fewer, much wider sibling sorts. Keep the 2M tier available when a
+    # full P256 ring no longer fits. The ordinary reserve still decides fit.
+    ordinary_bank = (1 << 20) if shards >= 32 else (1 << 19)
+    return (beyond_measured_banks, slow_route, abs(parents - 256),
+            bank > ordinary_bank, *lane_cost)
 
 
 @dataclass(frozen=True)
@@ -274,6 +290,13 @@ def plan_permutation_search_geometry(
     else:
         shard_options = (shard_count,)
 
+    # Only rank alternative shards for the large, single-arena Cube555
+    # profile. The planner is arithmetic-only; this is a v5e-derived prior,
+    # not a claim that the caller's device or executable has been measured.
+    paged_bulk = (reuse_frontier and rank_count == 8 and shard_count is None
+                  and shard_options[0] == 64 and rings_per_consume in (None, 16)
+                  and final_chunk_width in (None, 4096))
+
     large = local_beam >= 4096
     wave_per_parent = rank_count * move_count
     target_parents = 448 if large else (min(local_beam, 128) + alignment - 1) // alignment * alignment
@@ -350,6 +373,11 @@ def plan_permutation_search_geometry(
                             and rings_per_consume in (None, 16) and final_chunk_width in (None, 4096)
                             and rows + wave_per_parent * target_parents + 128 <= deeper):
                         parents = target_parents
+                        # At exactly K1M per mesh, P512 fills 16 complete
+                        # windows at the same pitch. This measured shape uses
+                        # the full bank, with request 2 still checking skew.
+                        if (beam_width == 1 << 20 and rows + wave_per_parent * 512 <= deeper):
+                            parents = 512
                     best = compact, rows, parents, deeper
             break
         largest = min(target_parents, (physical_limit - resident) // wave_per_parent)
@@ -358,6 +386,8 @@ def plan_permutation_search_geometry(
             if not phase_fits(shards, bank):
                 continue
             cost = work(shards, bank, parents, resident)
+            if paged_bulk:
+                cost = _paged_eight_rank_cost(cost, shards=shards, bank=bank, parents=parents)
             if best_cost is None or cost < best_cost:
                 best = shards, resident, parents, bank
                 best_cost = cost

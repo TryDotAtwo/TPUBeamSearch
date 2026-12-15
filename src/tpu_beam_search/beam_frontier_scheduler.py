@@ -1,5 +1,6 @@
 """Host scheduling for rank-sharded, donor-style candidate rings."""
 from contextvars import ContextVar
+import os
 from typing import NamedTuple
 
 import jax
@@ -15,6 +16,23 @@ from .tpu_layout import pad_to_multiple
 
 
 _consumer_window_observer = ContextVar('consumer_window_observer', default=None)
+
+
+def _gather_cube555_features(frontier, live_count, indices, arithmetic, *,
+                             parents_per_slot, ring_relative_payload, interpret):
+    """Gather one rank's single-slot window in the exact prefix's input shape."""
+    from .beam_final_paged_arena import _gather_words
+    from .beam_frontier_ring import _ring_controls
+    from .beam_score import _cube555_word_features
+
+    starts, failed, controls = _ring_controls(
+        indices, live_count[0], frontier.locator.size, parents_per_slot, 1,
+        parents_per_slot, parents_per_slot * 30, ring_relative_payload=ring_relative_payload)
+    rows = starts[:, None] + jnp.arange(parents_per_slot, dtype=jnp.int32)
+    live = (~failed[:, None]) & (rows < live_count[0].astype(jnp.int32))
+    words = _gather_words(frontier, jnp.where(live, rows, 0))
+    labels = _cube555_word_features(words.reshape((-1, 24)), arithmetic, interpret=interpret)
+    return FrontierRingInputs(jnp.where(live.reshape((-1, 1)), labels, jnp.uint8(0)), *controls)
 
 
 class _ConsumerBlock(NamedTuple):
@@ -429,6 +447,14 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
         if score_ring is not None and rings_per_consume > 1:
             width = rings_per_consume
             window_slots = width * slot_count
+            # Opt in only for the labelled Cube555 parent-Q benchmark. The
+            # exact prefix consumes logical IDs; S2 still needs the zero tail.
+            word_features = (os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES') == '1'
+                             and getattr(frontier_codec, 'arithmetic', None) is not None
+                             and slot_count == 1 and move_count == 30
+                             and decoded_state_width == 160 and parents_per_slot % 8 == 0)
+            window_specs = (input_specs._replace(parent_slots=P('core', None))
+                            if word_features else input_specs)
             sparse_window_saves_tiles = (
                 pad_to_multiple(window_slots * parents_per_slot, 128)
                 < window_slots * pad_to_multiple(parents_per_slot, 128))
@@ -442,18 +468,31 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                         move_count=move_count, ring_relative_payload=ring_relative_payload)
                 else:
                     offsets = jnp.minimum(jnp.arange(width, dtype=jnp.uint32), count - 1)
+                    if word_features:
+                        inputs = _gather_cube555_features(
+                            jax.tree.map(lambda x: x[0], frontier), live, first[0] + offsets,
+                            frontier_codec.arithmetic, parents_per_slot=parents_per_slot,
+                            ring_relative_payload=ring_relative_payload,
+                            interpret=(isinstance(mesh, jax.sharding.Mesh)
+                                       and mesh.devices.flat[0].platform == 'cpu'))
+                        return FrontierRingInputs(inputs.parent_slots,
+                                                  *(x[None, ...] for x in inputs[1:]))
                     inputs = gather_paged(frontier, live, first[0] + offsets)
                 return jax.tree.map(lambda value: value[None, ...], inputs)
 
             gather_window = jax.jit(jax.shard_map(
                 gather_window_local, mesh=mesh,
                 in_specs=(frontier_specs, P(), P(), P()),
-                out_specs=input_specs, check_vma=False,
+                out_specs=window_specs, check_vma=False,
             ))
 
             def assemble_window_local(inputs, score_slots, generators, central,
                                       zobrist, k1_table, suffix_words):
                 local_inputs = jax.tree.map(lambda value: value[0], inputs)
+                if word_features:
+                    padded = jnp.pad(inputs.parent_slots, ((0, 0), (0, 10)))
+                    local_inputs = local_inputs._replace(
+                        parent_slots=padded.reshape((width, 1, parents_per_slot, 160)))
                 hash_goals = None
                 if (sparse_window_saves_tiles and isinstance(zobrist, SparseHashPlan)
                         and k1_table is None):
@@ -471,14 +510,21 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                             solution_hashes=None, suffix_ids=None))
                     return ring
 
-                rings = lax.map(assemble, (local_inputs, score_slots[0], hash_goals))
+                items = (local_inputs, score_slots[0], hash_goals)
+                if (hash_goals is not None and slot_count == 1
+                        and implicit_window_ordinals and compact_immediate_solutions):
+                    # Sparse hashes already span the window. Batch independent
+                    # S2 checks here, keeping admission and stop in ring order.
+                    rings = jax.vmap(assemble)(items)
+                else:
+                    rings = lax.map(assemble, items)
                 # Preserve the assembled window. A tuple of ring slices would
                 # require rebuilding every leaf at the consumer JIT boundary.
                 return jax.tree.map(lambda value: value[:, None, ...], rings)
 
             assemble_window = jax.jit(jax.shard_map(
                 assemble_window_local, mesh=mesh,
-                in_specs=(input_specs, P('core', None, None, None, None),
+                in_specs=(window_specs, P('core', None, None, None, None),
                           P(), P(), P(), k1_specs, suffix_specs),
                 out_specs=jax.tree.map(lambda spec: P(None, *spec), _ring_specs()),
                 check_vma=False,
@@ -492,8 +538,10 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                 # Flattening leaves all consecutive rings of a rank together.
                 states = inputs.parent_slots.reshape((-1, inputs.parent_slots.shape[-1]))
                 scores = score_ring(states, weights)
+                slots_shape = ((ranks, width, 1, parents_per_slot, 150)
+                               if word_features else inputs.parent_slots.shape)
                 return assemble_window(
-                    inputs, reshape_scores(scores, states.shape[0], inputs.parent_slots.shape),
+                    inputs, reshape_scores(scores, states.shape[0], slots_shape),
                     generators, central, zobrist, k1_table, suffix_words)
 
     def consume_local(state, ring, depth, beam, force, neutral):

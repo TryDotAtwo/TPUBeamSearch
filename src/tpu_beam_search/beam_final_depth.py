@@ -375,9 +375,36 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
             return packed[None], keep, error[None], counts, threshold, flush_error[None]
 
         def prepare_paged_local(packed, keep, error, counts, *, reuse_packed=False):
-            prepared, target_tile = final.prepare_delivery(
-                packed[0], keep, error[0], counts, history_from_requests=True,
-                include_balance_intervals=True, reuse_packed=reuse_packed)
+            def route(rows):
+                return final.prepare_delivery(
+                    rows, keep, error[0], counts, history_from_requests=True,
+                    include_balance_intervals=True, reuse_packed=reuse_packed)
+
+            rows = packed[0]
+            width = rows.shape[1]
+            if (not reuse_packed and mesh.size == 8 and rows.shape[0] == 6
+                    and 512 <= width <= 1 << 20):
+                # The projected selection has a power-of-two width. Route twice
+                # the average share only if every omitted validity lane is zero.
+                # All ranks must take the same branch around the birth all-gather.
+                short = width // 4
+                wide = jnp.any(rows[-1, short:] != 0) | (error[0, 0, 0] != 0)
+                wide = lax.pmax(wide.astype(jnp.int32), 'core') != 0
+
+                def route_prefix():
+                    result, targets = route(rows[:, :short])
+                    requests, *controls = result
+                    padding = ((0, 0), (0, width - short))
+                    words = jnp.pad(requests.words, padding)
+                    # An unused ordinal points one past the full consumer ABI.
+                    ordinals = jnp.where(requests.ordinals == short, jnp.uint32(width),
+                                         requests.ordinals)
+                    ordinals = jnp.pad(ordinals, padding, constant_values=width)
+                    return (IndexedFinalPayload(words, ordinals), *controls), targets
+
+                prepared, target_tile = lax.cond(wide, lambda: route(rows), route_prefix)
+            else:
+                prepared, target_tile = route(rows)
             return jax.tree.map(lambda value: value[None, ...], prepared), target_tile
 
         paged_stream_specs = (stream_specs._replace(hist_a=None, hist_b=None)
@@ -459,6 +486,7 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
         call.uses_split_paged_selection = uses_split_paged_selection
         call.freeze_paged_resident = freeze_paged_resident
         call.prepare_frozen_paged = prepare_frozen_paged
+        call.paged_routing = paged_routing
         call.owned_paged_routing = owned_paged_routing
         call.stage_paged = stage_paged
         call.apply_paged = apply_paged

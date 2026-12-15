@@ -1,14 +1,15 @@
 """Merge or sort an admitted logical A/B union over its live records."""
+import jax
 from jax import lax
 import jax.numpy as jnp
 
 from .beam_external_sort import pallas_external_stream4_dedup
-from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, sorted_union_score_mask
+from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, sort_s4_batch, sorted_union_score_mask
 
 
 def bounded_bank_union(a, b, amount_a, amount_b, cutoff, finish, *,
                        scores_only=False, interpret=False, assume_sorted=False,
-                       on_unsorted=None):
+                       on_unsorted=None, native_pair_32k=False):
     """Apply a fixed-shape consumer to the ordered unique A/B winners.
 
     The caller validates both clean counts against their bank capacity.
@@ -42,6 +43,14 @@ def bounded_bank_union(a, b, amount_a, amount_b, cutoff, finish, *,
                 b_prefix = lax.dynamic_slice_in_dim(b_padded, bank_width - clean_a.astype(jnp.int32),
                                                     width, axis=1)
                 packed = jnp.where(jnp.arange(width) < clean_a, a_prefix, b_prefix)
+                if native_pair_32k and width == 32768:
+                    # Unsorted clean and dirty rows from both banks share
+                    # one exact Hash128/score/parent64/route comparison.
+                    with jax.named_scope('final_pair_native_32k'):
+                        winners, count = sort_s4_batch(
+                            packed[None], jnp.zeros_like(live[None]), live[None],
+                            cutoff, eight_rank_routes=True, ordinal_sort=True)
+                        return winners[0], count[0]
                 return pallas_external_stream4_dedup(packed, live[None], cutoff,
                                                      interpret=interpret)
 

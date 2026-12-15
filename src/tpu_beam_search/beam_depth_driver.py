@@ -697,7 +697,7 @@ def run_sharded_beam_depth(current, calls, pool, round_state,
                            weights, generators, central, zobrist, *,
                            beam, force, neutral, parents_per_slot,
                            slot_count, k1_table=None, suffix_words=None, capture_jobs=True,
-                           solution_collection=None):
+                           solution_collection=None, stop_on_depth_hit=False):
     """Run, exactly finalize, and atomically publish one complete search depth.
 
     ``round_state`` carries the persistent solved arena/control and whole-run
@@ -765,6 +765,10 @@ def run_sharded_beam_depth(current, calls, pool, round_state,
         if own_streams:
             state = _park_owned_stream_buffers(state)
         return BeamDepthResult(current, state, jobs, 'solved_overflow', None)
+    if stop_on_depth_hit and np.any(solved_controls[:, 2]):
+        # The multirank first-solution policy drains every ring in this
+        # depth. Fatal and raw overflow above take precedence over a hit.
+        state = state._replace(stop=state.stop.at[:, 0, 0].set(1))
     if _read_control_flag(state.stop, 'stop'):
         if own_streams:
             state = _park_owned_stream_buffers(state)
@@ -824,7 +828,7 @@ def run_sharded_search(current, calls, pool, round_state,
                        final_state_template, weights, generators, central,
                        zobrist, *, max_depth, beam, force, neutral,
                        parents_per_slot, slot_count, k1_table=None,
-                       suffix_words=None, solution_collection=None):
+                       suffix_words=None, solution_collection=None, stop_on_depth_hit=False):
     """Repeat complete depth transitions until stop, exhaustion, error, or cap.
 
     The caller supplies a compiled scorer in ``calls``, model weights, and the
@@ -848,7 +852,7 @@ def run_sharded_search(current, calls, pool, round_state,
             beam=beam, force=force, neutral=neutral,
             parents_per_slot=parents_per_slot, slot_count=slot_count,
             k1_table=k1_table, suffix_words=suffix_words, capture_jobs=capture_jobs,
-            solution_collection=solution_collection)
+            solution_collection=solution_collection, stop_on_depth_hit=stop_on_depth_hit)
         current, round_state = result.published, result.round_state
         if solution_collection is not None:
             solution_collection.finish_depth(result.status)
@@ -944,16 +948,19 @@ class ShardedSearchSession:
             0, (root, *peers), (1,) + (0,) * len(peers),
             RankHistoryStore(world_size=mesh.size) if history is None else history)
 
-    def _run_depths(self, current, state, max_depth, *, solution_collection=None):
+    def _run_depths(self, current, state, max_depth, *, solution_collection=None,
+                    stop_on_depth_hit=False):
         return run_sharded_search(
             current, self.calls, self.pool, state, self.final_state_template,
             self.weights, self.generators, self.central, self.zobrist,
             max_depth=max_depth, beam=self.beam, force=self.force,
             neutral=self.neutral, parents_per_slot=self.parents_per_slot,
             slot_count=self.slot_count, k1_table=self.k1_table,
-            suffix_words=self.suffix_words, solution_collection=solution_collection)
+            suffix_words=self.suffix_words, solution_collection=solution_collection,
+            stop_on_depth_hit=stop_on_depth_hit)
 
-    def _search_from_root(self, start, *, at_goal, history_directory=None, solution_collection=None):
+    def _search_from_root(self, start, *, at_goal, history_directory=None, solution_collection=None,
+                          stop_on_depth_hit=False):
         from .beam_history import RankHistoryStore
 
         _, max_depth = self._step_budget
@@ -968,7 +975,7 @@ class ShardedSearchSession:
         # Let the depth loop construct the root arena so its caller doesn't
         # retain a full third frontier after the first publication.
         return self._run_depths(lambda: self._initial_depth(start, history=history), state, max_depth,
-                                solution_collection=solution_collection)
+                                solution_collection=solution_collection, stop_on_depth_hit=stop_on_depth_hit)
 
     def search(self, frontiers, frontier_counts, *, max_depth=None, history_directory=None):
         """Run a new search from rank-local frontier buffers.

@@ -121,12 +121,12 @@ def test_logical_union_resolves_full_winner_keys_for_split_hash_pairs():
     assert not np.asarray(error).any()
 
 
-@pytest.mark.parametrize('extra_dirty', [0, 1])
-def test_dirty_final_union_preserves_winners_at_native_sort_limit(extra_dirty):
+@pytest.mark.parametrize('extra_dirty,projected', [(0, False), (1, False), (0, True), (1, True)])
+def test_dirty_final_union_preserves_winners_at_native_sort_limit(extra_dirty, projected):
     from tpu_beam_search.beam_external_sort import NATIVE_WINNER_SORT_LIMIT
     from tpu_beam_search.beam_final_resident import pallas_final_resident_view
 
-    capacity = NATIVE_WINNER_SORT_LIMIT
+    capacity = 32768 if projected else NATIVE_WINNER_SORT_LIMIT
     clean_a = capacity - 5
     a = np.zeros((1, 8, capacity), np.uint32)
     b = np.zeros_like(a)
@@ -146,10 +146,10 @@ def test_dirty_final_union_preserves_winners_at_native_sort_limit(extra_dirty):
     records, counts, errors, histogram = pallas_final_resident_view(
         jnp.asarray(a), jnp.asarray(b), jnp.asarray(controls),
         jnp.zeros((1, 128), jnp.uint32), prior_cutoff=jnp.array([5], jnp.uint32),
-        histogram_bins=8, include_dirty=True, interpret=True)
+        histogram_bins=8, include_dirty=True, delivery_only=projected, interpret=True)
 
     expected = np.stack((b[0, :, 0], b[0, :, 2], a[0, :, clean_a], b[0, :, 1]), axis=1)
-    np.testing.assert_array_equal(records[0, :, :4], expected)
+    np.testing.assert_array_equal(records[0, :, :4], expected[4:] if projected else expected)
     np.testing.assert_array_equal(counts[0, :2], [4, 0])
     expected_bins = np.zeros((2, 128), np.uint32)
     expected_bins[0, 4:6] = [1, 3]

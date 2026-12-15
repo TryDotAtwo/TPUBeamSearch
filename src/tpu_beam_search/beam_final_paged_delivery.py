@@ -53,10 +53,10 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     """Return immutable preflight and donated materialization mesh calls.
 
     The first pass validates all requests and records metadata for local births.
-    Deficit ranks then finish local children and release their old pages. With
-    prepared balance intervals, the second pass requests only the surplus tails
-    and reads still-immutable surplus arenas. Surplus ranks overwrite their old
-    pages after all reads and transport ACKs finish.
+    With balance intervals, the second pass reads only surplus tails from
+    still-immutable parent arenas. Small deficits stage their received rows
+    until all DMA acknowledgements arrive and retire their pages in parallel
+    with surplus ranks. Larger deficits retire early and append on receipt.
     """
     ranks = mesh.size
     ranked = P('core')
@@ -174,11 +174,20 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             schedule = plan.schedule._replace(error=plan.schedule.error | ~enabled)
             return materialize_paged_locals(value, schedule, generators, packed_move_plan=move_plan)
 
+        # Bound staging independently of K. A second span is scratch for
+        # a full DMA tile starting at any earlier partial receive offset.
+        # No collective is conditional on the rank-local deficit.
+        span = (min(ranks * chunk, max(128, capacity // 512 * 128))
+                if include_balance_intervals and move_plan is not None
+                and ranks > 1 and capacity <= 131072 and ranks * chunk <= 32768 else 0)
+        defer = (deficit & (quota - plan.local_count <= span)) if span else None
+        pending = jnp.zeros((2 * span, 128), jnp.uint8) if span else None
+        early = (deficit & ~defer) if span else deficit
         with jax.named_scope('paged_final_deficit_locals'):
-            frontier = write_local(frontier, deficit & ~bad)
+            frontier = write_local(frontier, early & ~bad)
 
         def deliver(epoch, carry):
-            arena, history, cursor, bad = carry
+            arena, history, cursor, bad, pending = carry
             requests, local, remote, invalid = receive(
                 request_call, prepared, request_intervals, epoch, bad, counts, old_counts, rank)
             bad |= invalid
@@ -214,7 +223,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             bad = agree(bad | (response_error[0, 0] != 0))
 
             def receive_balance(subepoch, state):
-                arena, history, cursor, bad = state
+                arena, history, cursor, bad, pending = state
                 wire, status = respond(grouped, intervals, _flag(bad),
                                        jnp.asarray([subepoch], jnp.uint32))
                 delivered = status[0, 0].astype(jnp.int32)
@@ -234,23 +243,40 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                 bad = agree(bad)
                 delivered = jnp.where(bad, 0, delivered)
                 arena, append_error = append_paged_balance(
-                    arena, wire[:, :96], targets, delivered, cursor, target_count=quota)
+                    arena, wire[:, :96], targets, delivered, cursor, target_count=quota,
+                    defer_write=defer)
                 bad = agree(bad | append_error)
+                if span:
+                    # The receive prefix is contiguous. The ignored part
+                    # can extend into scratch but never over earlier rows.
+                    pending = lax.cond(
+                        defer & ~bad & (delivered > 0),
+                        lambda buf: lax.dynamic_update_slice_in_dim(
+                            buf, wire[:span], cursor - plan.local_count, axis=0),
+                        lambda buf: buf, pending)
                 indices = jnp.where(lanes < delivered, targets, jnp.uint32(capacity))
                 history = history.at[:, indices].set(provenance, mode='drop')
-                return arena, history, cursor + delivered, bad
+                return arena, history, cursor + delivered, bad, pending
 
-            return lax.fori_loop(0, rounds, receive_balance, (arena, history, cursor, bad))
+            return lax.fori_loop(0, rounds, receive_balance, (arena, history, cursor, bad, pending))
 
         remote_epochs = jnp.where(common_outgoing & ~bad, n[0].astype(jnp.int32), 0)
         with jax.named_scope('paged_final_balance_exchange'):
-            frontier, history, cursor, bad = lax.fori_loop(
-                0, remote_epochs, deliver, (frontier, plan.history, plan.local_count, bad))
+            frontier, history, cursor, bad, pending = lax.fori_loop(
+                0, remote_epochs, deliver, (frontier, plan.history, plan.local_count, bad, pending))
         written = history[2] != _UNWRITTEN
         bad |= ((cursor != quota) | jnp.any(written != (jnp.arange(capacity) < quota)))
         bad = agree(bad)
         with jax.named_scope('paged_final_surplus_locals'):
-            frontier = write_local(frontier, ~deficit & ~bad)
+            frontier = write_local(frontier, ~early & ~bad)
+        if span:
+            with jax.named_scope('paged_final_deferred_append'):
+                rows = pending[:span]
+                targets = pallas_wire_to_planes(rows, interpret=interpret)[24]
+                count = jnp.where(defer & ~bad, cursor - plan.local_count, 0)
+                frontier, invalid = append_paged_balance(
+                    frontier, rows[:, :96], targets, count, plan.local_count, target_count=quota)
+                bad = agree(bad | invalid)
         return (jax.tree.map(lambda value: value[None, ...], frontier), history[None], bad[None])
 
     materialize_specs = (frontier_specs, ranked, prepared_specs, P(), P(), P())

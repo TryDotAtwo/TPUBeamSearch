@@ -331,7 +331,34 @@ def merge_sorted_dirty_batch(words, clean, cutoff, dirty, dirty_count, *, interp
     return lax.platform_dependent(*args, tpu=on_tpu, default=on_cpu)
 
 
-def sort_s4_batch(records, clean, dirty, threshold, *, eight_rank_routes=False):
+def _sort_s4_ordinals(words, live):
+    """Sort three u32 keys, then certify the full hash order after gathering.
+
+    For equal Hash128 the remaining fields are score19, parent17, route11
+    and source ordinal15. The ordinal breaks ties only between identical
+    records. A collision on the first 34 hash bits is harmless iff the
+    complete live run is still nondecreasing in Hash128 order.
+    """
+    parent, high, score, route = words[4], words[5], words[6], words[7]
+    # Reserve the all-ones key for padding even on a maximal hash.
+    fits = ((high == 0) & (parent < 1 << 17) & (score < 0x7ffff)
+            & ((route & ~jnp.uint32(0x7071f)) == 0))
+    packed_route = ((route >> 8) & 0x700) | ((route >> 3) & 0xe0) | (route & 31)
+    width = words.shape[1]
+    lane = jnp.arange(width, dtype=jnp.uint32)
+    keys = (words[3], (words[2] & jnp.uint32(0xc0000000)) | (score << 11) | (parent >> 6),
+            (parent << 26) | (packed_route << 15) | lane)
+    masked = tuple(jnp.where(live, key, jnp.uint32(0xffffffff)) for key in keys)
+    _, middle, last = lax.sort(masked, num_keys=3, is_stable=False)
+    ordered = jnp.take(words, last & (width - 1), axis=1, mode='clip')
+    inverted = _lex_less(ordered[:, 1:], ordered[:, :-1], HASH_KEYS)
+    failed = (jnp.any(live & ~fits)
+              | jnp.any((middle[1:] != jnp.uint32(0xffffffff)) & inverted))
+    return ordered, failed
+
+
+def sort_s4_batch(records, clean, dirty, threshold, *, eight_rank_routes=False,
+                  ordinal_sort=False):
     """Sort bounded complete siblings and keep the best live row per Hash128."""
     sentinel = jnp.uint32(0xffffffff)
     lane = jnp.arange(records.shape[-1], dtype=jnp.uint32)
@@ -376,7 +403,17 @@ def sort_s4_batch(records, clean, dirty, threshold, *, eight_rank_routes=False):
         sorted_keys = ordered(tuple(records[:, plane] for plane in WINNER_KEYS))
         return jnp.stack(tuple(sorted_keys[WINNER_KEYS.index(i)] for i in range(8)), axis=1)
 
-    sorted_records = jax.lax.cond(jnp.all(~live | narrow), sort_packed, sort_wide)
+    def original():
+        return jax.lax.cond(jnp.all(~live | narrow), sort_packed, sort_wide)
+
+    if ordinal_sort:
+        if not eight_rank_routes or records.shape not in ((1, 8, 16384), (1, 8, 32768)):
+            raise ValueError('ordinal sort requires a single 16K or 32K eight-rank sibling')
+        with jax.named_scope(f's4_ordinal_sort_{records.shape[-1] // 1024}k'):
+            gathered, failed = _sort_s4_ordinals(records[0], live[0])
+            sorted_records = lax.cond(failed, original, lambda: gathered[None])
+    else:
+        sorted_records = original()
     count = jnp.sum(live, axis=1, dtype=jnp.uint32)
 
     different_hash = jnp.any(sorted_records[:, :4, 1:] != sorted_records[:, :4, :-1], axis=1)

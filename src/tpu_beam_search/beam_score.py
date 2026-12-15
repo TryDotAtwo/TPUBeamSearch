@@ -5,7 +5,56 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
+from .beam_candidate_metadata import _call_s2_with_controls
 from .beam_final_error_summary import pallas_final_error_summary
+
+
+def _cube555_word_features(words, arithmetic, *, interpret=False):
+    """Recover the 150 category IDs used by the scorer from 24 arena words.
+
+    A five-bit ordinal spans at most two words. Read both from the same
+    128-lane row, then apply the codec's validated position-specific formula.
+    No uint8 packed rows, five-byte groups or 160-byte scorer input.
+    """
+    from jax.experimental.pallas import tpu as pltpu
+
+    rows = words.shape[0]
+    if words.shape != (rows, 24) or rows % 8 or words.dtype != jnp.uint32:
+        raise ValueError('expected eight-row aligned Cube555 uint32 words')
+    position = jnp.minimum(jnp.arange(256, dtype=jnp.uint32), jnp.uint32(149))
+    bit = position * jnp.uint32(5)
+    word = bit >> 5
+    shift = bit & 31
+    offsets, faces, limits = (
+        jnp.pad(jnp.asarray(x, dtype=jnp.uint32), (0, 106)) for x in arithmetic)
+    plan = jnp.stack((word, jnp.minimum(word + 1, jnp.uint32(23)), shift,
+                      (32 - shift) & 31, (shift > 27).astype(jnp.uint32),
+                      offsets, faces, limits))
+
+    def decode(parent, meta, out):
+        def lanes(i):
+            return jnp.broadcast_to(meta[i:i + 1, :], (8, 128))
+
+        def lookup(index):
+            return jnp.take_along_axis(parent[...], index.astype(jnp.int32),
+                                       axis=1, mode='promise_in_bounds')
+
+        lo = lookup(lanes(0)) >> lanes(2)
+        hi = lookup(lanes(1)) << lanes(3)
+        ordinal = (lo | jnp.where(lanes(4) != 0, hi, jnp.uint32(0))) & 31
+        offset = (lanes(5) >> ((ordinal & 3) * 8)) & 255
+        label = (ordinal >> lanes(6)) * 25 + offset
+        out[...] = jnp.where(ordinal < lanes(7), label, jnp.uint32(0))
+
+    call = pl.pallas_call(
+        decode, grid=(rows // 8, 2), interpret=interpret,
+        in_specs=(pl.BlockSpec((8, 128), lambda i, j: (i, 0)),
+                  pl.BlockSpec((8, 128), lambda i, j: (0, j))),
+        out_specs=pl.BlockSpec((8, 128), lambda i, j: (i, j)),
+        out_shape=jax.ShapeDtypeStruct((rows, 256), jnp.uint32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=('parallel', 'parallel')),
+        name='beam_cube555_word_features')
+    return call(jnp.pad(words, ((0, 0), (0, 104))), plan)[:, :150].astype(jnp.uint8)
 
 
 def pallas_score_keys(scores, parent_count, *, score_scale, score_max_q,
@@ -65,14 +114,14 @@ def pallas_score_keys(scores, parent_count, *, score_scale, score_max_q,
         reasons[...] = (bad_score | bad_count)[None, :].astype(jnp.uint32)
 
     tile = pl.BlockSpec((1, 128), lambda i: (0, i))
-    keys, reasons = pl.pallas_call(
-        kernel,
+    keys, reasons = _call_s2_with_controls(
+        kernel, (flat_scores,), (parent_count,),
         out_shape=(jax.ShapeDtypeStruct((1, padded_count), jnp.uint32),
                    jax.ShapeDtypeStruct((1, padded_count), jnp.uint32)),
-        in_specs=(tile, pl.BlockSpec((1,), lambda i: (0,))),
+        in_specs=(tile,),
         out_specs=(tile, tile),
         grid=(padded_count // 128,),
         interpret=interpret,
         name='beam_stream1_score_keys',
-    )(flat_scores, parent_count)
+    )
     return keys, pallas_final_error_summary(reasons, interpret=interpret)

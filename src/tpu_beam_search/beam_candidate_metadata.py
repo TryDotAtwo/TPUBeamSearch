@@ -5,6 +5,32 @@ from jax.experimental import pallas as pl
 from .beam_final_error_summary import pallas_final_error_summary
 
 
+def _call_s2_with_controls(kernel, data, controls, *, in_specs, **kwargs):
+    """Keep scalar controls for one ring, tile them across lanes under vmap.
+
+    Mosaic cannot slice a [window, 1] operand by a single row. Replicate
+    each control word over the 128 lanes only when batching rings, so the
+    mapped dimension precedes the two complete tile dimensions.
+    """
+    def call(*args):
+        control_specs = tuple(pl.BlockSpec(x.shape, lambda i: (0, 0)) if x.ndim == 2
+                              else pl.BlockSpec(x.shape, lambda i: (0,))
+                              for x in args[len(data):])
+        return pl.pallas_call(kernel, in_specs=(*in_specs, *control_specs), **kwargs)(*args)
+
+    batched_call = jax.custom_batching.custom_vmap(call)
+
+    @batched_call.def_vmap
+    def batch(axis_size, in_batched, *args):
+        axes = tuple(0 if mapped else None for mapped in in_batched)
+        wide = tuple(jnp.broadcast_to(x[..., None], (*x.shape, 128))
+                     for x in args[len(data):])
+        result = jax.vmap(call, in_axes=axes, axis_size=axis_size)(*args[:len(data)], *wide)
+        return result, jax.tree.map(lambda _: True, result)
+
+    return batched_call(*data, *controls)
+
+
 def pallas_candidate_metadata(hashes,scores,valid,parent_count,parent_base,payload_base,*,
                               move_count,score_bins=None,emit_payload=True,interpret=False):
     """Return meta8, payload IDs, admitted child count and error summary.
@@ -66,11 +92,12 @@ def pallas_candidate_metadata(hashes,scores,valid,parent_count,parent_base,paylo
         reasons[...] = reason[None]
     tile = lambda rows:pl.BlockSpec((rows,128),lambda i:(0,i))
     result_rows = (8,1,1) if emit_payload else (8,1)
-    results = pl.pallas_call(kernel,
+    results = _call_s2_with_controls(kernel, (hashes,scores,valid),
+        (parent_count,parent_base,payload_base),
         out_shape=tuple(jax.ShapeDtypeStruct((rows,capacity),jnp.uint32) for rows in result_rows),
-        in_specs=(tile(4),tile(1),tile(1),pl.BlockSpec((1,)),pl.BlockSpec((2,)),pl.BlockSpec((1,))),
+        in_specs=(tile(4),tile(1),tile(1)),
         out_specs=tuple(map(tile,result_rows)),grid=(capacity//128,),
-        interpret=interpret,name='beam_candidate_identity')(hashes,scores,valid,parent_count,parent_base,payload_base)
+        interpret=interpret,name='beam_candidate_identity')
     words,reasons = results[0],results[-1]
     payload = results[1] if emit_payload else None
     error = pallas_final_error_summary(reasons,interpret=interpret)

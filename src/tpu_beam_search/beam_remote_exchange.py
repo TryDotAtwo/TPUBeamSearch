@@ -200,7 +200,10 @@ def make_variable_exchange_call(mesh, *, capacity=128, direct_snapshots=False, p
 
         def payload(epoch, slot, right, left, send_index, recv_index, *, issue, finish):
             send_tiles = _bounded_transfer_tiles(count_control_ref[epoch, 0], capacity)
-            recv_tiles = _bounded_transfer_tiles(count_vmem[slot, 0], capacity)
+            # Outbound spans depend only on the local directory. An issue-only
+            # pass runs before the count DMAs have filled count_vmem.
+            recv_tiles = (_bounded_transfer_tiles(count_vmem[slot, 0], capacity)
+                          if finish else jnp.uint32(0))
             if direct_snapshots:
                 send_start = count_control_ref[epoch, 1].astype(jnp.int32) if packed_source else 0
                 exchange_snapshot(epoch, slot, right, send_index, recv_index,
@@ -223,11 +226,13 @@ def make_variable_exchange_call(mesh, *, capacity=128, direct_snapshots=False, p
 
         for_each_peer(signal_ready)
         for_each_peer(send_count)
+        if peer_batch > 1:
+            # Ready covers both buffers. Each offset owns a disjoint snapshot,
+            # and counts and payloads have separate semaphore banks. Let the
+            # data travel while the incoming count tiles are read locally.
+            for_each_peer(lambda *peer: payload(*peer, issue=True, finish=False))
         for_each_peer(receive_count)
         if peer_batch > 1:
-            # Each offset has a separate snapshot and semaphore slot, so all
-            # sends can be posted before waiting for any incoming payload.
-            for_each_peer(lambda *peer: payload(*peer, issue=True, finish=False))
             for_each_peer(lambda *peer: payload(*peer, issue=False, finish=True))
         else:
             for_each_peer(lambda *peer: payload(*peer, issue=True, finish=True))

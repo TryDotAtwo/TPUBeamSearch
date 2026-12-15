@@ -18,6 +18,7 @@ import zipfile
 
 CACHE_NAME = "tpubeamsearch-xla-cache.tar.gz"
 NOTEBOOK_NAME = "cube555_tpu_beam_q.ipynb"
+INPUTS_NAME = "cube555_tpu_beam_q_inputs.zip"
 CACHE_KEY = re.compile(r"[A-Za-z0-9_.$-]+-[0-9a-f]{64}")
 AOT_FILE = re.compile(r"consumer-block-owned-w[1-9][0-9]*\.pkl")
 
@@ -33,8 +34,11 @@ def package_source_inputs(destination, *, source_tree, loader_inputs):
     benchmarks = source_tree / "benchmarks"
     if not package.is_dir() or not (benchmarks / "beam_cube555_model_search_physical_gate.py").is_file():
         raise ValueError("source_tree must contain the ordinary package and Cube555 notebook loader")
-    with zipfile.ZipFile(loader_inputs) as previous:
-        pinned_loader = previous.read("wide-artgor.tar.gz")
+    if loader_inputs.suffix == ".zip":  # Existing callers may supply a previous kit.
+        with zipfile.ZipFile(loader_inputs) as previous:
+            pinned_loader = previous.read("wide-artgor.tar.gz")
+    else:
+        pinned_loader = loader_inputs.read_bytes()
     modules = sorted((*package.rglob("*.py"), *benchmarks.glob("*.py"),
                       source_tree / "pyproject.toml"))
     payload = io.BytesIO()
@@ -52,8 +56,8 @@ def package_source_inputs(destination, *, source_tree, loader_inputs):
         pending = Path(temporary.name)
     try:
         with zipfile.ZipFile(pending, "w") as output:
-            output.writestr("source.tar.gz", payload.getvalue())
-            output.writestr("wide-artgor.tar.gz", pinned_loader)
+            output.writestr(zipfile.ZipInfo("source.tar.gz"), payload.getvalue())
+            output.writestr(zipfile.ZipInfo("wide-artgor.tar.gz"), pinned_loader)
         pending.replace(destination)
     finally:
         pending.unlink(missing_ok=True)
@@ -168,14 +172,32 @@ def build_and_verify(args):
     run_dir = Path(tempfile.mkdtemp(prefix="cache-validation-", dir=output))
     script = Path(__file__).resolve()
     notebook_path = args.notebook.resolve()
+    first_work = run_dir / ("aot-export" if getattr(args, "owned_aot", False) else "prewarm")
+    # When no dataset was supplied the notebook obtains the pinned release.
+    # Reuse that verified payload for subsequent fresh processes.
+    dataset = args.dataset.resolve() if args.dataset else first_work / "payload"
     env = {
         **os.environ,
-        "TPUBS_SOURCE_TAR": str(args.source_tar.resolve()),
-        "TPUBS_ARTGOR_SOURCE": str(args.artgor_source.resolve()),
-        "TPUBS_DATASET": str(args.dataset.resolve()),
+        "TPUBS_DATASET": str(dataset),
+        # The speed launcher can omit small programs from the VM cache.
+        # The notebook seed needs every program used by the reference row.
+        "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+        "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
         "PYTHONUNBUFFERED": "1",
         "PYTHONUTF8": "1",
     }
+    if getattr(args, "profile", None):
+        env["TPUBS_PROFILE"] = args.profile
+    if getattr(args, "inputs_zip", None):
+        # Use the very same attachment and loader as the Kaggle notebook.
+        # Keep unrelated VM archives out of automatic discovery.
+        env.update(TPUBS_INPUTS_ZIP=str(args.inputs_zip.resolve(strict=True)),
+                   TPUBS_INPUT=str(run_dir / "empty-input"), TPUBS_SOURCE_TAR="",
+                   TPUBS_ARTGOR_SOURCE="")
+    else:
+        env.update(TPUBS_SOURCE_TAR=str(args.source_tar.resolve()),
+                   TPUBS_ARTGOR_SOURCE=str(args.artgor_source.resolve()),
+                   TPUBS_INPUTS_ZIP="")
     # The verification process must start from an empty writable directory and
     # obtain every hit from the exported seed, even if the VM has older caches.
     env.pop("JAX_COMPILATION_CACHE_DIR", None)
@@ -249,15 +271,20 @@ def main():
         return
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package-source", type=Path, metavar="INPUTS_ZIP",
-                        help="package current source plus the pinned loader; no TPU or executable cache")
+    parser.add_argument("--package-source", type=Path, nargs="?", metavar="INPUTS_ZIP",
+                        const=Path(__file__).with_name(INPUTS_NAME),
+                        help="package current source and loader (default: refresh the notebook ZIP)")
     parser.add_argument("--source-tree", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--loader-inputs", type=Path,
-                        default=Path(__file__).with_name("cube555_tpu_beam_q_inputs.zip"))
+                        default=Path(__file__).with_name("wide-artgor.tar.gz"),
+                        help="pinned loader archive or a prior notebook inputs ZIP")
     parser.add_argument("--notebook", type=Path, default=Path(__file__).with_name(NOTEBOOK_NAME))
+    parser.add_argument("--inputs-zip", type=Path, help="prewarm directly from the Kaggle input ZIP")
+    parser.add_argument("--profile", choices=("auto", "k1m", "k100m"),
+                        help="use the notebook's named geometry for all cache phases")
     parser.add_argument("--source-tar", type=Path)
     parser.add_argument("--artgor-source", type=Path)
-    parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--dataset", type=Path, help="model/ and competition/ root, otherwise download the pinned release")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--existing-cache", type=Path,
                         help="reuse an existing JAX cache during build; verification uses only the exported seed")
@@ -268,10 +295,13 @@ def main():
         package_source_inputs(args.package_source, source_tree=args.source_tree,
                               loader_inputs=args.loader_inputs)
         return
-    missing = ["--" + name.replace("_", "-") for name in (
-        "source_tar", "artgor_source", "dataset", "output") if getattr(args, name) is None]
-    if missing:
-        parser.error("cache build/verification requires " + ", ".join(missing))
+    if args.output is None:
+        parser.error("cache build/verification requires --output")
+    if args.inputs_zip is not None:
+        if args.source_tar or args.artgor_source:
+            parser.error("choose --inputs-zip or --source-tar with --artgor-source")
+    elif not (args.source_tar and args.artgor_source):
+        parser.error("supply --inputs-zip or --source-tar with --artgor-source")
     build_and_verify(args)
 
 

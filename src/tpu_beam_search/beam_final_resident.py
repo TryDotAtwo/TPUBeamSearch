@@ -96,7 +96,11 @@ def pallas_final_resident_view(a, b, controls, prior_error, *, prior_cutoff=None
 
     # Small dirty pairs fit one native sort. Preserve the per-bank merge
     # for larger pairs, without writing new banks or publishing S4 controls.
-    prepare_dirty = include_dirty and union_capacity > NATIVE_WINNER_SORT_LIMIT
+    # The delivery projection can consume one bounded native sort across
+    # both banks. Only larger pairs need their dirty tails prepared first.
+    native_pair = delivery_only and include_dirty and capacity in (32768, 131072)
+    pair_limit = 32768 if native_pair else NATIVE_WINNER_SORT_LIMIT
+    prepare_dirty = include_dirty and union_capacity > pair_limit
     if prepare_dirty:
         select_winners = make_s4_winner_selector(interpret=interpret)
 
@@ -121,7 +125,7 @@ def pallas_final_resident_view(a, b, controls, prior_error, *, prior_cutoff=None
         if include_dirty:
             amount_a, amount_b = control[:2, 0] + control[2:4, 0]
         if prepare_dirty:
-            wide = amount_a + amount_b > NATIVE_WINNER_SORT_LIMIT
+            wide = amount_a + amount_b > pair_limit
             with jax.named_scope('final_prepare_dirty_bank'):
                 ar, amount_a = jax.lax.cond(wide & (amount_a != clean_a),
                     lambda: clean_bank(ar, clean_a, amount_a), lambda: (ar, amount_a))
@@ -150,7 +154,7 @@ def pallas_final_resident_view(a, b, controls, prior_error, *, prior_cutoff=None
             return next_histogram, (banks, jnp.stack((first, total - first)))
 
         return bounded_bank_union(ar, br, amount_a, amount_b, cutoff, finish,
-                                  interpret=interpret)
+                                  interpret=interpret, native_pair_32k=native_pair)
 
     histogram, (meta, counts) = jax.lax.cond(
         error[0, 0] == 0,

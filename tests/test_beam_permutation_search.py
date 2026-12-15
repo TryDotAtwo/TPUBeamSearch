@@ -33,10 +33,12 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
         return plan_permutation_search_geometry(beam_width=beam, **options, **kwargs)
 
     auto = plan()
-    assert auto == plan(shard_count=16, parents_per_slot=448)
-    assert (auto.bank_capacity, auto.resident_reserve, auto.receive_capacity) == (131072, 8192, 94080)
-    assert auto.max_live_candidates == 13440 and auto.candidate_capacity == 16384
-    assert auto.bank_capacity - auto.resident_reserve - auto.max_live_candidates - auto.receive_capacity == 15360
+    assert auto == plan(shard_count=16, parents_per_slot=512)
+    assert (auto.bank_capacity, auto.resident_reserve, auto.receive_capacity) == (131072, 8192, 107520)
+    assert auto.max_live_candidates == 15360 and auto.candidate_capacity == 16384
+    assert auto.bank_capacity == auto.resident_reserve + auto.max_live_candidates + auto.receive_capacity
+    assert auto.frontier_capacity == 16 * auto.rings_per_consume * auto.parents_per_slot
+    assert plan(shard_count=16, parents_per_slot=448).receive_capacity == 94080
     pinned = plan(shard_count=32)
     assert pinned == plan(parents_per_slot=256)
     assert pinned.bank_capacity == pinned.resident_reserve + pinned.max_live_candidates + pinned.receive_capacity
@@ -189,6 +191,36 @@ def test_bulk_geometry_compares_deeper_banks_before_smaller_banks_are_full():
     assert above.resident_reserve + above.max_live_candidates + above.receive_capacity <= above.bank_capacity
 
 
+def test_paged_bulk_ranker_prefers_supported_sibling_widths_and_preserves_manual_axes():
+    options = dict(rank_count=8, move_count=30, state_width=160,
+                   reuse_frontier=True, hbm_budget_bytes=16 << 30)
+
+    def layout(width, **pins):
+        plan = plan_permutation_search_geometry(**options, beam_width=width, **pins)
+        assert plan.resident_reserve + 8 * plan.parents_per_slot * 30 <= plan.bank_capacity
+        return plan.shard_count, plan.bank_capacity, plan.parents_per_slot
+
+    # Use the full eight-source wave; the first extra parent forces a new
+    # bank size or a different shard count even after rounding to 128 rows.
+    def limit(shards, bank):
+        return 8 * shards * (bank - 8 * 256 * 30)
+
+    assert layout(100_000_000) == (32, 524288, 256)
+    assert layout(limit(32, 524288)) == (32, 524288, 256)
+    assert layout(limit(32, 524288) + 1) == (32, 1048576, 256)
+    assert layout(236_978_176, parents_per_slot=256) == (32, 1048576, 256)
+    assert layout(236_978_176, shard_count=64, parents_per_slot=256) == (64, 524288, 256)
+    assert layout(236_978_176, shard_count=4, parents_per_slot=256) == (4, 8388608, 256)
+    assert layout(limit(32, 1048576)) == (32, 1048576, 256)
+    assert layout(limit(32, 1048576) + 1) == (64, 1048576, 256)
+    assert layout(300_000_000, parents_per_slot=256) == (64, 1048576, 256)
+    assert layout(470_253_568) == (64, 1048576, 256)
+    assert layout(limit(64, 1048576)) == (64, 1048576, 256)
+    assert layout(limit(64, 1048576) + 1) == (32, 2097152, 256)
+    assert layout(limit(32, 2097152)) == (32, 2097152, 256)
+    assert layout(limit(32, 2097152) + 1) == (32, 2097152, 192)
+
+
 def test_paged_geometry_budgets_the_selected_carrier_step_before_preparation():
     options = dict(rank_count=8, beam_width=505_413_632, move_count=30, state_width=160,
                    parents_per_slot=256, reuse_frontier=True)
@@ -322,6 +354,89 @@ def test_public_permutation_search_reuses_preparation_and_replays_distinct_start
     assert len(paths) == 1 and paths[0].path.moves == () and paths[0].replay.reached_goal
     assert session._session.pool.next_epoch == epoch
     assert all(state == 'Free' for _, state in session._session.pool.snapshot())
+
+
+def test_explicit_first_prefers_shorter_touch_path_and_reuses_the_session():
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    session = prepare_permutation_search(
+        [[0, 1], [1, 0]], [0, 1], lambda parents, _: jnp.zeros((parents.shape[0], 2)), (),
+        mesh=mesh, beam_width=4, max_steps=2, touch_bfs_radius=1, score_scale=1,
+        score_max_q=2, interpret=True, solution_mode='first', stop_on_found=False)
+    # Move 0 reaches a one-step neighbor. Move 1 reaches the goal directly.
+    result, solutions = session.search([1, 0])
+    assert result.status == 'stop' and result.depths_completed == 0
+    assert result.solved.attempted_by_rank == (2,)
+    assert len(solutions) == 1 and result.solved.hits == (solutions[0].path.hit,)
+    assert solutions[0].path.moves == (1,) and solutions[0].replay.reached_goal
+    root, solutions = session.search([0, 1])
+    assert root.status == 'already_at_goal' and not root.solved.hits
+    assert len(solutions) == 1 and solutions[0].path.moves == ()
+
+
+def test_explicit_first_reduces_competing_ranks_after_drain_and_rejects_failed_hits(monkeypatch):
+    from tpu_beam_search import beam_depth_driver as driver, beam_permutation_search as public
+    from tpu_beam_search.beam_final_publication import PublishedBeamDepth
+    from tpu_beam_search.beam_history import HistoryEntry
+
+    devices = jax.devices('cpu')[:2]
+    if len(devices) != 2:
+        pytest.skip('requires JAX_NUM_CPU_DEVICES=2')
+    mesh = jax.sharding.Mesh(np.asarray(devices), ('core',))
+    goal = np.arange(6, dtype=np.uint8)
+    moves = np.array([[1, 0, 2, 3, 4, 5], [0, 1, 3, 2, 4, 5], [0, 1, 2, 3, 5, 4]], np.int32)
+    start = goal[moves[0]][moves[1]]
+
+    def prepare(*args, **kwargs):
+        assert not kwargs['stop_on_found']  # keep all rings eligible until the depth vote
+        return driver.make_sharded_search_calls(*args, **kwargs)
+
+    monkeypatch.setattr(public, 'make_sharded_search_calls', prepare)
+    session = prepare_permutation_search(
+        moves, goal, lambda parents, _: jnp.zeros((parents.shape[0], 3)), (),
+        mesh=mesh, beam_width=4, max_steps=2, score_scale=1, score_max_q=6,
+        solution_mode='first', solved_capacity=128)
+
+    # Seed two local rank roots of a second depth. Rank 0 parent 1 solves
+    # via (0,1); rank 1 parent 0 solves via (1,0) and wins before route.
+    old = []
+    def seeded_depth(start, *, history):
+        frontiers, records = [], []
+        for device, prefixes in zip(devices, ((2, 0), (1,)), strict=True):
+            local = np.zeros(session._session.final_state_template.frontier.shape[1:], np.uint8)
+            local[:len(prefixes), :6] = start[moves[list(prefixes)]]
+            frontiers.append(jax.device_put(local, device))
+            records.append(tuple((idx, HistoryEntry(0, move)) for idx, move in enumerate(prefixes)))
+        history.append_all_rank_layer(records, target_counts=(2, 1), depth=0)
+        old.append(PublishedBeamDepth(1, tuple(frontiers), (2, 1), history))
+        return old[-1]
+
+    def drained(_calls, _pool, state, *_args, **kwargs):
+        assert int(kwargs['depth'][0]) == 2
+        controls = np.zeros(state.solved_control.shape, np.uint32)
+        arena = np.zeros(state.solved.shape, np.uint32)
+        controls[:, (0, 2), 0] = 1
+        arena[0, 4, :] = 1
+        arena[0, 7:9, :] = np.array([[1], [2]])
+        arena[1, 7:9, 0] = (0x10100, 2)
+        if status == 'solved_overflow':
+            controls[0, :2, 0] = (129, 1)
+        error = state.error.at[:, 0, 0].set(int(status == 'error'))
+        return state._replace(solved=jnp.asarray(arena), solved_control=jnp.asarray(controls),
+                              error=error), ()
+
+    monkeypatch.setattr(session._session, '_initial_depth', seeded_depth)
+    monkeypatch.setattr(driver, 'run_sharded_frontier_depth', drained)
+    for status in ('error', 'solved_overflow', 'stop'):
+        result, solutions = session.search(start)
+        assert result.status == status and result.published is old[-1]
+        assert result.solved.overflow_by_rank == (status == 'solved_overflow', False)
+        assert result.solved.hits == tuple(solution.path.hit for solution in solutions)
+        if status != 'stop':
+            assert not solutions
+    assert result.solved.attempted_by_rank == (1, 1)
+    assert np.all(np.asarray(result.round_state.stop)[:, 0, 0] == 1)
+    assert len(solutions) == 1 and solutions[0].path.hit.rank == 1
+    assert solutions[0].path.moves == (1, 0) and solutions[0].replay.reached_goal
 
 
 def test_public_bounded_collection_stops_before_publishing_the_terminal_depth():
