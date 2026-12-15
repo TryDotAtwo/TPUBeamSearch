@@ -19,6 +19,8 @@ _OP_INSTANCE = re.compile(r'(?:\.\d+)+$')
 _BITONIC = 'beam_external_bitonic_'
 _COMPARATOR_SHAPE = re.compile(r'\bu32\[([79]),\s*(\d+)\]')
 _S3_WIRE_ORDINALS = re.compile(r'(?:^|/)s3_wire_ordinals(?:/|$)')
+_S4_NATIVE_SCOPE = re.compile(
+    r'(?:^|/)(s4_single_native_16k|s4_dirty_native_16k|s4_native_merge_2|s4_native_merge_4|s4_fresh_batch)(?:/|$)')
 _OP_PHASES = {
     's4_merge': ('beam_s4_coranked_merge_tiles_sentinel', 'beam_s4_coranked_merge_batch'),
     's4_writeback': ('beam_s4_shard_writeback', 'beam_s4_records_hist_release'),
@@ -130,6 +132,12 @@ def _op_metadata(data, metadata, stat_names):
         return display, 'bitonic', (scope, planes, width)
     if _S3_WIRE_ORDINALS.search(call):
         return display, 's3_wire_ordinals', None
+    # The native S4 path has no external bitonic marker. Use its exact
+    # named scope, including the compactor and any full-hash retry. A pair
+    # and a group of four both use four physical sort rows.
+    native = _S4_NATIVE_SCOPE.search(call)
+    if native:
+        return display, native.group(1), None
     for phase, kernels in _OP_PHASES.items():
         if any(kernel in opcode for kernel in kernels):
             return display, phase, None
@@ -502,5 +510,6 @@ def summarize_candidate_xplane(path, *, first, stop, trace_start, total_windows,
                   'device-side waits. Top operation event sums may overlap. Host events are excluded. Consumer '
                   'operation unions use executed XLA Ops events with recognized metadata. S3 wire ordinals '
                   'cover the named packing and materialization scope. Unlisted operations or null comparator '
-                  'shapes indicate absent evidence. Counts are events, not full sort networks.'),
+                  'shapes indicate absent evidence. Native S4 scope times include their compaction and fallback '
+                  'operations. Counts are events, not full sort networks or committed jobs.'),
     }

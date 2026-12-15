@@ -347,8 +347,25 @@ def append_paged_balance(frontier, packed_rows, targets, count, offset, *, targe
     existing = jnp.take(frontier.locator, targets, mode='clip')
     valid = (targets >= 0) & (targets < limit) & (existing < 0)
     target_index = jnp.where(live & valid, targets.astype(jnp.int32), capacity)
-    unique = lax.sort(target_index)
-    duplicate = jnp.any((unique[1:] < capacity) & (unique[1:] == unique[:-1]))
+
+    # All lanes beyond count are the same out-of-range sentinel. Sorting
+    # those lanes costs a full response width even on an empty receiver.
+    # Keep a bounded shape ladder and return only a scalar from its branches;
+    # the single mutable arena remains outside all conditionals.
+    spans = [min(width, 128)]
+    while spans[-1] < width:
+        spans.append(min(width, spans[-1] * 4))
+
+    def duplicate_span(span):
+        def check(indices):
+            unique = lax.sort(indices[:span])
+            return jnp.any((unique[1:] < capacity) & (unique[1:] == unique[:-1]))
+        return check
+
+    branch = jnp.sum(count > jnp.asarray(spans[:-1], jnp.int32), dtype=jnp.int32)
+    duplicate = lax.cond(count > 1,
+        lambda indices: lax.switch(branch, tuple(duplicate_span(span) for span in spans), indices),
+        lambda _: jnp.bool_(False), target_index)
     error = (duplicate | jnp.any(live & ~valid) | (limit < 0) | (limit > capacity)
              | (count < 0) | (count > width) | (offset < 0) | (offset > limit)
              | (count > limit - offset))

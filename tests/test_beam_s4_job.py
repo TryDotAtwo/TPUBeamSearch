@@ -56,6 +56,47 @@ def test_s4_clean_filter_uses_ordered_tiles_and_returns_exact_records_and_neutra
     assert executions == [(1, 8, width)]
 
 
+def test_native_dirty_tail_merges_into_unaligned_clean_prefix(monkeypatch):
+    from tpu_beam_search import beam_s4_commit as s4
+
+    width, clean, dirty, limit = 32768, 16900, 8205, 12
+    total = clean + dirty
+    words = np.zeros((8, width), np.uint32)
+    lanes = np.arange(total, dtype=np.uint32)
+    # Repeated high halves, duplicates within the tail and across the seam.
+    hashes = np.where(lanes < clean, lanes, 15000 + lanes % 5000)
+    words[3, :total], words[0, :total] = hashes // 4, hashes % 4
+    words[4, :total] = 131071 - lanes
+    words[6, :total] = lanes % 17
+    words[7, :total] = ((lanes % 8) << 16) | (7 << 8) | (lanes % 30)
+    words[6, total:] = 0  # Unwritten tail must not enter the sort.
+
+    live = np.flatnonzero(words[6, :total] <= limit)
+    order = live[np.lexsort(tuple(words[i, live] for i in (7, 4, 5, 6, 0, 1, 2, 3)))]
+    winners = order[np.r_[True, np.any(words[:4, order[1:]] != words[:4, order[:-1]], axis=0)]]
+    expected = np.zeros_like(words)
+    expected[6] = np.uint32(0xffffffff)
+    expected[:, :len(winners)] = words[:, winners]
+    native = s4.sort_s4_batch
+    observed = []
+
+    def observe(rows, clean_counts, dirty_counts, threshold, **kwargs):
+        observed.append((rows.shape, int(dirty_counts[0])))
+        return native(rows, clean_counts, dirty_counts, threshold, **kwargs)
+
+    monkeypatch.setattr(s4, 'sort_s4_batch', observe)
+    prepare = s4.make_s4_record_preparer(
+        bins=32, compact_histograms=True, interpret=False, native_dirty_16k=True)
+    with jax.disable_jit():
+        actual, histogram, count = prepare(
+            jnp.asarray(words), jnp.asarray([total], jnp.uint32), jnp.uint32(clean),
+            jnp.asarray([limit], jnp.uint32), dirty_width=16384)
+    assert observed == [((1, 8, 16384), dirty)]
+    assert int(count[0, 0]) == int(histogram[0, width]) == len(winners)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(histogram[0, :width], np.sort(expected[6]))
+
+
 def test_reserved_s4_job_dedups_clean_dirty_and_publishes_matching_histogram():
     from tpu_beam_search import beam_s4_commit as module
     assert hasattr(module,'pallas_run_reserved_s4')

@@ -395,6 +395,29 @@ def _capture_paired_frontier(published, directory):
     }
 
 
+def _paired_reference_layers(path):
+    """Reuse the accepted scale report, without downloading the full snapshots."""
+    if path is None:
+        return None
+    reference = json.loads(path.read_text(encoding="utf-8"))
+    if reference.get("status") != "passed":
+        raise ValueError("paired reference must be a successful scale run")
+    return {layer["attempted_depth"]: layer for layer in reference["layers"]
+            if layer.get("full") and "paired_input" in layer}
+
+
+def _check_paired_input(reference, captured):
+    depth = captured["attempted_depth"]
+    if depth not in reference:
+        raise ValueError(f"no paired reference for depth {depth}")
+    layer = reference[depth]
+    expected = layer["paired_input"]
+    for key in ("input_depth", "counts", "shape", "logical_frontier_sha256", "frontier_sha256"):
+        if captured[key] != expected[key]:
+            raise ValueError(f"paired input mismatch before depth {depth} in {key}")
+    return layer
+
+
 def _paired_history_samples(published, *, initial_state, puzzle):
     """Replay bounded output rows selected from actual cross-rank backpointers."""
     targets = []
@@ -1103,6 +1126,8 @@ def run_scale(args, report, target, started):
         replay_sharded_search_result,
     )
 
+    report["stage"] = "paired_reference"
+    paired_reference = _paired_reference_layers(args.paired_reference)
     report["stage"] = "tpu_discovery"
     save_report(report, target)
     devices = jax.local_devices(backend="tpu")
@@ -1242,7 +1267,8 @@ def run_scale(args, report, target, started):
                 report["stage"] = "full_layer"
             phase_profile = None
             candidate_profile = None
-            if args.profile_paged_phases and input_count == args.beam and not profiled_paged:
+            if (args.profile_paged_phases and input_count == args.beam and not profiled_paged
+                    and (args.paired_frontier_directory is None or len(full_layers) == args.full_layers - 1)):
                 profiled_paged = True
                 request_tables = {}
                 phase_profile = {
@@ -1265,8 +1291,15 @@ def run_scale(args, report, target, started):
                 report["in_flight_layer"]["candidate_xplane_profile"] = candidate_profile
                 traced_candidates = True
             paired_input = None
-            if args.paired_frontier_directory is not None and input_count == args.beam:
+            reference_layer = None
+            if (args.paired_frontier_directory is not None and input_count == args.beam
+                    and candidate_profile is None):
                 paired_input = _capture_paired_frontier(previous, args.paired_frontier_directory)
+                if paired_reference is not None:
+                    report["stage"] = "compare_paired_input"
+                    report["in_flight_layer"]["paired_input"] = paired_input
+                    reference_layer = _check_paired_input(paired_reference, paired_input)
+                    report["stage"] = "full_layer"
             save_report(report, target)
             compile_events.clear()
             layer_started = perf_counter()
@@ -1319,6 +1352,12 @@ def run_scale(args, report, target, started):
                 if full:
                     sample["paired_replay"] = _paired_history_samples(
                         current, initial_state=task.initial_state, puzzle=puzzle)
+                    if reference_layer is not None:
+                        report["stage"] = "compare_paired_replay"
+                        if reference_layer["paired_replay"] != sample["paired_replay"]:
+                            report["in_flight_layer"]["paired_replay"] = sample["paired_replay"]
+                            raise ValueError(f"paired replay mismatch after depth {current.depth}")
+                        sample["paired_reference_matched"] = True
             if candidate_profile is not None:
                 # Close schedules the CPU-only summary. Its join and the small
                 # terminal-report copy are outside the layer timing above.
@@ -1447,7 +1486,9 @@ def main(argv=None):
     parser.add_argument("--history-directory", type=Path,
                         help="retain accepted history in unique file-backed storage beneath this directory")
     parser.add_argument("--paired-frontier-directory", type=Path,
-                        help="save exact balanced full-depth inputs outside the timer for a same-VM participant comparison")
+                        help="save exact untraced full-depth inputs outside the timer, before any trailing candidate profile")
+    parser.add_argument("--paired-reference", type=Path,
+                        help="compare captured inputs and sampled output paths to an earlier scale JSON")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--artifact-gcs-prefix",
                         help="after numerical timing, export reports/native profiles and the configured trusted JAX cache to gs://bucket/prefix")
@@ -1476,7 +1517,7 @@ def main(argv=None):
     parser.add_argument("--packed-frontier-moves", action="store_true",
                         help="apply moves directly to packed words during paged finalization")
     parser.add_argument("--profile-paged-phases", action="store_true",
-                        help="report wall time at existing phase boundaries for one full-width paged attempt")
+                        help="report wall time at existing phase boundaries on the last full attempt in paired mode, first otherwise")
     parser.add_argument("--paged-final-trace", action="store_true",
                         help="capture native XPlane from paged apply through its existing ready boundary; requires --profile-paged-phases")
     parser.add_argument("--candidate-trace-windows", type=positive_int, metavar="N",
@@ -1520,10 +1561,21 @@ def main(argv=None):
                                       or args.profile_paged_phases or args.verify_all_frontier_bytes
                                       or args.candidate_trace_windows is not None):
         parser.error("--verify-paged-rollback requires --reuse-frontier --beam 1000 --chips 8 and runs separately from width checks")
-    if args.paired_frontier_directory is not None and (
-            args.beam == "max" or args.verify_paged_rollback or args.profile_paged_phases
-            or args.paged_final_trace or args.candidate_trace_windows is not None):
-        parser.error("paired frontier capture requires an ordinary numeric untraced run")
+    if args.paired_reference is not None:
+        if args.paired_frontier_directory is None:
+            parser.error("--paired-reference requires --paired-frontier-directory")
+        if args.paired_reference.resolve() == (args.output / _SCALE_REPORT).resolve():
+            parser.error("paired reference must be separate from the new output")
+    if args.paired_frontier_directory is not None:
+        if (args.beam == "max" or args.verify_paged_rollback or args.paged_final_trace):
+            parser.error("paired frontier capture requires ordinary numeric layers")
+        if args.profile_paged_phases and (args.full_layers < 2 or args.candidate_trace_windows is not None):
+            parser.error("paired phase timing needs its own last layer after ordinary samples")
+        # A separate last layer can use the loaded executable for XPlane.
+        # No paired sample may run during or after profiler startup.
+        if args.candidate_trace_windows is not None and not (
+                0 < args.candidate_trace_after_full_layers == args.full_layers - 1):
+            parser.error("paired frontier capture allows a candidate trace only on a separate last layer")
     capacity = args.beam == "max" and not args._capacity_probe
     if (capacity or args._capacity_probe) and (args.profile_paged_phases or args.verify_all_frontier_bytes
                                             or args.candidate_trace_windows is not None):

@@ -186,7 +186,7 @@ def test_scale_paged_profile_preserves_final_path_and_times_history(tmp_path, mo
     assert profile['seconds'] == expected
 
 
-@pytest.mark.parametrize("mode", ["uploaded", "failed", "timeout", "numeric_failure", "unset"])
+@pytest.mark.parametrize("mode", ["uploaded", "failed", "timeout", "numeric_failure", "unset", "trailing"])
 def test_scale_cli_exports_terminal_artifacts(tmp_path, monkeypatch, capsys, mode):
     import subprocess
     import tarfile
@@ -204,6 +204,9 @@ def test_scale_cli_exports_terminal_artifacts(tmp_path, monkeypatch, capsys, mod
 
     def search(args, report, target, started):
         assert args.paged_final_trace == (mode == 'unset')
+        if mode == 'trailing':
+            assert args.paired_frontier_directory == tmp_path / "inputs"
+            assert args.candidate_trace_after_full_layers == 3 and args.full_layers == 4
         report["stage"] = "full_layer"
         profile = output / "candidate-xplane" / "sample"
         profile.mkdir(parents=True)
@@ -248,7 +251,16 @@ def test_scale_cli_exports_terminal_artifacts(tmp_path, monkeypatch, capsys, mod
     monkeypatch.setattr(scale.subprocess, "run", transport)
     argv = ["--dataset", "fixture", "--artgor-source", "fixture", "--output", str(output),
             "--deadline-seconds", "20"]
-    if mode != "unset":
+    if mode == "trailing":
+        argv += ["--beam", "1048576", "--full-layers", "4", "--reuse-frontier",
+                 "--paired-frontier-directory", str(tmp_path / "inputs"),
+                 "--candidate-trace-windows", "32"]
+        with pytest.raises(SystemExit) as mixed:
+            scale.main(argv + ["--candidate-trace-after-full-layers", "2"])
+        assert mixed.value.code == 2 and "separate last layer" in capsys.readouterr().err
+        assert not output.exists()
+        argv += ["--candidate-trace-after-full-layers", "3"]
+    elif mode != "unset":
         argv += ["--artifact-gcs-prefix", "gs://existing-bucket/scale"]
     else:
         with pytest.raises(SystemExit) as missing_profile:
@@ -265,7 +277,7 @@ def test_scale_cli_exports_terminal_artifacts(tmp_path, monkeypatch, capsys, mod
     report = json.loads((output / scale._SCALE_REPORT).read_text())
     assert report["wall_seconds"] == 7.0
     assert report["status"] == ("failed" if mode == "numeric_failure" else "passed")
-    if mode == "unset":
+    if mode in ("unset", "trailing"):
         assert commands == [] and "artifact_export" not in report
     else:
         assert [command[0] for command in commands] == ["tar", "tar", "gcloud"]
@@ -300,8 +312,13 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
     bitonic = 'beam_external_bitonic_tile_s1048576'
     bitonic_call = 'jit(call_owned)/jit(consume_local)/shard_map/s4_wide_provenance'
     wire_call = 'jit(call_owned)/jit(consume_local)/shard_map/s3_wire_ordinals'
+    native_call = 'jit(call_owned)/jit(consume_local)/shard_map/while/body'
     stat_names = ('hlo_category', 'source', 'tf_op', 'shape_with_layout')
     op_metadata = {
+        'native-single': ('single', 'single', {'tf_op': f'{native_call}/s4_single_native_16k/sort:'}),
+        'native-pair': ('pair', 'pair', {'tf_op': f'{native_call}/s4_native_merge_2/sort:'}),
+        'native-four': ('four', 'four', {'tf_op': f'{native_call}/s4_native_merge_4/sort:'}),
+        'native-other': ('other', 'other', {'tf_op': f'{native_call}/s4_native_merge_24/sort:'}),
         'ordinary-s4': ('while.5 = (u32[64,8,1048576]) while(...)', 'while.5', {
             'hlo_category': 'while', 'source': 'beam_s4_s5_service.py:240',
             'tf_op': 'jit(call_owned)/jit(consume_local)/shard_map/while:'}),
@@ -353,6 +370,8 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
                ('wire-fusion', 16, 22), ('wire-fusion', 21, 24),
                (ici, 33, 36), (validate, 34, 36), (scatter, 35, 37),
                (merge, 37, 39), (writeback, 39, 40),
+               ('native-single', 39, 41), ('native-pair', 21, 25), ('native-other', 26, 29),
+               ('native-four', 32, 35), ('native-four', 34, 38),
                ('apply-deficit', 48, 56), ('apply-deficit', 54, 59),
                ('apply-balance', 58, 70), ('apply-balance', 58, 69),
                ('apply-preview', 66, 67), ('apply-no-metadata', 73, 79)]
@@ -412,6 +431,9 @@ def test_scale_candidate_trace_close_saves_device_summary(tmp_path):
         ]
         assert rank['confirmed_consumer_ops'] == {
             's4_bitonic': {'event_count': 2, 'clipped_union_seconds': 0.005},
+            's4_single_native_16k': {'event_count': 1, 'clipped_union_seconds': 0.001},
+            's4_native_merge_2': {'event_count': 1, 'clipped_union_seconds': 0.004},
+            's4_native_merge_4': {'event_count': 2, 'clipped_union_seconds': 0.006},
             's4_merge': {'event_count': 1, 'clipped_union_seconds': 0.002},
             's4_writeback': {'event_count': 1, 'clipped_union_seconds': 0.001},
             's3_ici_exchange': {'event_count': 1, 'clipped_union_seconds': 0.003},
@@ -1918,6 +1940,19 @@ def test_paired_scale_capture_feeds_eight_rank_participant_preflight(tmp_path, m
     assert captured['frontier_sha256'] == hashlib.sha256(rows.tobytes()).hexdigest()
     assert captured['logical_frontier_sha256'] == hashlib.sha256(rows[:, :, :150].tobytes()).hexdigest()
     assert seen == [(rank, [0, 1, 2, 3]) for rank in range(8)]
+    reference_file = tmp_path / 'reference.json'
+    reference_file.write_text(json.dumps({
+        'status': 'passed',
+        'layers': [{'attempted_depth': 8, 'full': True, 'paired_input': captured}],
+    }))
+    reference = scale._paired_reference_layers(reference_file)
+    assert scale._check_paired_input(reference, captured)['attempted_depth'] == 8
+    # Counts and early sampled rows are unchanged when a later rank repeats a parent.
+    repeated = rows.copy()
+    repeated[-1, 1] = repeated[-1, 0]
+    bad = SimpleNamespace(depth=7, counts=(4,) * 8, frontiers=repeated)
+    with pytest.raises(ValueError, match='before depth 8 in logical_frontier_sha256'):
+        scale._check_paired_input(reference, scale._capture_paired_frontier(bad, tmp_path / 'bad'))
     args = SimpleNamespace(ranks=8, b_local=4, internal_bs=4, frontier=Path(captured['path']),
                            history=None, incoming_moves=None)
     states, history, incoming = participant.prepare_inputs(args)

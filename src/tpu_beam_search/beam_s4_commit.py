@@ -8,7 +8,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from .beam_s4_histogram import compact_score_histogram, pallas_score_histogram
-from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty
+from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, sort_s4_batch
 
 
 def s4_sort_widths(capacity):
@@ -51,7 +51,8 @@ def make_s4_winner_selector(*, interpret, packed_sort_tile_candidates=128,
 
 
 def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
-                       sort_records, interpret, pack_wide_provenance=False):
+                       sort_records, interpret, pack_wide_provenance=False,
+                       native_dirty_16k=False):
     """Prepare exact winner records without updating any resident buffers."""
     width = words.shape[1]
     dirty_count = count[0] - clean_count
@@ -74,8 +75,17 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
             # A dynamic slice would clamp the start of a partial tail.
             dirty_indices = clean_count.astype(jnp.int32) + jnp.arange(dirty_width)
             dirty = jnp.take(words, dirty_indices, axis=1, mode='clip')
-            records, unique = sort_records(
-                dirty, dirty_count[None], cutoff, interpret=interpret)
+            if native_dirty_16k and dirty_width == 16384:
+                # The 32K merge has a validated, sorted clean prefix. Reuse
+                # the single-job TPU sorter only on the bounded dirty tail.
+                with jax.named_scope('s4_dirty_native_16k'):
+                    rows, sizes = sort_s4_batch(
+                        dirty[None], jnp.zeros((1,), jnp.uint32), dirty_count[None],
+                        cutoff, eight_rank_routes=True)
+                    records, unique = rows[0], sizes[0]
+            else:
+                records, unique = sort_records(
+                    dirty, dirty_count[None], cutoff, interpret=interpret)
             return merge_sorted_dirty(words, clean_count, cutoff[0], records, unique[0, 0],
                                       interpret=interpret)
 
@@ -89,14 +99,16 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
 
 
 def make_s4_record_preparer(*, bins, compact_histograms, interpret, pack_wide_provenance=False,
-                            packed_sort_tile_candidates=128, direct_packed_reconstruction=False):
+                            packed_sort_tile_candidates=128, direct_packed_reconstruction=False,
+                            native_dirty_16k=False):
     select = make_s4_winner_selector(interpret=interpret,
         packed_sort_tile_candidates=packed_sort_tile_candidates,
         direct_packed_reconstruction=direct_packed_reconstruction)
 
     def prepare(words, count, clean_count, cutoff, *, dirty_width):
         records, unique = select(words, count, clean_count, cutoff, dirty_width=dirty_width,
-                                 pack_wide_provenance=pack_wide_provenance)
+                                 pack_wide_provenance=pack_wide_provenance,
+                                 native_dirty_16k=native_dirty_16k)
         if compact_histograms:
             histogram = compact_score_histogram(records, unique[:, 0], bins=bins)
         else:

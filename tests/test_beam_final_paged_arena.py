@@ -96,7 +96,7 @@ def test_full_arena_retires_shrinking_pages_before_fanout_and_appends_partial_ti
         grandchildren)
 
 
-def test_root_padding_zero_edges_and_duplicate_append_leave_old_bytes_intact():
+def test_root_padding_zero_edges_and_duplicate_append_leave_old_bytes_intact(monkeypatch):
     _, raw, generators, codec = _fixture(1)
     packed = pack_cube555_frontier(raw, codec)
     arena = create_paged_frontier(256, packed=packed)
@@ -124,6 +124,41 @@ def test_root_padding_zero_edges_and_duplicate_append_leave_old_bytes_intact():
     assert bool(duplicate.error)
     np.testing.assert_array_equal(jax.jit(materialize_paged_locals)(arena, duplicate, generators).arena,
                                   arena.arena)
+
+    # A real eight-rank response has 8 * 4096 fixed slots. Only the live
+    # prefix needs duplicate detection, and poisoned padding must not count.
+    from tpu_beam_search import beam_final_paged_arena as module
+
+    spans_seen = []
+    real_sort = module.lax.sort
+
+    def observe_sort(values, **options):
+        jax.debug.callback(lambda span: spans_seen.append(int(span)), values.shape[0])
+        return real_sort(values, **options)
+
+    monkeypatch.setattr(module.lax, 'sort', observe_sort)
+    chunk_width = 8 * 4096
+    incoming = jnp.broadcast_to(jnp.asarray(packed), (chunk_width, 96))
+    targets = jnp.zeros((chunk_width,), jnp.int32).at[:129].set(jnp.arange(1, 130))
+    append = jax.jit(lambda rows, selected, count: append_paged_balance(
+        arena, rows, selected, count, 1))
+    for count in (0, 1, 129):
+        received, error = append(incoming, targets, jnp.int32(count))
+        assert not bool(error)
+        np.testing.assert_array_equal(
+            gather_paged_frontier(received, jnp.arange(count + 1)),
+            np.broadcast_to(packed, (count + 1, 96)))
+        if count == 0:
+            np.testing.assert_array_equal(received.arena, arena.arena)
+            np.testing.assert_array_equal(received.locator, arena.locator)
+
+    # The duplicate at lane 128 must remain visible across the first rung.
+    received, error = append(incoming, targets.at[128].set(1), jnp.int32(129))
+    assert bool(error)
+    np.testing.assert_array_equal(received.arena, arena.arena)
+    np.testing.assert_array_equal(received.locator, arena.locator)
+    jax.effects_barrier()
+    assert spans_seen == [512, 512]
 
 
 def test_counted_balance_materialization_matches_dense_with_reordered_pages_and_zero_tail():

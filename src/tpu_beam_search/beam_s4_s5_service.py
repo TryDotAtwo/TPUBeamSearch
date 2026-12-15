@@ -147,7 +147,7 @@ def _prepare_single_resident_s4(a, b, shard, slot, clean, count, threshold, *, b
                                 interpret):
     capacity = a.shape[2]
     prepare = make_s4_record_preparer(bins=bins, compact_histograms=True, interpret=interpret,
-        pack_wide_provenance=True,
+        pack_wide_provenance=True, native_dirty_16k=capacity == 131072,
         packed_sort_tile_candidates=(
             _ORDINARY_PACKED_S4_SORT_TILE_CANDIDATES if capacity >= 1048576 else 128),
         direct_packed_reconstruction=_ORDINARY_PACKED_S4_DIRECT_RECONSTRUCTION)

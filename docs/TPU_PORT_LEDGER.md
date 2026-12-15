@@ -11742,3 +11742,82 @@ The two scale reports are in the sibling `results/scale` and `results/speed2`
 directories. The per-rank profile analysis is `prior-k1m-rank-timing.json`
 and refers to A. The archived participant report remains the paired reference
 recorded on December 14.
+
+### 2026-12-15 — paired full-input check and S4 tail sorting on eight v5e
+
+An experimental change grouped two or four ready jobs whenever each whole
+sibling fit in 16,384 rows, including fresh siblings just over 8,192 dirty
+rows. Local serial and grouped tests agreed on all records and controls.
+The physical search still published 1,048,576 rows, released all slots
+and reconstructed its sampled paths, but its first full frontier contained
+only 1,011,033 distinct states. The control had 1,048,576. Against control,
+37,774 logical rows differed at depth 5. Inverting the 30 legal moves on
+those rows found only eight parents covering all 240 differing child
+patterns. The comparison used all 150 logical bytes per state. The physical
+point at which the parent information diverged remains unresolved.
+
+Reverting the broader grouping alone restored all three measured inputs and
+the six sampled output paths on the same VM. The 1.386382 s grouped median
+is excluded. The control kept the paged balance duplicate check that skips
+sorting for zero or one received row, otherwise sorting only a covering
+prefix with sentinel padding. The control median of 1.416404 s is close to
+C on the previous VM. No speed gain is attributed to the duplicate check.
+
+Paired runs now accept `--paired-reference` pointing at an earlier successful
+scale report. Before timing the next layer, the driver compares rank counts,
+shape and the existing digests of the ordered logical and storage bytes.
+It compares sampled paths after synchronization outside the timer. The check
+rejected the archived grouped report before depth 6 and accepted C. The
+first comparison run without a reference remains supported. With paired
+capture, `--profile-paged-phases` samples the last full layer only and
+excludes it from the ordinary median. A trailing candidate XPlane instead
+uses `--candidate-trace-after-full-layers 3 --candidate-trace-windows 32`
+with four requested layers. It skips snapshot capture on that final layer.
+
+The separate diagnostic XPlane of the rejected variant covered all 32
+windows on all eight ranks. The per-ring maximum of named S4 intervals
+summed to 496.607 ms. The corresponding total for the nested bitonic
+intervals was 308.565 ms. On rank 0 there were 4,032 passes for 112 sorts
+on nine planes of 16,384 rows. The source still sorted the dirty tail this
+way before merging it into a sorted prefix in a 32,768-row job. These
+intervals identify a candidate for replacement. They are overlapping
+observations on a different trajectory and cannot predict a speedup.
+
+For B=131,072, a sorted clean prefix and a nonempty dirty tail with a
+16,384-row sort span, the service now sends just the dirty rows through
+the single-job native S4 sort. The original clean/dirty merge and histogram
+commit still run. Unsorted clean prefixes fall back to sorting the full
+live extent. The local regression uses 16,900 clean and 8,205 dirty rows,
+cross-boundary duplicates, collisions in the high hash half, a cutoff and
+poisoned padding. It checks all eight words and the complete score row.
+
+| Run | Setup s | Depth 1 s | Backend compilation s in depth 1 | Depths 6 / 7 / 8 s | Median s |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Control, original S4 | 12.167 | 494.068 | 325.868 | 1.416404 / 1.434505 / 1.342395 | 1.416404 |
+| Native tail, replacement VM | 13.264 | 476.622 | 302.256 | 1.089632 / 1.069486 / 1.019158 | 1.069486 |
+
+Both runs used the same eight-v5e device layout, model, input, runtime
+versions, seed and geometry. The original lease had expired. No result
+from its unfinished transfer is counted. Across the two VMs, latency fell
+24.49% and throughput rose 1.324×. Each timed depth consumed and published
+1,048,576 states with ready history and zero recorded compilation events.
+The accepted input bytes on depths 6 through 9 include the complete
+ordered outputs of depths 5 through 8. All eight sampled cross-rank paths
+matched the control, two per layer. All 32 pool slots were free. These
+checks do not establish every parent pointer in the full beam.
+
+Depth 9 was measured separately at the existing driver boundaries.
+Candidate S1–S5 took 590.42 ms, final selection/routing 80.68 ms, birth
+planning 16.60 ms and materialization through readiness 238.22 ms. The
+remaining wait for history was 3.22 ms. Its 952.56 ms total is excluded
+from the three-layer median. The archived participant's 858.41 ms on
+the same first three inputs remains faster, with different selection and
+history rules. The port needs 2.49× more throughput to reach 429.20 ms.
+
+To reproduce the native tail measurement with the command above, replace
+`--full-layers 3 --_capacity-probe` with `--full-layers 4 --profile-paged-phases
+--paired-reference "$CONTROL_JSON"`. For an initial reference use four
+ordinary full layers without either option. The control and new results
+are under `.tmp/v5e8-speed-20261215/{grouped-s4/results/control,dirty-tail/results/scale}`.
+The first eight-chip notebook cache and subsequent AOT archive remain
+separate frozen profiles.
