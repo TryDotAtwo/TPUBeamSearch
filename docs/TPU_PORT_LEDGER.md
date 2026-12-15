@@ -12184,3 +12184,110 @@ At five retained bytes per record the projected payload is
 a fixed horizon and requires sufficient storage. The Kaggle notebook's
 short replay does not test that amount of history.
 
+
+### Eight-v5e combined search and standalone executable reuse
+
+The integrated source is in commit `19bf513f`. The default P512 run combines
+the packed ordinal sort, the guarded retirement key, disjoint outbound
+DMA and the one-arena materializer. The second arm changes only input
+feature extraction via `TPUBS_EXPERIMENTAL_WORD_FEATURES=1`. It reads
+compact words in the window producer. This option is off by default.
+
+| Run | Depth 6 / 7 / 8 (ms) | Median (ms) | Setup (s) | First depth including compile (s) | Backend compile (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| wave-notebook/scale, ordinary | 577.69 / 531.81 / 507.19 | 531.814 | 12.190 | 482.608 | 316.873 |
+| wave-direct/scale, word features | 568.53 / 520.26 / 498.81 | 520.264 | 13.737 | 501.942 | 333.461 |
+
+Both runs had 16 windows of 16 rings on every full layer. Both matched
+the paired input check, completed publication and sampled byte replay,
+and drained the 32 slots. The archived participant median of 858.408 ms
+gives 1.614× and 1.650×, with different selection and retained history.
+The direct variant is 91.060 ms over the 429.204 ms target. It won on
+all three inputs. A single pair per input cannot establish the variance.
+Dividing the same 51.776 useful Dense TFLOP by the full layer gives
+97.36 and 99.52 TFLOP/s, or 6.18% and 6.31% of the nominal BF16 peak
+of eight chips. These are workload ratios, not measured MXU occupancy.
+
+The extra ninth layer ran with phase barriers. On the ordinary path
+it took 497.38 ms, including 366.19 ms in candidates, 25.61 ms in
+selection and routing, 15.37 ms in birth planning and 63.28 ms in
+materialization. Waiting for history took 2.94 ms. The direct path
+took 488.24 ms overall, including 358.85 ms in candidates. The prior
+P448 trace found only 5.55 ms in three votes after the last chip joined,
+summed over 293 rings. Removing votes would leave the S4 work and move
+the wait to another collective. Genuine device overlap remains open.
+
+The first combined launcher (`wave-fusion`) requested incompatible
+capture and trace options and produced no timed layer. Later runs kept
+phase measurement outside the three timing samples. The separate 32-ring
+attempt in `wave-direct` stopped in validation before compilation because
+the shipped scheduler admits at most 16 rings per window.
+
+### Two full 300-million-parent searches
+
+Both used 8 v5e, S64/B1048576, 16 rings, peer waves of four,
+4,096-row final chunks, a paged 96-byte frontier and five-byte disk
+history. The fixed scramble had 4,096 moves at seed 20261204. The only
+Python source difference between these bundles was the K=1,048,576
+default P512 choice. Both jobs pinned K=300,000,000 and their own P.
+Thus the new small-width branch was inactive. This pair also predates
+the integrated outbound DMA change. Compare these two arms to each other.
+
+| Run | P | Setup (s) | Cold depth 1 / backend (s) | Depth 8 (s) | Max rank allocator bytes | Projected wall time for 111 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| wave-geometry | 448 | 13.325 | 586.169 / 396.656 | 358.281228 | 11,800,146,944 | 10:37:47 |
+| wave-bank-p256 | 256 | 13.704 | 592.751 / 397.427 | 412.386996 | 11,789,646,848 | 12:12:29 |
+
+Each chip began and ended the measured layer with 37,500,000 records.
+Both jobs scored 9 billion live children, passed the sampled byte replay
+and had ready history, 32 free slots and zero compile events on depth 8.
+P448 took 13.12% less time at this width. This compares complete searches
+at two ring sizes. Different grouping can affect the active threshold
+and tie provenance. Exact equality of all 300 million records across
+these two runs was not tested.
+
+The P448 projection is 13.325 + 1,351.185 + 103 × 358.281228 seconds.
+P256 is 13.704 + 1,459.812 + 103 × 412.386996 seconds. Both retained
+4,292,879,665 bytes through depth 8 and would need 158,792,879,665
+payload bytes by depth 111 plus filesystem overhead. Single measured
+full layers leave no spread estimate. The 111-step horizon is empirical.
+The time-only frontiers among measurements are K=236,978,176 within
+nine hours and K=300,000,000 within 11.5 hours. These estimates do not
+establish absolute maxima, available Kaggle disk or wall time in Kaggle.
+
+After selecting the sibling layout the host planner now widens P256
+to P448 on the same automatic S64/B1M family when the balanced resident
+is above 524,288 and at most 585,938. The latter is the measured upper
+occupancy, including frontier alignment. It still checks the full local
+and seven-peer reserve, obeys explicit pins and keeps the previous plan
+for the maximum-width query. The regression covers the selected layout,
+an explicit P256 and the next wider tile. This host-only policy update
+postdates the frozen executable kit. The kit's fixed K100M profile
+continues to use P256 and is distributed with its exact input archive.
+
+
+### Frozen S32 K100M notebook
+
+The input ZIP in `19bf513f` supplies `source.tar.gz` with digest prefix
+`d6931acb`. The precompiled profile uses Python 3.12, JAX and jaxlib
+0.10.2, libtpu 0.0.42.1 and zstandard 0.25.0. The eight-chip fingerprint
+is 4820510258993224468. Its static profile is S32/B524288, P256, window
+16, peer batch four, packed moves and 4,096-row chunks. Loading the
+separate owned AOT executable is part of this profile.
+
+On Google Cloud the export process took 557.337 s (537.621 s search).
+The subsequent backend-cache build took 81.495 s. A new process with
+the resulting trusted archive in a fresh writable cache took 63.017 s,
+including 30.259 s search. The owned program loaded, 72/72 required
+cache keys hit and the search compiled no new programs. Row 40 reached
+the target via `f1,-f3,f0,d0` and passed CPU replay. There were 17,790
+live states in the last published frontier. The result measures startup
+and correctness on a short search at capacity K100M.
+
+Kaggle Datasets recursively expanded the uploaded archives on the first
+import. The second dataset revision retains both byte streams under
+filenames ending in `.bin`. The only change in the import notebook is
+attachment discovery, which still rejects ambiguous inputs. The two
+forms pass the actual notebook loader with the bundled public API. This
+packaging fix does not regenerate the source archive or compiled seed.
+

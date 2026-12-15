@@ -13,20 +13,20 @@ modes have been exercised on CPU, TPU or matched CUDA and TPU inputs.
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
 | Trained short searches | Two T4 and two TPU ranks each solved all 12 inputs on the [fixed quality panel](benchmarks/beam_cube555_trained_quality_panel.py). All 24 paths replayed, 12 lengths matched and 8 move sequences matched. Three inputs are original rows and nine use fixed prefixes. |
-| Participant speed comparison | Eight v5e chips, K=1,048,576, one 96-byte frontier. The 32K ordinal sort measured 0.5466 s per ready layer at S16/P448. The archived participant took 0.8584 s on the same three inputs with different selection and history rules. The ratio is 1.57×. The 2× target is 0.4292 s. The older 2.30× result used four chips and wide160. |
-| Precompiled notebook | The current frozen K100M eight-v5e kit passed AOT export/load and fresh archive-only replay on Google Cloud: 72/72 cache hits, no new compilation, replay-valid row40 in 33.9 s (67.1 s process). Separately, the earlier S64 notebook completed on all eight actual Kaggle TPU chips: 77/77 cache hits, no misses, replay-valid row40 in 68.5 s (92.9 s fresh process). Both are shallow searches at static K100M profiles; saturated K100M speed and interchangeability of their caches are unverified. |
+| Participant speed comparison | On eight v5e chips at K=1,048,576 the S16/P512 engine completed a layer in 531.81 ms. With `TPUBS_EXPERIMENTAL_WORD_FEATURES=1` it took 520.26 ms. The archived participant took 858.41 ms on the same three inputs with different selection and history rules. The ratios are 1.61× and 1.65×. The 2× target is 429.20 ms. The older 2.30× result used four chips and wide160. |
+| Precompiled notebook | On eight Google Cloud v5e chips the [shipped notebook](notebooks/cube555_tpu_beam_q.ipynb) loaded the S32 executable and recorded 72/72 fresh-process cache hits with zero new compilations. Row 40 took 30.26 s in search and 63.02 s for the fresh process. Replay reached the goal via `f1,-f3,f0,d0`. |
 
 The current priority is ordinary full-layer speed and notebook delivery. The
 [port ledger](docs/TPU_PORT_LEDGER.md) preserves the exact source, hardware,
 input and validation scope of each result. A local change does not inherit a
 physical acceptance from an older bundle.
 
-The [Kaggle notebook run](https://www.kaggle.com/code/trydotatwo/tpubeamsearch-kaggle-tpu-cache-20261212)
-uses source `00d59e0b`, S64/B262144 and its own 77-key cache. The current
-Google Cloud delivery uses source `a531be67`, S32/B524288 and a separate
-72-key AOT archive. Keep each source, notebook profile and cache together.
-The Kaggle run returned `f1,-f3,f0,d0`; replay reached the Cube555 goal.
-Its last published frontier contains 17,790 states, rather than 100 million.
+The earlier [Kaggle notebook run](https://www.kaggle.com/code/trydotatwo/tpubeamsearch-kaggle-tpu-cache-20261212)
+used source `00d59e0b`, S64/B262144 and its own 77-key cache. The shipped
+input archive contains source `d6931acb` from the S32/B524288 release.
+Use its matching AOT archive even if another release also has 72 entries.
+Both row 40 replays used a 100-million capacity and published only 17,790
+states in the last accepted frontier. These are startup and solution checks.
 
 ## Ordinary rank-sharded search API
 
@@ -194,6 +194,17 @@ ramp layers plus one full measurement and 104 extrapolated layers give
 7 h 34 min for 111 depths including setup. History payload alone would
 reach 125.65 GB. Check available space on the actual host before relying
 on the time budget. The measured run used Google Cloud.
+
+At **K=300,000,000**, two eight-v5e Google Cloud runs with S64/B1048576
+took 358.28 s at P448 and 412.39 s at P256 for one compile-free full
+layer each. The projections for 111 depths including their cold starts
+are 10 h 38 min and 12 h 12 min. Retaining history needs about 159 GB.
+Among tested profiles, the time estimates fit 236,978,176 in nine hours
+and 300,000,000 in 11.5 hours. Neither is a proven limit. The automatic
+host planner now selects P448 in this S64 tier through the measured
+300M occupancy. The shipped notebook ZIP pins its precompiled K100M
+release and predates the host-only 300M rule. For a manual reproduction
+of the larger run set `parents_per_slot=448` and `shard_count=64`.
 
 A separate physical check of the current tiled TPU initializer allocated the
 same arena capacity in 0.748 s, including 0.527 s backend compilation, with
@@ -376,7 +387,10 @@ moves before the K1 route to the goal.
 [Cube555 TPU notebook](notebooks/cube555_tpu_beam_q.ipynb) uses the public
 session API, eight local TPU chips by default, the pinned ResMLPQ loader and
 exact replay. Attach `cube555_tpu_beam_q_inputs.zip` as a Kaggle dataset file.
-The checkpoint and puzzle data download when internet is enabled; offline
+When uploading via Kaggle Datasets, append `.bin` to this filename and to
+`tpubeamsearch-xla-cache.tar.gz` to prevent recursive extraction. The
+notebook accepts either spelling and rejects ambiguous duplicates.
+The checkpoint and puzzle data download when internet is enabled. Offline
 inputs can be attached separately. Configure the beam, depth and disk-history
 directory in the first cell.
 
@@ -385,7 +399,7 @@ materialization and `TPUBS_S3_PEER_BATCH_SIZE=4` selects the eight-chip peer
 waves used in the measured 235M run. These options are recorded in the search
 JSON and executable-cache profile. Missing fields in an old cache mean its
 original defaults; that cache is not reused for different execution options.
-For the Kaggle-tested K100M profile, use the matching S64 notebook and inputs
+For the older Kaggle-tested K100M profile, use the matching S64 notebook and inputs
 from the verified kit. Attach the output of
 [`trydotatwo/tpubeamsearch-kaggle-tpu-cache-20261212`, version 1](https://www.kaggle.com/code/trydotatwo/tpubeamsearch-kaggle-tpu-cache-20261212)
 as a notebook input. Its archive lives under `tpubeamsearch-cache-20261212/`.

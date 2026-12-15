@@ -105,12 +105,21 @@ def test_notebook_forwards_measured_execution_options_to_public_preparation(monk
         exec(compile(CELLS['cube555-4'], 'notebook-search', 'exec'), namespace)
 
 
-def test_shipped_notebook_zip_loads_current_public_api_before_downloading_model(monkeypatch, tmp_path):
+@pytest.mark.parametrize('dataset_upload', [False, True])
+def test_shipped_notebook_zip_loads_current_public_api_before_downloading_model(
+        monkeypatch, tmp_path, dataset_upload):
     # Exercise the actual Kaggle attachment resolution against an unrelated
     # extracted archive. Stop at the first network request, after loader validation.
     bundle = NOTEBOOK.with_name(cache_harness.INPUTS_NAME)
     (tmp_path / 'source.tar.gz').write_bytes(b'unrelated release')
-    namespace = _configure(monkeypatch, tmp_path, INPUT=tmp_path, INPUTS_ZIP=bundle)
+    if dataset_upload:
+        # Kaggle extracts archives recursively unless uploaded as opaque files.
+        mount = tmp_path / 'project'
+        mount.mkdir()
+        (mount / (bundle.name + '.bin')).write_bytes(bundle.read_bytes())
+        namespace = _configure(monkeypatch, tmp_path, INPUT=tmp_path)
+    else:
+        namespace = _configure(monkeypatch, tmp_path, INPUT=tmp_path, INPUTS_ZIP=bundle)
     extraction_dir = ('\\\\?\\' if sys.platform == 'win32' else '') + str(tmp_path)
     monkeypatch.setattr(tempfile, 'gettempdir', lambda: extraction_dir)
     monkeypatch.setattr(sys, 'path', sys.path.copy())

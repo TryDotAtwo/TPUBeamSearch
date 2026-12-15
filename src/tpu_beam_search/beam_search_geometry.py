@@ -420,7 +420,17 @@ def plan_permutation_search_geometry(
                            f'(pinned axes: {pinned}; automatic axes: {automatic}; '
                            'excludes XLA scratch and execution peaks)')
         raise ValueError(reason)
-    shard_count, resident_reserve, parents_per_slot, bank_capacity = best
+    # On eight v5e at K=300M the S64/B1M full layer took 358.28 s
+    # at P448 and 412.39 s at P256. First choose the bank family, then
+    # widen within it only in the measured resident tier. This keeps
+    # P448 from forcing a larger bank or displacing a cheaper S32 plan.
+    shard_count, resident_reserve, planned_parents, bank_capacity = best
+    if (paged_bulk and not maximum_requested and parents_per_slot is None
+            and shard_count == 64 and bank_capacity == 1 << 20
+            and bank_capacity // 2 < resident_reserve <= _ceil_div(300_000_000, rank_count * shard_count)
+            and resident_reserve + wave_per_parent * 448 <= bank_capacity):
+        planned_parents = 448
+    parents_per_slot = planned_parents
     max_live = parents_per_slot * move_count
     candidate_capacity = next_power_of_two(max_live)
     stream3 = make_stream3_capacity_plan(
