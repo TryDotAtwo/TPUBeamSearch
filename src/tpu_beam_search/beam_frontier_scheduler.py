@@ -9,7 +9,9 @@ from jax import lax
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from .beam_candidate_ring import CandidateRingBatch
-from .beam_frontier_ring import FrontierRingInputs, gather_frontier_ring, gather_frontier_window
+from .beam_frontier_ring import (
+    FrontierRingInputs, gather_frontier_ring, gather_frontier_window, validate_rings_per_consume,
+)
 from .beam_stream2_batch import Stream2Batch
 from .beam_stream2_sparse import SparseHashPlan
 from .tpu_layout import pad_to_multiple
@@ -238,8 +240,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
     if (type(ranks) is not int or ranks < 1
             or 'core' not in getattr(mesh, 'axis_names', ())):
         raise ValueError("mesh must have a 'core' axis and at least one rank")
-    if type(rings_per_consume) is not int or not 1 <= rings_per_consume <= 16:
-        raise ValueError('rings_per_consume must be an integer in [1,16]')
+    validate_rings_per_consume(rings_per_consume)
     scorers = (score_one_slot, score_ring, score_ring_by_ring)
     if (sum(scorer is not None for scorer in scorers) != 1
             or any(scorer is not None and not callable(scorer)

@@ -7,6 +7,7 @@ from .beam_cube555_frontier_codec import CUBE555_PACKED_BYTES
 from .beam_final_depth import uses_split_paged_selection_geometry
 from .beam_final_materialization_round import _ROW_DMA_FRONTIER_LIMIT, use_indexed_final_rows
 from .beam_final_response import final_response_history_offset
+from .beam_frontier_ring import validate_rings_per_consume
 from .beam_history import compact_final_history_allowed, compact_final_history_parent_capacity
 from .beam_s4_ready import clean_ready_threshold
 from .beam_stream3_capacity import (
@@ -240,6 +241,8 @@ def plan_permutation_search_geometry(
     outside this estimate; fitting it is not physical capacity verification.
     """
     maximum_requested = type(beam_width) is str and beam_width == 'max'
+    if rings_per_consume is not None:
+        validate_rings_per_consume(rings_per_consume)
     for name, value, maximum in (
             ('rank_count', rank_count, 128), ('beam_width', beam_width, _MAX_BEAM_WIDTH),
             ('move_count', move_count, 256), ('state_width', state_width, 272)):
@@ -440,8 +443,6 @@ def plan_permutation_search_geometry(
 
     if rings_per_consume is None:
         rings_per_consume = 16 if large else 1
-    if type(rings_per_consume) is not int or rings_per_consume < 1:
-        raise ValueError('rings_per_consume must be a positive integer')
     if final_chunk_width is None:
         final_chunk_width = 4096 if large else 128
     if (type(final_chunk_width) is not int or final_chunk_width < 128

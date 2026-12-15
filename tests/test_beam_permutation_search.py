@@ -33,6 +33,9 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
         return plan_permutation_search_geometry(beam_width=beam, **options, **kwargs)
 
     auto = plan()
+    assert plan(rings_per_consume=16) == auto
+    with pytest.raises(ValueError, match="rings_per_consume"):
+        plan(rings_per_consume=32)
     assert auto == plan(shard_count=16, parents_per_slot=512)
     assert (auto.bank_capacity, auto.resident_reserve, auto.receive_capacity) == (131072, 8192, 107520)
     assert auto.max_live_candidates == 15360 and auto.candidate_capacity == 16384

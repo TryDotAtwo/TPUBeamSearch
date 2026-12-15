@@ -12291,3 +12291,32 @@ attachment discovery, which still rejects ambiguous inputs. The two
 forms pass the actual notebook loader with the bundled public API. This
 packaging fix does not regenerate the source archive or compiled seed.
 
+
+### Rejected 32-ring experiment
+
+`wave-compact` ran two experiments with the same direct word inputs and
+an alternative two-key sort. W16 passed the three paired inputs, sample
+replay and slot drainage, with a median of 519.969 ms (567.36 / 519.97 /
+498.81). This improves on 520.264 ms by less than 0.3 ms. The two-key
+code was kept out of the release.
+
+W32 bypassed the 16-ring limit only in that experimental build. Both
+arms published 30, 736, 17,790, 428,613 and 1,048,576 states. The paired
+input check rejected the W32 frontier before the depth 6 timer. Its
+logical digest starts with `4f4355d2`, compared to `8f0670ec` in W16.
+The two local captures were compared on the TPU host before teardown.
+Both had 1,048,576 unique 150-byte states. Their intersection contained
+1,048,567 states, so nine in each set differed. 498,004 ordered rows
+differed, starting at zero-based row 128,916. All W32 rows were valid
+permutations. This is a real selection difference, beyond padding and
+order. There was no eligible W32 timing. The first divergent stage
+inside the producer or selection has not been isolated. A future study
+should compare fixed 16-ring scorer batches under both consumer widths
+before changing the neural batch shape.
+
+The supported scheduler limit stays at 16. Both the geometry planner
+and scale CLI now reject unsupported windows before preparing a search.
+The direct CLI check returned 2 for `--rings 32`. The default and an
+explicit 16 still produced the same accepted geometry. The frozen
+notebook calls the existing 16-ring path.
+

@@ -1531,6 +1531,12 @@ def main(argv=None):
     parser.add_argument("--verify-paged-rollback", action="store_true",
                         help="on Cube555 row 40, reject a completed donated depth and verify recovery/retry")
     args = parser.parse_args(argv)
+    if args.rings is not None:
+        from tpu_beam_search.beam_frontier_ring import validate_rings_per_consume
+        try:
+            validate_rings_per_consume(args.rings)
+        except ValueError as exc:
+            parser.error(f"--rings: {exc}")
     if args.artifact_gcs_prefix and not re.fullmatch(r"gs://[^/?#\s]+(?:/[^?#]*)?", args.artifact_gcs_prefix):
         parser.error("--artifact-gcs-prefix must be a gs://bucket/prefix URI")
     if args.scramble_seed < 0:
