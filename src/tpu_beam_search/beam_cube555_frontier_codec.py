@@ -2,6 +2,7 @@
 
 from typing import NamedTuple
 
+from jax import lax
 import jax.numpy as jnp
 import numpy as np
 
@@ -253,6 +254,15 @@ def apply_cube555_packed_moves(words, moves, plan):
     if (words.ndim != 2 or words.shape[1] != _PACKED_WORDS or words.dtype != jnp.uint32
             or moves.shape != words.shape[:1] or not jnp.issubdtype(moves.dtype, jnp.integer)):
         raise ValueError('packed Cube555 moves require uint32 [rows,24] and one integer move per row')
+    # Both retirement and surplus delivery use 128-row tiles. Avoid padding
+    # larger dense shapes, or spanning multiple TPU registers in a gather.
+    if words.shape[0] == 128 and plan.operations.shape[1] <= 128:
+        return lax.platform_dependent(words, moves, plan, tpu=_apply_register_moves,
+                                      default=_apply_packed_moves_xla)
+    return _apply_packed_moves_xla(words, moves, plan)
+
+
+def _apply_packed_moves_xla(words, moves, plan):
     operations = jnp.take(plan.operations, moves, axis=0, mode='clip')
     encoded, masks = operations[..., 0], operations[..., 1]
     source = jnp.take_along_axis(words, encoded & 31, axis=1, mode='clip')
@@ -265,3 +275,49 @@ def apply_cube555_packed_moves(words, moves, plan):
     # even when the cumulative sum wraps. Their destination bits never overlap.
     keep = jnp.take(plan.keep_masks, moves, axis=0, mode='clip')
     return (words & keep) | (prefixes - starts)
+
+
+def _apply_register_moves(words, moves, plan, *, interpret=False):
+    """Operate on 8 children at once, one source and prefix vector per child."""
+    import jax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    n, size = words.shape
+    groups = plan.operations.shape[1]
+    if n % 8 or size != _PACKED_WORDS or words.dtype != jnp.uint32 or groups > 128:
+        raise ValueError('expected 8-row tiles of 24 uint32 words and <=128 operations')
+
+    def row_tile(x):
+        return jnp.pad(x, ((0, 0), (0, 128 - x.shape[1])))
+
+    ops = jnp.take(plan.operations, moves, axis=0, mode='clip')
+    ends = jnp.take(plan.word_ends, moves, axis=0, mode='clip')
+    keep = jnp.take(plan.keep_masks, moves, axis=0, mode='clip')
+    inputs = tuple(map(row_tile, (words, ops[..., 0], ops[..., 1], ends, keep)))
+
+    def body(parent, op, mask, last, retained, output):
+        lane = jnp.arange(128, dtype=jnp.int32)[None, :]
+        encoded = op[...]
+        src = (encoded & 31).astype(jnp.int32)
+        source = jnp.take_along_axis(parent[...], src, axis=1, mode='promise_in_bounds')
+        shifted = (source << ((encoded >> 5) & 31)) >> ((encoded >> 10) & 31)
+        # Each word occupies a contiguous range of operations. Recover its
+        # sum modulo 2**32 from the two inclusive prefixes, including an
+        # initial zero for unchanged words. Only the first groups lanes count.
+        prefix = shifted & mask[...]
+        for bit in range((groups - 1).bit_length()):
+            stride = 1 << bit
+            prior = pltpu.roll(prefix, stride, axis=1)
+            prefix += jnp.where(lane >= stride, prior, jnp.uint32(0))
+        through = jnp.take_along_axis(prefix, last[...], axis=1, mode='promise_in_bounds')
+        before = jnp.where(lane > 0, pltpu.roll(through, 1, axis=1), jnp.uint32(0))
+        output[...] = (parent[...] & retained[...]) | (through - before)
+
+    spec = pl.BlockSpec((8, 128), lambda block: (block, 0))
+    call = pl.pallas_call(
+        body, out_shape=jax.ShapeDtypeStruct((n, 128), jnp.uint32),
+        in_specs=(spec,) * len(inputs), out_specs=spec, grid=(n // 8,),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=('parallel',)),
+        name='packed_cube555_register_moves', interpret=interpret)
+    return call(*inputs)[:, :size]

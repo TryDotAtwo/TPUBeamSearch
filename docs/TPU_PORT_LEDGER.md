@@ -11821,3 +11821,40 @@ ordinary full layers without either option. The control and new results
 are under `.tmp/v5e8-speed-20261215/{grouped-s4/results/control,dirty-tail/results/scale}`.
 The first eight-chip notebook cache and subsequent AOT archive remain
 separate frozen profiles.
+
+### 2026-12-15 — register gathers for 96-byte packed moves
+
+The full-search measurement immediately above refers to `dbbd42ad`.
+Its last profiled depth spent 238.22 ms in materialization through the
+ready boundary. After numerical search, the same VM ran a paired check of
+the local page writer on one v5e chip. Both variants used identical old
+arenas and retirement schedules, a donated writer, the 30 real Cube555
+moves, 128 rows per page, seed 555 and 262,181 live children.
+
+| Local writer | Compile s | Three synchronized samples ms | Temp bytes | Alias bytes |
+| --- | ---: | --- | ---: | ---: |
+| Original packed | 0.3163 | 194.890 / 194.882 / 194.884 | 551,424 | 26,255,360 |
+| Pallas register gathers | 0.2823 | 52.057 / 52.042 / 52.036 | 551,424 | 26,255,360 |
+
+Median **writer** throughput rose 3.745×. Each variant matched the labelled
+permutation oracle for every child. The complete arena, locator and page
+IDs also matched between variants. This experiment changed only the
+packed-move operation bound into the existing writer. It measured neither
+distributed ready-layer latency nor a Kaggle run. The terminal console
+observation is preserved in `.tmp/v5e8-speed-20261215/dirty-tail/register-observation.txt`.
+The automatic archive started before the writer finished and contains
+only the start of that separate log.
+
+The public codec now selects the same operation for TPU calls with 128
+rows and at most 128 operation groups. One 8×128 u32 tile keeps independent
+children in its eight rows. The source gather, inclusive prefix and word-end
+gather stay within a register. The real plan has 58 operations including the
+zero sentinel. Other widths, larger plans and other platforms keep the
+original XLA implementation. The input and arena remain 24 words per row.
+
+The local interpreted regression checks nonzero padding bits, identity,
+mixed moves and the dispatch fallback. The existing two-rank delivery test
+also passed with the real Cube555 permutations and the register kernel
+forced in CPU interpretation, checking 130 rows per destination, three
+surplus rows, complete history words and invalid-parent rejection. A new
+full eight-rank compiled measurement with this dispatch is pending.

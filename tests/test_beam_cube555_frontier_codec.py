@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from tpu_beam_search.beam_cube555_frontier_codec import (
+    _apply_register_moves,
     apply_cube555_packed_moves,
     pack_cube555_frontier,
     permute_cube555_frontier,
@@ -61,6 +62,27 @@ def test_cube555_packed_wire_and_direct_moves_match_labelled_bytes():
     source_words = source_words.at[:, -1].set(source_words[:, -1] | jnp.uint32(0xffffc000))
     sparse = jax.jit(apply_cube555_packed_moves)(source_words, move_ids, plan)
     np.testing.assert_array_equal(sparse.view(jnp.uint8), expected)
+
+
+def test_register_page_matches_label_permutations_with_distinct_moves_and_padding():
+    initial, generators, orbits = _fixture()
+    # Sparse turns keep the operation list inside one VREG. Include identity
+    # and parents with nonzero unused bits to exercise the last word mask.
+    sparse = np.tile(np.arange(160, dtype=np.int32), (30, 1))
+    for i in range(1, 30):
+        orbit = orbits[1 + i % 6]
+        sparse[i, orbit] = np.roll(orbit, 1 + i % 23)
+    plan = prepare_cube555_packed_move_plan(sparse)
+    codec = prepare_cube555_frontier_codec(generators, np.pad(initial, (0, 10)))
+    parents = np.pad(initial, (0, 10))[generators[np.arange(128) % 30]]
+    moves = (np.arange(128, dtype=np.int32) * 7) % 30
+    expected = pack_cube555_frontier(np.take_along_axis(parents, sparse[moves], axis=1), codec)
+    words = pack_cube555_frontier(parents, codec).view(jnp.uint32)
+    words = words.at[:, -1].set(words[:, -1] | jnp.uint32(0xffffc000))
+    registered = _apply_register_moves(words, jnp.asarray(moves), plan, interpret=True)
+    dispatched = jax.jit(apply_cube555_packed_moves)(words, moves, plan)
+    for actual in (registered, dispatched):
+        np.testing.assert_array_equal(actual.view(jnp.uint8), expected)
 
 
 def test_cube555_preflight_rejects_out_of_domain_states_and_generators():
