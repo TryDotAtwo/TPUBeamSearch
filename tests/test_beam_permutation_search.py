@@ -512,6 +512,14 @@ def test_paged_bulk_ranker_prefers_supported_sibling_widths_and_preserves_manual
 
 
 def test_paged_geometry_budgets_the_selected_carrier_step_before_preparation():
+    from tpu_beam_search.beam_permutation_search import _available_plan_bytes
+    ranks = [dict(bytes_limit=1024, bytes_in_use=128, peak_bytes_in_use=1024),
+             dict(bytes_limit=2048, bytes_in_use=1664, bytes_reserved=2048)]
+    # The larger chip has less space left. Both already hold 128 B of weights.
+    assert _available_plan_bytes(ranks, 128, None) == 512
+    assert _available_plan_bytes(ranks, 128, 384) == 384
+    assert _available_plan_bytes(ranks, 0, None) == 384
+    assert _available_plan_bytes([{}, dict(bytes_limit=1024)], 128, None) == 1024
     options = dict(rank_count=8, beam_width=505_413_632, move_count=30, state_width=160,
                    parents_per_slot=256, reuse_frontier=True)
     steady = plan_permutation_search_geometry(**options, shard_count=64)

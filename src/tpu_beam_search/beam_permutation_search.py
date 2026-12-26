@@ -43,6 +43,26 @@ class _ModelRef:
         return isinstance(other, _ModelRef) and self.ref() is not None and self.ref() is other.ref()
 
 
+def _available_plan_bytes(snapshots, resident_weight_bytes, requested):
+    """Budget for a plan which already includes its replicated model.
+
+    Count current allocations outside the model on *each* device. A user cap
+    remains an independent upper limit. bytes_reserved is pool capacity, and
+    peak_bytes_in_use can describe an earlier search, so neither is a live debit.
+    """
+    limits = [requested] if requested is not None else []
+    for stats in snapshots:
+        limit = int(stats.get("bytes_limit") or 0)
+        if limit <= 0:
+            continue
+        used = int(stats.get("bytes_in_use") or 0)
+        available = limit - max(0, used - resident_weight_bytes)
+        if available <= 0:
+            raise ValueError("no device bytes left for a new search on at least one rank")
+        limits.append(available)
+    return min(limits, default=None)
+
+
 def _geometry_target(mesh, generators, goal, score_ring, weights, options):
     # Timings are process-local and tied to the loaded program and model.
     # Be conservative when a custom scorer or a mutable leaf cannot be bound.
@@ -449,10 +469,13 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     if hbm_budget_bytes is not None and (type(hbm_budget_bytes) is not int or hbm_budget_bytes < 1):
         raise ValueError('hbm_budget_bytes must be a positive integer')
     if all(device.platform == 'tpu' for device in mesh.devices.flat):
+        # A replicated leaf already in the exact sharding used below is
+        # also included in fixed. Credit it just once even for tied weights.
+        placement = NamedSharding(mesh, P())
+        resident = {id(a): int(a.nbytes) for a in jax.tree.leaves(weights)
+                    if isinstance(a, jax.Array) and a.sharding == placement}
         stats = [device.memory_stats() or {} for device in mesh.devices.flat]
-        limits = [int(device['bytes_limit']) for device in stats if device.get('bytes_limit')]
-        if limits:
-            hbm_budget_bytes = min(*limits, hbm_budget_bytes) if hbm_budget_bytes else min(limits)
+        hbm_budget_bytes = _available_plan_bytes(stats, sum(resident.values()), hbm_budget_bytes)
     forward_depth, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
     if sparse_s2 is not None and type(sparse_s2) is not bool:
         raise ValueError('sparse_s2 must be True, False or None for automatic selection')

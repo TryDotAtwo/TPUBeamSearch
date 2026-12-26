@@ -517,6 +517,10 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                 def tune_gather(frontier, counts, measure):
                     """Calibrate one live window outside the ring loop, without donation."""
                     nonlocal gather_window
+                    from dataclasses import asdict
+                    from math import ceil
+                    from time import perf_counter
+                    from .beam_timing import paired_seconds
                     validate_frontier(frontier)
                     if frontier.arena.shape[2:] != (24, 128):
                         return dict(selected='configured', reason='unsupported_page_layout')
@@ -526,10 +530,15 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                         raise ValueError('invalid published rank counts for gather calibration')
                     if min(counts) < width * parents_per_slot:
                         return dict(selected='configured', reason='no_complete_window')
+                    began = perf_counter()
                     args = (frontier, jnp.asarray(counts, jnp.uint32),
                             jnp.asarray([0], jnp.uint32), jnp.uint32(width))
                     choices = {'words': reference_gather, 'aligned': build_gather(True)}
-                    cases = {name: (call.lower(*args).compile(), args) for name, call in choices.items()}
+                    cases, build_seconds = {}, {}
+                    for name, call in choices.items():
+                        started = perf_counter()
+                        cases[name] = (call.lower(*args).compile(), args)
+                        build_seconds[name] = perf_counter() - started
                     # Compare the complete logical labels and S2 controls on device.
                     # The host sees one boolean. No scorer, candidate pool or A/B work.
                     def equal(x, y):
@@ -540,13 +549,19 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                             cases['words'][0](*args), cases['aligned'][0](*args)))):
                         raise ValueError('aligned gather changed labels or ring controls')
                     report = measure(cases, warmups=1, repeats=2)
-                    times = report['cases']
-                    # Pay for both dispatch orders. Keep the reference if the
-                    # intervals overlap, including a tie or a first-call outlier.
-                    selected = ('aligned' if times['aligned']['max_ms'] < times['words']['min_ms']
-                                else 'words')
+                    # One AB and one BA round balance a constant order
+                    # effect. At this point the build and validation costs
+                    # are sunk. The selected reader does not recompile.
+                    posterior = paired_seconds(report, 'words', 'aligned')
+                    gain = posterior.expected_gain_seconds
+                    selected = 'aligned' if gain > 0 else 'words'
                     gather_window = choices[selected]
-                    return dict(selected=selected, timing=report, checked_rows=ranks * width * parents_per_slot)
+                    paid = perf_counter() - began
+                    return dict(selected=selected, timing=report,
+                                checked_rows=ranks * width * parents_per_slot,
+                                build_seconds=build_seconds, tuning_seconds=paid,
+                                gain_per_window=asdict(posterior),
+                                gross_payback_windows=ceil(paid / gain) if gain > 0 else None)
 
             def assemble_window_local(inputs, score_slots, generators, central,
                                       zobrist, k1_table, suffix_words):

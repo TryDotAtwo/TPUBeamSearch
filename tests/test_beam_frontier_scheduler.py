@@ -100,7 +100,16 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
             choice = session.tune_paged_gather(SimpleNamespace(storage=frontier, counts=(1024,)))
             assert choice['checked_rows'] == 2 * parents
             assert choice['timing']['execution_order'] == [['words', 'aligned'], ['aligned', 'words']]
-            assert choice['selected'] in {'words', 'aligned'}
+            from tpu_beam_search.beam_timing import paired_seconds
+            assert choice['gain_per_window']['samples'] == 2
+            gain = choice['gain_per_window']['expected_gain_seconds']
+            assert choice['selected'] == ('aligned' if gain > 0 else 'words')
+            assert choice['tuning_seconds'] >= sum(choice['build_seconds'].values())
+            # Absolute timing ranges overlap even when each paired round
+            # improves by exactly one millisecond.
+            cases = {'words': {'samples_ms': [10, 100]}, 'aligned': {'samples_ms': [9, 99]}}
+            paired = paired_seconds({'cases': cases}, 'words', 'aligned')
+            assert paired.expected_gain_seconds == .001
         return calls.consumer_block.produce_window(
             frontier, jnp.uint32([553]), jnp.uint32([0]), jnp.uint32(2),
             (), jnp.int32(0), jnp.uint8(0), jnp.uint32(0), None, None)

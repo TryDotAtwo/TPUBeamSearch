@@ -8,6 +8,40 @@ The Kaggle notebook loads a packaged source tree and a pinned model loader.
 The [profile matrix](docs/TPU_SUPPORTED_PROFILES.md) records which search
 modes have been exercised on CPU, TPU or matched CUDA and TPU inputs.
 
+## Run a search
+
+On a Linux TPU VM with [uv](https://docs.astral.sh/uv/), run the released model
+on row 40 with all local TPU devices. This command installs an isolated Python
+environment and retrieves the pinned checkpoint and graph automatically.
+
+```sh
+uv tool run --python 3.12 --with 'torch==2.8.0+cpu' \
+  --index https://download.pytorch.org/whl/cpu \
+  --from 'tpu-beam-search[tpu,cube555] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/e3471840ea3cb4e532ea621c7f2696ef57e07664.tar.gz' \
+  tpubeam cube555 --row 40 --beam 1048576 --max-steps 4
+```
+
+The [installation check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51992677259)
+runs the archive install and Cube555 input loader on Linux. Add `--check-inputs`
+for that CPU-only check. First use on a TPU can include XLA compilation.
+Keep the private cache directory between runs. A cached program is specific
+to the executable, device topology, versions and compiler flags.
+
+* Repeat `--row` to reuse the same session. `--output result.json` saves
+  geometry, devices, paths and independent solution replay results.
+* `--plan` prepares on the target without running a search. `--timings`
+  includes publication and pending history transfers in each depth.
+  `--verify-frontier` additionally audits every accepted link, checks surplus
+  balancing and replays all final rows. It reads data back and can cost
+  substantially more than the solve. It is optional.
+* For a general labelled permutation graph install the project with
+  `uv pip install .` in an active virtual environment. Use a JSON file such as
+  `{"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}`.
+  Run `tpubeam solve graph.json --beam 4 --max-steps 2 --cpu` for a small
+  interpreted example. On TPU install `'.[tpu]'` and omit `--cpu`.
+  Generator order defines action IDs. The general CLI scorer is Hamming Q.
+  The [Python API](#ordinary-rank-sharded-search-api) accepts a custom scorer.
+
 ## Verified scope
 
 | Boundary | Evidence and remaining limit |

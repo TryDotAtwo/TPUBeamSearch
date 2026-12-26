@@ -32,21 +32,45 @@ The public parent-Q adapter uses logical 150-byte inputs when the Cube555 codec 
 
 ### Geometry and ordinary search costs
 
-The [planner](../src/tpu_beam_search/beam_search_geometry.py) enumerates aligned parent counts and legal shard counts. It derives bank capacity from balanced resident occupancy, a full local ring and all possible incoming rings. Runtime admission still proves the actual reserve under skew, including request 2. The unmeasured order estimates padded lanes, routing passes, directory and readiness work, merge spans and final scans. These are work estimates. A device budget rejects oversize named arrays and phase peaks. Compiler scratch and high-water usage require separate measurements.
+The [planner](../src/tpu_beam_search/beam_search_geometry.py) enumerates aligned parent counts and legal shard counts. It derives bank capacity from balanced resident occupancy, a full local ring and all possible incoming rings. Runtime admission still proves the actual reserve under skew, including request 2. The unmeasured order estimates padded lanes, routing passes, directory and readiness work, merge spans and final scans. These are work estimates. A device budget rejects oversize named arrays and phase peaks. Compiler scratch and high-water usage require separate measurements. The live planner subtracts current allocations outside the model from each chip limit. It credits only weights already resident in the requested replicated placement. The smallest remaining budget governs a homogeneous plan. Reserved allocator capacity and high-water marks do not measure current consumption.
 
 The [ordinary entry](../src/tpu_beam_search/beam_permutation_search.py) can use two kinds of evidence.
 
 * With no timing arguments, the [observer](../src/tpu_beam_search/beam_search_observations.py) prices a fresh preparation through its first ordinary search, including the compile or cache load it incurred, verified solutions and the last accepted history transfer. It ignores the user's idle time between preparing and searching. It never launches a probe. It keeps weak references to in-memory result histories and the loaded scorer and weights. Only searches with at least one accepted K → K move are useful. Discarding either history can remove the comparison. There is no persistent tuning database.
-* When comparing different, already executed layouts, retain both results through the next preparation. The structural reference and an eligible alternative must cover the same start, graph, scorer and weights, device mesh, settings, depth limit, result and paths. Every matched trial must beat its reference in total time. Any surviving alternative must match all ordered parent and route links, compared in bounded host chunks. The comparison adds no device transfer. The next start is unknown at preparation, so the selected shape reflects the observed requests. Pin the axes for reproducibility on a different start or tie distribution.
+* When comparing different, already executed layouts, retain both results through the next preparation. The structural reference and an eligible alternative must cover the same start, graph, scorer and weights, device mesh, settings, depth limit, result and paths. Group repeats of the same start before estimating the expected wall-time benefit on matched inputs. The reference wins ties. A different case set makes the two alternatives incomparable. Any surviving alternative must match all ordered parent and route links, compared in bounded host chunks. The comparison adds no device transfer. The next start is unknown at preparation, so the selected shape reflects the observed requests. Pin the axes for reproducibility on a different start or tie distribution.
 * For explicit warmed evidence, pass `geometry_timings` with the reference first, bound to `session.geometry_timing_target`. Use matched synchronized full layers, identical live keys and verified outputs. Include startup costs for the next use, including compilation, loading, calibration and ramp. With an explicit `expected_full_layers`, the planner caps exposure by attainable growth and the forward budget. Otherwise a change must survive both immediate stop and the longest feasible horizon. This model remains separate from elapsed fresh-request costs.
 
 [Hosted selection test](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51965100387/job/160666915419) exercises the ordinary preparation and search entry with a deterministic clock and injected search driver. A faster search with a more expensive preparation loses. A changed parent link in an earlier layer, a different input and a pinned axis prevent replacement. The comparison disappears with the released result. The 33 CPU cases establish software behavior. The eight-chip measurements below pin the dimensions.
+
+### Reusing measurements across CLI processes
+
+A normal installed command can consume earlier verified results from
+`delivery.sqlite` in its private cache directory. The
+[delivery selector](../src/tpu_beam_search/beam_delivery_evidence.py)
+keeps costs, peak bytes and digests, with no state rows or executable objects.
+It matches installed code, graph and model, runtime, flags, target hardware,
+order of devices, search limits, history storage and all upstream dimensions.
+An unidentifiable install, profiler, incompatible storage or missing evidence
+leaves the structural proposal in place. A cache failure never blocks a solve.
+
+A verified solve with `--verify-frontier` supplies an observation. A controlled
+alternative may pin `--final-chunk`. The next unpinned call looks for complete
+pairs with identical ordered starts and links. Charge preparation and all
+searches through delivered history, including compilation or loading. Model
+acquisition before planning and the offline frontier audit are separate.
+Average repeats within each request. The Bayesian bootstrap places one unit
+of posterior mass per observed request and preserves pairing. An alternative
+must improve the posterior mean in every matched cache regime. The weakest
+of those gains ranks the alternatives. This avoids assigning odds to an
+unknown next cache state. A singleton provides no estimate of dispersion.
+There is no startup benchmark or automatic second compilation. Without any
+compatible pair the program keeps the structural plan.
 
 ### Reader calibration
 
 Use `choice = session.tune_paged_gather(result.published)` on a live full result from the same session before its next search. For an ordinary scale run, add `--tune-paged-gather` to the [comparison command](TPU_R8_COMPLETION.md#reproduce-the-ordinary-comparison). Leave `TPUBS_EXPERIMENTAL_R8_GATHER` unset to allow calibration. Setting it to `0` fixes word gathers. Setting it to `1` requests aligned reads for supported pages.
 
-The first complete window uses the same physical locator and parent rows for both readers. Calibration checks every decoded label and ring control on device. Only reads are timed in alternating order after compilation and warmup. The aligned reader wins when its slowest sample beats the fastest word gather. Overlap keeps the reference. The decision stays in the prepared session. The report separates calibration time from layer samples and charges it once in projected wall time. Compare synchronized full layers before drawing a throughput conclusion.
+The first complete window uses the same physical locator and parent rows for both readers. Calibration checks every decoded label and ring control on device. The two readers run in AB and BA order after compilation and warmup. Pair latencies within each round. A positive expected saving chooses the aligned reader for the session. A tie retains the word reader. The report separates build times and the total price already paid. Its gross payback counts windows at the observed mean saving including both builds and the correctness check. Validate end-to-end effects on synchronized full layers.
 
 ### Hosted checks
 

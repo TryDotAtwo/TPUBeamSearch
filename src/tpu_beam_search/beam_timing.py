@@ -9,6 +9,8 @@ from time import perf_counter
 
 import jax
 
+from .beam_decision import paired_posterior
+
 
 def _positive_count(name, value):
     if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
@@ -36,6 +38,13 @@ def _summary(samples):
         "min_ms": min(samples),
         "max_ms": max(samples),
     }
+
+
+def paired_seconds(report, baseline, alternative):
+    """Net benefit of the already built trial, matched by dispatch round."""
+    pairs = zip(report["cases"][baseline]["samples_ms"],
+                report["cases"][alternative]["samples_ms"], strict=True)
+    return paired_posterior((before - after) / 1000 for before, after in pairs)
 
 
 def paired_interleaved_measure(cases, *, warmups=5, repeats=12):
