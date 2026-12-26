@@ -786,7 +786,8 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         touch_bfs_radius=touch_bfs_radius, k1_neighborhood=neighborhood,
         touch_bfs_max_entries=touch_bfs_max_entries, sparse_s2=sparse_s2, frontier_codec=codec,
         _checked_fixed=structure.fixed_positions if sparse_s2 else (),
-        _checked_equal=structure.equal_positions if sparse_s2 and structure.fold_equal else ())
+        _checked_equal=structure.equal_positions if sparse_s2 and structure.fold_equal else (),
+        _s2_reference_move=structure.reference_move if sparse_s2 else None)
     generators.flags.writeable = goal.flags.writeable = False
     first_request = (_observations.FirstRequest(prepare_started) if timing_target is not None
                      and max_steps else None)

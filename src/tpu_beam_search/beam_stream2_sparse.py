@@ -32,7 +32,8 @@ class SparseHashPlan(NamedTuple):
         return sum(bucket.sources.shape[0] for bucket in self.buckets)
 
 
-def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), _checked_equal=()):
+def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), _checked_equal=(),
+                               reference_move=None):
     """Prepare host arrays from the session's immutable permutation and hash inputs."""
     moves, goal, zobrist = map(np.asarray, (generators, goal, zobrist))
     if (moves.ndim != 2 or moves.dtype != np.int32 or min(moves.shape) <= 0
@@ -47,6 +48,15 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), 
     positions = np.arange(width, dtype=np.int32)
     if np.any(np.sort(moves, axis=1) != positions):
         raise ValueError('sparse S2 requires full storage permutations')
+    if reference_move is not None:
+        if type(reference_move) is not int or not 0 <= reference_move < len(moves):
+            raise ValueError('S2 reference must be an original move index')
+        # Only relabel destinations in these immutable S2 tables. For s=p[d],
+        # Z[d, x[g[d]]] = Z[inv[s], x[g[inv[s]]]], also for the goal test.
+        # This moves no parent data and does not alter the scorer or S3.
+        inv = np.argsort(moves[reference_move])
+        moves, goal = moves[:, inv], goal[inv]
+        zobrist = zobrist.reshape(4, width, classes)[:, inv, :]
     # The input move names the source of each destination. The inverse
     # permutation names the new position of each existing parent value.
     moves, groups, restore_order = correction_groups(moves, _checked_fixed, _checked_equal)

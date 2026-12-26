@@ -1119,7 +1119,8 @@ def prepare_sharded_search_session(calls, *, ring_count,
                                    k1_table=None, suffix_words=None, sparse_s2=False,
                                    max_steps=None, touch_bfs_radius=0,
                                    k1_neighborhood=None, touch_bfs_max_entries=1_048_576,
-                                   frontier_codec=None, _checked_fixed=(), _checked_equal=()):
+                                   frontier_codec=None, _checked_fixed=(), _checked_equal=(),
+                                   _s2_reference_move=None):
     """Bind compiled search calls, scratch templates, and model inputs.
 
     Build ``calls`` with :func:`make_sharded_search_calls` after preparing the
@@ -1222,7 +1223,8 @@ def prepare_sharded_search_session(calls, *, ring_count,
 
         hash_inputs = prepare_sparse_hash_inputs(
             *jax.device_get((generators, central, zobrist)),
-            _checked_fixed=_checked_fixed, _checked_equal=_checked_equal)
+            _checked_fixed=_checked_fixed, _checked_equal=_checked_equal,
+            reference_move=_s2_reference_move)
         zobrist = jax.device_put(hash_inputs, NamedSharding(mesh, P()))
 
     pool = CandidateOuterRingPool(

@@ -1150,6 +1150,43 @@ def test_move_stable_equalities_reduce_corrections_without_merging_scores():
     assert not hashes[:, 24:].any() and not hit[:, 24:].any()
 
 
+def test_common_action_is_removed_only_from_static_s2_tables():
+    from tpu_beam_search.beam_stream2_sparse import pallas_sparse_hash_goal
+
+    # Every generator moves all 120 positions, yet they are identical up
+    # to individual swaps. A non-involutive base exposes direction errors.
+    base = np.roll(np.arange(120, dtype=np.int32), 11)
+    generators = np.tile(base, (8, 1))
+    for i in range(1, len(generators)):
+        generators[i, [2*i, 2*i+1]] = generators[i, [2*i+1, 2*i]]
+    goal = np.arange(120, dtype=np.uint8)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    session = prepare_permutation_search(
+        generators, goal, lambda rows, _: jnp.zeros((len(rows), 8), jnp.uint32), (),
+        mesh=mesh, beam_width=128, max_steps=2, parents_per_slot=128, shard_count=1,
+        score_scale=1, score_max_q=1, interpret=True, zobrist_seed=13)
+    graph = session.structure
+    assert graph.supports == (120,) * 8
+    assert session.sparse_s2 and graph.reference_move == 0
+    assert graph.s2_positions(128, 128, 1) == (128 * 1024, 128 * 192)
+    plan = session._session.zobrist
+    assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
+    np.testing.assert_array_equal(np.asarray(session._session.generators)[:, :120], generators)
+    table = np.random.default_rng(13).integers(2**32, size=(4, 128, 120), dtype=np.uint32)
+    starts = np.stack([goal[np.argsort(row)] for row in generators])
+    parents = np.pad(starts, ((0, 1), (0, 8)))
+    hashes, hit, live = map(np.asarray, pallas_sparse_hash_goal(
+        jnp.asarray(parents), plan, jnp.uint32([8]), interpret=True))
+    np.testing.assert_array_equal(np.flatnonzero(live), np.arange(64))
+    for i, parent in enumerate(starts):
+        for move, row in enumerate(generators):
+            child = parent[row]
+            expected = np.bitwise_xor.reduce(table[:, np.arange(120), child], axis=1)
+            np.testing.assert_array_equal(hashes[:, i * 8 + move], expected)
+            assert hit[0, i * 8 + move] == (move == i)
+    assert not hashes[:, 64:].any() and not hit[:, 64:].any()
+
+
 def test_orbits_bound_growth_without_dropping_labelled_actions():
     from tpu_beam_search.beam_graph_structure import analyse_permutations
     from tpu_beam_search.beam_search_geometry import _full_layer_limit

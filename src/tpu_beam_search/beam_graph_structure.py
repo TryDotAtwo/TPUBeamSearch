@@ -41,7 +41,7 @@ def _representatives(size, equal_positions):
     return representatives
 
 
-def correction_groups(generators, fixed_positions=(), equal_positions=()):
+def _corrections(generators, fixed_positions, equal_positions):
     """Factor the S2 corrections. Always restore the original action slots.
 
     A root checked on every position orbit keeps each monochromatic orbit
@@ -66,14 +66,22 @@ def correction_groups(generators, fixed_positions=(), equal_positions=()):
         if label == len(first):
             first.append(i)
         labels.append(label)
-    distinct = rows[first]
-    counts = np.count_nonzero(distinct != np.arange(rows.shape[1]), axis=1)
+    return rows[first], first, labels
+
+
+def correction_groups(generators, fixed_positions=(), equal_positions=()):
+    """Group distinct deltas and map the device results back to named actions."""
+    distinct, first, labels = _corrections(generators, fixed_positions, equal_positions)
+    counts = np.count_nonzero(distinct != np.arange(distinct.shape[1]), axis=1)
     groups = move_groups(counts)
     restore = None
-    if len(first) != len(rows) or len(groups) > 1:
+    if len(first) != len(labels) or len(groups) > 1:
         inverse = np.argsort(np.concatenate([ids for ids, _ in groups]))
         restore = inverse[labels].astype(np.int32)
     return distinct, groups, restore
+
+
+_REDUCTION_SUBLANES = 8  # _fold_position_rows contracts one TPU sublane group.
 
 
 def move_groups(supports):
@@ -82,7 +90,8 @@ def move_groups(supports):
     The position reduction folds groups of eight sublanes. An identity
     action still needs a masked group, since its score/route can win.
     """
-    widths = ((np.maximum(np.asarray(supports, dtype=np.int64), 1) + 7) // 8) * 8
+    tile = _REDUCTION_SUBLANES
+    widths = ((np.maximum(np.asarray(supports, dtype=np.int64), 1) + tile - 1) // tile) * tile
     order = np.argsort(widths, kind='stable')
     ordered = widths[order]
     split_points = np.arange(len(widths))
@@ -91,6 +100,29 @@ def move_groups(supports):
     split = int(cost.argmin())
     ids = (order[:split], order[split:]) if split else (split_points,)
     return tuple((group, int(widths[group].max())) for group in ids)
+
+
+def _reference_layout(generators, fixed, equal=()):
+    """Minimize physical correction lanes over identity and generator bases.
+
+    For a reference p and action g, g[p^-1] differs from the identity
+    precisely where the rows g and p differ, up to permutation. The same
+    holds on the invariant quotient. Compare the *padded* buckets, retaining
+    identity on ties. Each occupied action needs at least one 8-lane group.
+    """
+    rows, first, labels = _corrections(generators, fixed, equal)
+    reference = None
+    groups = move_groups(np.count_nonzero(rows != np.arange(rows.shape[1]), axis=1))
+    best = sum(len(ids) * width for ids, width in groups)
+    for action, row in zip(first, rows, strict=True):
+        if best == len(rows) * _REDUCTION_SUBLANES:
+            break
+        relative = move_groups(np.count_nonzero(rows != row, axis=1))
+        work = sum(len(ids) * width for ids, width in relative)
+        if work < best:
+            reference, best, groups = action, work, relative
+    reorder = len(first) != len(labels) or len(groups) > 1
+    return len(rows), best, reorder, reference
 
 
 @dataclass(frozen=True)
@@ -105,6 +137,7 @@ class GraphStructure:
     fixed_positions: tuple[int, ...] = ()
     equal_positions: tuple[tuple[int, ...], ...] = ()
     fold_equal: bool = False
+    reference_move: int | None = None
 
     def check_start(self, start, goal):
         for orbit in self.orbits:
@@ -161,24 +194,22 @@ def analyse_permutations(generators, goal, *, state_width):
     # Products of orbit multinomials are upper bounds. A generator may
     # couple different orbits, so this does not decide reachability.
     supports = tuple(map(int, np.count_nonzero(generators != np.arange(n), axis=1)))
-    distinct, groups, restore = correction_groups(generators, fixed)
-    deltas = sum(len(ids) * width for ids, width in groups)
+    effective, deltas, reorder, reference = _reference_layout(generators, fixed)
     fold_equal = False
     if equal:
-        projected, reduced, order = correction_groups(generators, fixed, equal)
-        work = sum(len(ids) * width for ids, width in reduced)
+        projected, work, order, base = _reference_layout(generators, fixed, equal)
         # Only pay for the representative comparison mask when an actual
         # group of padded correction lanes disappears.
         if work < deltas:
-            distinct, deltas, restore = projected, work, order
+            effective, deltas, reorder, reference = projected, work, order, base
             fold_equal = True
     classes = ((int(goal.max()) + 1 + 127) // 128) * 128
     # uint32 Hash128 keys plus source and goal-change words, optional
     # restoration of the original move order, and the uint8 padded goal.
     size = (state_width + deltas) * classes * 4 * 4 + deltas * 8 + state_width
-    if restore is not None:
-        size += restore.nbytes
+    if reorder:
+        size += len(generators) * np.dtype(np.int32).itemsize
     if fold_equal:
         size += state_width  # One byte of comparison mask per physical position.
-    return GraphStructure(tuple(orbits), supports, len(distinct), upper, deltas, size,
-                          restore is not None, tuple(fixed), equal, fold_equal)
+    return GraphStructure(tuple(orbits), supports, effective, upper, deltas, size,
+                          reorder, tuple(fixed), equal, fold_equal, reference)
