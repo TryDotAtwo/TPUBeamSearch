@@ -59,6 +59,8 @@ def inputs(report):
 
 def main(request):
     archive = fetch(request['reference'])
+    if 'other_reports' in request:
+        fetch(request['other_reports'])
     current = inputs(fetch(request['measurement']))
     if isinstance(archive, list):
         # Discovery can locate old schemas where filenames or whole records
@@ -70,14 +72,20 @@ def main(request):
             hashes = [current[d][key] for d in request['depths']]
             print('Archive reports containing all requested', key,
                   sum(all(token in json.dumps(record) for token in hashes) for record in archive))
+            print('Archive individual matches', [sum(h in json.dumps(r) for r in archive) for h in hashes])
         if 'row' not in request:
             for index, record in enumerate(archive):
                 data = json.dumps(record)
                 if any(hint in data for hint in request.get('find', [])):
-                    print('Archive match', index, len(data), data[:340])
+                    values = record.get('metrics', {})
+                    print('Archive match', index, record.get('report'), 'fields',
+                          [name for name in values if 'frontier' in name or 'sha' in name or 'input' in name])
+                    for layer in values.get('layers', []):
+                        if 'paired_input' in layer:
+                            print('Archive layer', index, layer.get('attempted_depth'), layer['paired_input'])
             print('Discovery only. Supply a specific archive row to verify a pair.')
             return
-        archive = archive[request['row']]
+        archive = archive[request['row']]['metrics']
     reference = inputs(archive)
     if not reference or not current:
         print('Discovery only. Input match has not been established.')
