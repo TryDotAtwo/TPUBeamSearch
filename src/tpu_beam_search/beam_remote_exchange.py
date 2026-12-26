@@ -41,11 +41,13 @@ def packed_peer_wave(mesh):
     Without a coordinate map, use the serial transport. A peer count does
     not identify the topology. Keep explicit measurements overridable.
     """
-    points = [tuple(getattr(device, 'coords', ()) or ())
-              for device in mesh.devices.flat] if hasattr(mesh, 'devices') else []
-    if (not points or not points[0] or len(set(points)) != mesh.size
-            or any(len(point) != len(points[0]) for point in points)):
+    from .beam_hardware import chip_grid
+
+    points = chip_grid(mesh.devices.flat) if hasattr(mesh, "devices") else None
+    if points is None:
         return 1
+    # Count only occupied physical directions. Co-resident logical ranks
+    # share the chip's external links. A die axis is not another ICI axis.
     axes = sum(len(set(values)) > 1 for values in zip(*points))
     return max(1, min(mesh.size - 1, 2 * axes))
 

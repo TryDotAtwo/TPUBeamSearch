@@ -106,34 +106,22 @@ def _compilation_cache_stats():
 
 
 def _devices(mesh):
+    from .beam_hardware import location
+
     result = []
     for d in mesh.devices.flat:
         stats = d.memory_stats() or {}
+        sl, coords, unit = location(d)
         result.append(dict(id=d.id, kind=d.device_kind, platform=d.platform,
-                           coords=list(getattr(d, "coords", ())),
+                           coords=list(coords), slice_index=sl, core_on_chip=unit,
                            allocator={k: int(stats[k]) for k in (
                                "peak_bytes_in_use", "bytes_in_use", "bytes_limit") if k in stats}))
     return result
 
 
 def _tensorcore_info(mesh):
-    """JAX per-TensorCore specifications, distinct from measured counters."""
-    if any(d.platform != "tpu" for d in mesh.devices.flat):
-        return None
-    from jax.experimental.pallas import tpu as pltpu
-    try:
-        info = pltpu.get_tpu_info()
-        core = {
-            key: int(getattr(info, key)) for key in (
-                "num_lanes", "num_sublanes", "mxu_column_size", "num_mxus",
-                "num_accumulators", "vmem_capacity_bytes", "smem_capacity_bytes",
-                "hbm_capacity_bytes", "mem_bw_bytes_per_second", "bf16_ops_per_second")}
-        # Some JAX target tables encode unavailable information as zero.
-        if not core["num_accumulators"]:
-            core["num_accumulators"] = None
-        return dict(cores_per_device=int(info.num_cores), per_tensorcore=core)
-    except (AttributeError, ValueError, TypeError, RuntimeError):
-        return None
+    from .beam_hardware import tensorcore_info
+    return tensorcore_info(mesh)
 
 
 def _hamming_targets(moves, goal):

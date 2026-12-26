@@ -475,7 +475,9 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
             # Only a scorer accepting 150 logical labels may bypass the
             # 160-byte decode. S2 still receives its neutral ten-byte tail.
             feature_override = os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES')
-            use_words = direct_word_features if feature_override is None else feature_override == '1'
+            # Overrides may turn off a specialization. They cannot supply
+            # the missing tile ABI or authorize an unsupported scorer.
+            use_words = direct_word_features and feature_override in (None, '1')
             word_features = (use_words
                              and getattr(frontier_codec, 'arithmetic', None) is not None
                              and slot_count == 1

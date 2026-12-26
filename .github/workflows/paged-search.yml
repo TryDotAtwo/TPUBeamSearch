@@ -69,6 +69,7 @@ jobs:
           tests/test_beam_permutation_search.py::test_search_automatically_prices_only_matching_ready_requests
           tests/test_beam_permutation_search.py::test_verified_delivery_cost_survives_process_and_requires_equal_evidence
           tests/test_beam_permutation_search.py::test_live_capacity_evidence_distinguishes_fill_replay_and_machine
+          tests/test_beam_permutation_search.py::test_mesh_capabilities_distinguish_chiplets_and_unknown_word_tiles
           tests/test_beam_permutation_search.py::test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets
           tests/test_beam_hash.py::test_word_arithmetic_matches_unsigned64_modulo
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions

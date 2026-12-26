@@ -27,19 +27,14 @@ def aligned_reader_bytes(plan, *, lanes, sublanes):
 
 
 def plan_word_reader(mesh, plan):
-    """Prefer two aligned vector reads to 24 indexed scalar reads.
+    """Return the incremental memory of the aligned specialization, if legal."""
+    from .beam_hardware import tensorcore_info, word_tiles_supported
 
-    The rank count, graph identity and device name do not select an
-    implementation. Unknown vector widths keep the ordinary word reader.
-    """
-    if any(device.platform != 'tpu' for device in mesh.devices.flat):
+    info = tensorcore_info(mesh)
+    if not word_tiles_supported(info):
         return None
-    from jax.experimental.pallas import tpu as pltpu
-    try:
-        hardware = pltpu.get_tpu_info()
-        return aligned_reader_bytes(plan, lanes=hardware.num_lanes, sublanes=hardware.num_sublanes)
-    except (AttributeError, ValueError, TypeError, RuntimeError):
-        return None
+    core = info["per_tensorcore"]
+    return aligned_reader_bytes(plan, lanes=core["num_lanes"], sublanes=core["num_sublanes"])
 
 
 def gather_paged_word_rows(arena, slots):

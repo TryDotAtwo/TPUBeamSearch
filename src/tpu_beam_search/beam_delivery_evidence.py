@@ -44,8 +44,10 @@ def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, ti
                   and entry.suffix in (".py", ".gz"))
     if not any(name.endswith("/cli.py") for name, _ in code):
         return None
-    hardware = [(d.platform, d.device_kind, tuple(map(int, getattr(d, "coords", ()))),
-                 getattr(d, "core_on_chip", None)) for d in mesh.devices.flat]
+    from .beam_hardware import location
+    hardware = [(d.platform, d.device_kind, location(d)) for d in mesh.devices.flat]
+    if any(platform == "tpu" and not address[1] for platform, _, address in hardware):
+        return None
     # Match the execution host too. Distinct CPU targets may share the
     # same colliding JAX device_kind ("cpu") and number of devices.
     try:

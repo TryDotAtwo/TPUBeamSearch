@@ -580,7 +580,14 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     if neighborhood is not None:
         shared += neighborhood.table.words.nbytes
 
+    from .beam_hardware import tensorcore_info, word_tiles_supported
     from .beam_score_layout import SplitQLayout
+
+    hardware = tensorcore_info(mesh)
+    native_words = word_tiles_supported(hardware)
+    # A host interpreter can run the tile oracle without a TPU. An
+    # unrecognised TPU still has the general paged JAX reader and permuter.
+    word_abi = native_words or (interpret and all(d.platform == "cpu" for d in mesh.devices.flat))
     score_layout = getattr(score_ring, 'score_layout', None)
     if not isinstance(score_layout, SplitQLayout):
         score_layout = None
@@ -597,7 +604,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                    np.pad(hash_rows, ((0, 0), (0, state_width - base_width), (0, 0))))
         zobrist = zobrist.reshape(4, -1)
         move_plan = None
-        if reuse_frontier and packed_frontier_moves is not False:
+        if reuse_frontier and word_abi and packed_frontier_moves is not False:
             candidate = prepare_cube555_packed_move_plan(device_generators)
             # One 128-word line can hold this register implementation.
             # Irregular permutations may use the generic bit mover instead.
@@ -746,11 +753,14 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         # The public parent-Q adapter already slices away the storage tail.
         # Only the validated arithmetic codec can provide all logical labels
         # directly. Raw low-level scorers keep their padded input ABI.
-        direct_words = reuse_frontier and codec.arithmetic is not None
+        direct_words = reuse_frontier and word_abi and codec.arithmetic is not None
         if direct_words and rings_per_consume > 1 and parents_per_slot % 8 == 0:
-            from .beam_paged_word_gather import plan_word_reader
+            from .beam_paged_word_gather import aligned_reader_bytes
             if os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES', '1') == '1':
-                reader_bytes = plan_word_reader(mesh, plan)
+                if native_words:
+                    core = hardware["per_tensorcore"]
+                    reader_bytes = aligned_reader_bytes(
+                        plan, lanes=core["num_lanes"], sublanes=core["num_sublanes"])
                 reader = 'aligned' if reader_bytes is not None else 'words'
                 override = os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER')
                 if override is not None:

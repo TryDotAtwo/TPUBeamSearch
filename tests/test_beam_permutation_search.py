@@ -293,6 +293,39 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     assert "failure" not in latest
 
 
+def test_mesh_capabilities_distinguish_chiplets_and_unknown_word_tiles(monkeypatch):
+    from types import SimpleNamespace as NS
+    from jax.experimental.pallas import tpu
+    from tpu_beam_search.beam_hardware import chip_grid, location, tensorcore_info, word_tiles_supported
+    from tpu_beam_search.beam_remote_exchange import packed_peer_wave
+
+    # Same physical coordinates, separate HBM. No marketing name is needed.
+    devices = [NS(coords=(x, y, 0), core_on_chip=local, platform="tpu",
+                  device_kind="unfamiliar", num_cores=1)
+               for x in range(2) for y in range(2) for local in range(2)]
+    abstract = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("test_target",)).abstract_mesh
+    mesh = NS(devices=np.asarray(devices), size=len(devices), abstract_mesh=abstract)
+    assert len(chip_grid(devices)) == 4 and len(set(map(location, devices))) == 8
+    assert packed_peer_wave(mesh) == 4
+    for d in devices:
+        d.coords = (*d.coords, d.core_on_chip)
+    assert len(chip_grid(devices)) == 4 and packed_peer_wave(mesh) == 4
+    devices[-1].coords = None
+    assert chip_grid(devices) is None and packed_peer_wave(mesh) == 1
+
+    def fields():
+        assert jax.sharding.get_abstract_mesh() == abstract
+        return NS(num_sublanes=8, num_lanes=128, mxu_column_size=256)
+
+    monkeypatch.setattr(tpu, "get_tpu_info", fields)
+    info = tensorcore_info(mesh)
+    assert word_tiles_supported(info) and info["per_tensorcore"]["num_accumulators"] is None
+    monkeypatch.setattr(tpu, "get_tpu_info", lambda: NS(num_sublanes=16, num_lanes=128))
+    assert not word_tiles_supported(tensorcore_info(mesh))
+    devices[0].device_kind = "heterogeneous"
+    assert not word_tiles_supported(tensorcore_info(mesh))
+
+
 def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(tmp_path):
     from dataclasses import replace
     from tpu_beam_search.beam_delivery_evidence import GatherEvidence

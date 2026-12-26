@@ -70,13 +70,14 @@ class _OwnedConsumerAOT:
         self._jitted = jitted
         directory, profile, self._write = config
         self._path = directory / f'consumer-block-owned-w{width}.pkl'
+        from .beam_hardware import location
         self._devices = tuple(mesh.devices.flat)
         self._identity = {
             'execution_profile': profile,
             'function': f'beam_frontier_scheduler.consumer_block.owned_call/width={width}',
             'runtime': (jax.__version__, version('jaxlib'), sys.version_info[:2]),
             'devices': tuple((d.platform, d.id, d.process_index, d.device_kind,
-                              d.client.platform_version) for d in self._devices),
+                              d.client.platform_version, location(d)) for d in self._devices),
             'flags': {name: os.environ.get(name, '') for name in profile['xla_flags']},
         }
         self._compiled = None

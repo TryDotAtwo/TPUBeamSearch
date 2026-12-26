@@ -386,10 +386,16 @@ def portable_result(receipt, destination):
     # from the installed mesh and compare unique chip coordinates to the
     # requested physical footprint before reporting throughput.
     ranks = len(raw["devices"])
-    coords = {tuple(d["coords"]) for d in raw["devices"] if d.get("coords")}
+    def addresses(devices):
+        return [(d["kind"], d.get("slice_index"), tuple(d["coords"]), d.get("core_on_chip"))
+                for d in devices]
+
+    ranks_on_mesh = addresses(raw["devices"])
+    coords = {(sl, xyz) for _, sl, xyz, _ in ranks_on_mesh if xyz}
     if (raw["status"] != "complete" or raw["requested_beam"] != k or
             raw["max_steps"] != requested["depth"] or geometry["beam_width"] != k or
             geometry["rank_count"] != ranks or len(coords) != CHIPS or
+            len(set(ranks_on_mesh)) != ranks or any(not a[2] for a in ranks_on_mesh) or
             any(d["platform"] != "tpu" for d in raw["devices"])):
         raise ValueError("Requested TPU or problem size differs from installed execution")
     row, sample = raw["searches"]
@@ -432,7 +438,7 @@ def portable_result(receipt, destination):
         useful = k * out["scorer_work"]["dense_flop_per_parent"] / out["warm_full_layer_median_seconds"]
         out["useful_dense_flop_per_layer_second"] = useful
         spec = out.get("tensorcores")
-        if spec:
+        if spec and spec["cores_per_device"] and spec["per_tensorcore"]["bf16_ops_per_second"]:
             peak = ranks * spec["cores_per_device"] * spec["per_tensorcore"]["bf16_ops_per_second"]
             if peak > 0:
                 out["useful_dense_fraction_of_peak"] = useful / peak
@@ -482,7 +488,7 @@ def portable_result(receipt, destination):
         if warm:
             if (warm.get("status") != "complete" or len(warm["searches"]) != 1
                     or warm["checkpoint"] != raw["checkpoint"] or warm["versions"] != raw["versions"]
-                    or [d["coords"] for d in warm["devices"]] != [d["coords"] for d in raw["devices"]]
+                    or addresses(warm["devices"]) != ranks_on_mesh
                     or any(warm["geometry"][k] != geometry[k] for k in cold_shape)):
                 raise ValueError("Fresh-process target or geometry changed")
             trial, = warm["searches"]
