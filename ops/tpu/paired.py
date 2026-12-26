@@ -12,8 +12,8 @@ REPORT = "beam_cube555_scale_physical_gate.json"
 ARMS = ("control", "candidate")
 
 
-def options(work, arm):
-    output = work / arm
+def options(work, arm, *, output=None):
+    output = work / arm if output is None else output
     args = [
         "--dataset", str(work / "payload"), "--artgor-source", str(work),
         "--output", str(output), "--chips", "8", "--beam", "1048576",
@@ -42,26 +42,49 @@ def environment(work, arm):
     return env
 
 
-def check(work):
+def check(work, *, root_only=False):
     """Exercise the real loader, scramble and CLI up to TPU discovery."""
     from unittest.mock import patch
     from benchmarks import beam_cube555_scale_physical_gate as scale
     from benchmarks.beam_cube555_model_search_physical_gate import _load_module_from_path
     from benchmarks.layernorm_quality import load_puzzle
 
-    loader = _load_module_from_path("tpu_gate_pinned_artgor_jax_model", work / "jax_model.py")
     model = work / "payload/model"
     puzzle = load_puzzle(model / "puzzle_info.json", state_len=150, move_count=30)
-    weights = loader.load_params_from_pt(model / "q555_2k_BEST.pt")
-    if not weights:
-        raise ValueError("Empty model")
+    if not root_only:
+        loader = _load_module_from_path("tpu_gate_pinned_artgor_jax_model", work / "jax_model.py")
+        if not loader.load_params_from_pt(model / "q555_2k_BEST.pt"):
+            raise ValueError("Empty model")
+    verify = json.loads(Path(__file__).with_name("request.json").read_text()).get("verify_root")
 
     def before_device(args, report, target, started):
         task, _ = scale.make_scrambled_task(
             puzzle, scramble_depth=args.scramble_depth, seed=args.scramble_seed)
         if (task.initial_state == puzzle.solved).all():
             raise ValueError("Empty scramble")
+        if root_only:
+            from root_history import check_delivery
+            check_delivery(puzzle, args, work / "root.json")
+        elif verify and not args.paired_reference:
+            from root_history import check_readback
+            check_readback(puzzle, args, task.initial_state)
         report.update(status="arguments_only", stage="before_device")
+
+    if root_only:
+        workdir = work / "root-probe"
+        with patch.object(scale, "run_scale", before_device):
+            scale.main(options(work, "control", output=workdir))
+        outcome = json.loads((workdir / REPORT).read_text())
+        if outcome["status"] != "arguments_only":
+            trace = work / "root.json"
+            partial = json.loads(trace.read_text()) if trace.exists() else {}
+            partial["error_type"] = outcome.get("failure_kind", "unknown")
+            partial["locations"] = [line.strip().split('", line ')[-1] for line in
+                                    outcome.get("traceback", "").splitlines()
+                                    if line.strip().startswith('File "') and '", line ' in line][-6:]
+            trace.write_text(json.dumps(partial))
+            raise RuntimeError("Root trial failed")
+        return
 
     with patch.object(scale, "run_scale", before_device):
         for arm in ARMS:
@@ -78,6 +101,9 @@ if __name__ == "__main__":
         prepare(work)
         if mode == "check":
             check(work)
+    elif mode == "root":
+        os.environ.update(environment(work, "candidate"))
+        check(work, root_only=True)
     elif mode in ARMS:
         # No command-line secrets. Replace this process so the launcher's
         # deadline also applies while the JAX backend compiles.

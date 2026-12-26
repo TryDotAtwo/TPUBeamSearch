@@ -60,6 +60,12 @@ def write_metrics(out, destination):
 def public_metrics(receipt, destination):
     if receipt.get("sha") != SHA or receipt.get("launch") != NAME:
         raise ValueError("Unexpected run")
+    root = receipt.get("root", {})
+    if root:
+        for key in ("phase", "stage_words", "words", "expected_routes", "parents",
+                    "decoded", "matching_children", "observed", "error_type", "locations"):
+            if key in root and re.fullmatch(r"[a-zA-Z0-9_, '()<>\[\]\-]{1,650}", str(root[key])):
+                print("Root", key, root[key])
     if not receipt.get("ok"):
         # Never emit the driver's traceback, shell logs, runtime paths or credentials.
         stage = receipt.get("stage", "unknown")
@@ -70,6 +76,11 @@ def public_metrics(receipt, destination):
         if all(re.fullmatch(r"[-a-zA-Z0-9_]{1,64}", v) for v in details):
             print("Stopped at arm/stage/error/depth/exit", *details)
         control = receipt.get("arms", {}).get("control", {})
+        for side in [control.get("layers", [{}])[0] if control.get("layers") else {},
+                     last.get("in_flight_layer", {})]:
+            routes = side.get("root_routes")
+            if isinstance(routes, list) and len(routes) <= 256 and all(type(v) is int for v in routes):
+                print("Observed root routes", routes)
         if control.get("status") == "passed":
             write_metrics(arm_metrics(control, "control"), destination)
             with open(os.environ["GITHUB_OUTPUT"], "a") as out:

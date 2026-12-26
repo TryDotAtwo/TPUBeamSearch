@@ -46,6 +46,137 @@ def root_links(puzzle, cfg, state_digest):
     return counts.tolist(), routes.tolist(), digest.hexdigest()
 
 
+def check_delivery(puzzle, args, output):
+    """Replay a complete root request stream through stage, ICI and publication.
+
+    Construct the post-placement requests directly from the CPU transitions.
+    No scorer, candidate sort or A/B bank is needed for this underfilled case.
+    """
+    import jax
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from tpu_beam_search.beam_cube555_frontier_codec import (
+        prepare_cube555_frontier_codec, prepare_cube555_packed_move_plan)
+    from tpu_beam_search.beam_final_chunk import IndexedFinalPayload
+    from tpu_beam_search.beam_final_paged_delivery import make_paged_final_delivery
+    from tpu_beam_search.beam_paged_publication import make_initial_paged_depth, publish_paged_depth
+    from benchmarks.beam_cube555_model_search_physical_gate import paired_history_sha256
+
+    trace = {}
+    def mark(phase, **fields):
+        trace.update(phase=phase, **fields)
+        output.write_text(json.dumps(trace))
+
+    mark("input")
+    task, _ = make_scrambled_task(puzzle, scramble_depth=args.scramble_depth, seed=args.scramble_seed)
+    counts, routes, expected = root_links(
+        puzzle, vars(args), hashlib.sha256(task.initial_state.tobytes()).hexdigest())
+    ranks, chunk = args.chips, args.final_chunk
+    capacity = ((args.beam + 128*ranks - 1) // (128*ranks)) * 128
+    if len(routes) > chunk or any(count > capacity for count in counts):
+        raise ValueError("The underfilled root must fit one request epoch")
+    words = np.zeros((ranks, 4, chunk), np.uint32)
+    indices = np.full((ranks, 1, chunk), chunk, np.uint32)
+    full = np.zeros((ranks, 3, 128), np.uint32)
+    tail = np.zeros_like(full)
+    target = np.zeros((2, 128), np.uint32)
+    target[0, :ranks] = counts
+    cursor = 0
+    for dest, count in enumerate(counts):
+        for lane in range(count):
+            route = routes[cursor]
+            owner = (route >> 8) & 255
+            index = int(full[owner, 1, 0])
+            words[owner, 2:, index] = lane, ((route & 255) << 16) | dest
+            indices[owner, 0, index] = index
+            full[owner, 1, 0] += 1
+            tail[owner, int(dest != 0), 0] += 1
+            cursor += 1
+    full[:, 0, 1:ranks] = full[:, 1, :1]
+    tail[:, 0, 1:ranks] = full[:, 1, :1]
+    mark("create")
+    devices = jax.local_devices(backend="tpu")
+    if len(devices) != ranks:
+        raise ValueError("Wrong physical device count")
+    mesh = Mesh(np.asarray(devices), ("core",))
+    put = lambda x: jax.device_put(x, NamedSharding(mesh, P("core")))
+    replicate = lambda x: jax.device_put(x, NamedSharding(mesh, P()))
+    codec = prepare_cube555_frontier_codec(puzzle.moves, puzzle.solved)
+    initial = make_initial_paged_depth(task.initial_state, codec, mesh, capacity)
+    moves, length = puzzle.moves.shape
+    padded = np.tile(np.arange((length + 19) // 16 * 16, dtype=np.int32), (moves, 1))
+    padded[:, :length] = puzzle.moves
+    generators = replicate(padded)
+    move_plan = replicate(prepare_cube555_packed_move_plan(padded))
+    stage, apply = make_paged_final_delivery(
+        mesh, capacity=capacity, final_chunk_width=chunk, move_count=moves,
+        include_balance_intervals=True, packed_move_plan=move_plan)
+    prepared = (IndexedFinalPayload(put(words), put(indices)), put(full), None,
+                put(np.zeros_like(full)), put(np.zeros((ranks, 1, 128), np.uint32)), put(tail))
+    tile = replicate(target)
+    old = replicate(np.asarray(initial.counts, np.uint32))
+    mark("stage")
+    plan = jax.block_until_ready(stage(initial.storage, prepared, tile, old))
+    if np.asarray(plan.error).any():
+        raise ValueError("Root stage rejected the request intervals")
+    local = np.asarray(plan.history)[0, -1, :counts[0]].tolist()
+    mark("balance", stage_words=local)
+    arena, raw, error = jax.block_until_ready(apply(
+        initial.storage, plan, prepared, tile, old, generators))
+    if np.asarray(error).any():
+        raise ValueError("Root response failed")
+    recorded = np.asarray(raw)
+    out_words = [int(x) for r,n in enumerate(counts) for x in recorded[r,-1,:n]]
+    mark("publish", words=out_words)
+    pub = publish_paged_depth(initial, arena, counts, raw)
+    pub.history.wait_for_transfers()
+    observed = paired_history_sha256(pub)
+    parents, decoded, state_match = [], [], []
+    cursor = 0
+    for rank, count in enumerate(counts):
+        if not count:
+            continue
+        relative = np.arange(count, dtype=np.int32)
+        p, r = pub.history.read_many(rank, 0, relative)
+        parents.extend(p.tolist())
+        decoded.extend(r.tolist())
+        child = np.asarray(pub.read_rank(rank, relative))[:, :length]
+        wanted = np.asarray(routes[cursor:cursor+count]) & 255
+        state_match.extend(np.all(child == task.initial_state[puzzle.moves[wanted]], axis=1).tolist())
+        cursor += count
+    valid = (observed == expected and routes == decoded and not any(parents) and all(state_match))
+    mark("verified" if valid else "mismatch", expected_routes=routes, parents=parents,
+         decoded=decoded, matching_children=sum(state_match), observed=observed)
+    if not valid:
+        raise ValueError("Root publication differs from CPU transitions")
+
+
+def check_readback(puzzle, args, initial):
+    """Exercise both retained layouts with the same independently ordered links."""
+    import jax
+    from types import SimpleNamespace
+    from tpu_beam_search.beam_history import RankHistoryStore, pack_final_history_word
+    from benchmarks.beam_cube555_model_search_physical_gate import paired_history_sha256
+
+    counts, routes, key = root_links(puzzle, vars(args), hashlib.sha256(initial.tobytes()).hexdigest())
+    for compact in (False, True):
+        offset, rows = 0, []
+        for count in counts:
+            records = np.zeros((3, 128), np.uint32)
+            records[2, :count] = routes[offset:offset+count]
+            offset += count
+            values = jax.device_put(records)
+            if compact:
+                values = pack_final_history_word(values[0], values[2], world_size=args.chips)[None]
+            rows.append(values)
+        history = RankHistoryStore(world_size=args.chips)._stage_checked_device_layer(
+            rows, target_counts=counts, depth=0)
+        history.wait_for_transfers()
+        actual = paired_history_sha256(SimpleNamespace(history=history, counts=counts, depth=1))
+        if actual != key:
+            raise ValueError(f"Host readback mismatch with compact={compact}")
+    print("Host history readback agrees in both layouts for all root children")
+
+
 def main():
     work = Path(os.environ["RUNNER_TEMP"])
     receipt = json.loads((work / "tpu-private.json").read_bytes())

@@ -96,7 +96,7 @@ def check():
         prefix = f"actions/{name}/"
         objects = get(f"{OUTBOX}?prefix={quote(prefix, safe='')}&fields=items(name)")
         seen = {obj["name"] for obj in objects.get("items", [])}
-        for item in ("started", "control", "result"):
+        for item in ("started", "root", "control", "result"):
             print(item, "received" if prefix + item + ".json" in seen else "absent")
         if request.get("audit_root") is True:
             result = fetch("result", launch=name, revision=request["source"])

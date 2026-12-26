@@ -414,7 +414,7 @@ def _paired_reference_layers(path):
     if reference.get("status") != "passed":
         raise ValueError("paired reference must be a successful scale run")
     return {layer["attempted_depth"]: layer for layer in reference["layers"]
-            if layer.get("full") and "paired_input" in layer}
+            if "history_sha256" in layer or (layer.get("full") and "paired_input" in layer)}
 
 
 def _check_paired_input(reference, captured):
@@ -1323,7 +1323,7 @@ def run_scale(args, report, target, started):
                 report["in_flight_layer"]["candidate_xplane_profile"] = candidate_profile
                 traced_candidates = True
             paired_input = None
-            reference_layer = None
+            reference_layer = (None if paired_reference is None else paired_reference.get(previous.depth + 1))
             if (args.paired_frontier_directory is not None and input_count == args.beam
                     and candidate_profile is None):
                 paired_input = _capture_paired_frontier(previous, args.paired_frontier_directory)
@@ -1383,9 +1383,16 @@ def run_scale(args, report, target, started):
                 # The transfer wait and the ready-layer clock both ended above.
                 report["stage"] = "compare_paired_history"
                 sample["history_sha256"] = paired_history_sha256(current)
+                if current.depth == 1:
+                    # The tiny root stays in the private report for a first-difference diagnosis.
+                    sample["root_routes"] = [int(route) for rank, n in enumerate(current.counts)
+                                             for route in current.history.read_many(
+                                                 rank, 0, np.arange(n, dtype=np.intp))[1]]
                 if (reference_layer is not None and "history_sha256" in reference_layer
                         and sample["history_sha256"] != reference_layer["history_sha256"]):
                     report["in_flight_layer"]["history_sha256"] = sample["history_sha256"]
+                    if "root_routes" in sample:
+                        report["in_flight_layer"]["root_routes"] = sample["root_routes"]
                     raise ValueError(f"ordered parent or route mismatch after depth {current.depth}")
             if paired_input is not None:
                 sample["paired_input"] = paired_input

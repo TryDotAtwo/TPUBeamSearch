@@ -66,6 +66,17 @@ def run(sha, bucket, launch):
         command = [str(root / "venv/bin/python"), "-B", "ops/tpu/paired.py"]
         step("inputs", [*command, "prepare", str(work)], 240)
         receipt["prepare_seconds"] = time.monotonic() - started
+        request = json.loads((repo / "ops/tpu/request.json").read_text())
+        if request.get("verify_root") is True:
+            try:
+                step("root", [*command, "root", str(work)], 360,
+                     env=dict(os.environ, PYTHONPATH="src:.", JAX_PLATFORMS="tpu"))
+            finally:
+                if (work / "root.json").is_file():
+                    receipt["root"] = json.loads((work / "root.json").read_text())
+            if receipt.get("root", {}).get("phase") != "verified":
+                raise ValueError("Root not accepted")
+            send(bucket, launch, "root", {"sha": sha, "ok": True})
         for arm in ("control", "candidate"):
             try:
                 step(arm, [*command, arm, str(work)], 1560)
