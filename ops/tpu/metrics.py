@@ -352,7 +352,8 @@ def portable_result(receipt, destination):
     from controller import TYPE, ZONE, CHIPS
     if (receipt.get("launch"), receipt.get("sha")) != (NAME, SHA):
         raise ValueError("Portable result identity mismatch")
-    requested = json.loads((BASE / "request.json").read_text())["case"]
+    launch_request = json.loads((BASE / "request.json").read_text())
+    requested = launch_request["case"]
     if not receipt.get("ok"):
         print("Stopped at", receipt.get("stage"), receipt.get("error"), receipt.get("exit"))
         # Logs and tracebacks remain in the private bucket. Only show source
@@ -421,7 +422,8 @@ def portable_result(receipt, destination):
                       "graph peer_wave setup_seconds prepare_events seconds delivery_selection "
                       "tensorcores scorer_work frontier_reader reader_intermediate_bytes_per_rank")
     out.update(status="passed", variant="search", run=NAME, source=SHA, accelerator=TYPE, chips=len(coords),
-               zone=ZONE, warm_full_layer_sample_depths=[v["depth"] for v in steps],
+               zone=ZONE, provisioning=launch_request.get("provisioning", "flex-start"),
+               warm_full_layer_sample_depths=[v["depth"] for v in steps],
                warm_full_layer_median_seconds=median(v["seconds"] for v in steps),
                environment_seconds=receipt["prepare_seconds"], llo_flag=receipt.get("llo_flag", False))
     if out.get("scorer_work"):

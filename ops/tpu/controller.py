@@ -18,6 +18,7 @@ TARGETS = {
     "v5e1": ("us-west4-a", "v5litepod-1", "v2-alpha-tpuv5-lite", 1),
     "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite", 4),
     "v5e8": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
+    "v6e1eu": ("europe-west4-a", "v6e-1", "v2-alpha-tpuv6e", 1),
     "v6e1asia": ("asia-northeast1-b", "v6e-1", "v2-alpha-tpuv6e", 1),
     "v6e4asia": ("asia-northeast1-b", "v6e-4", "v2-alpha-tpuv6e", 4),
     "v6e8asia": ("asia-northeast1-b", "v6e-8", "v2-alpha-tpuv6e", 8),
@@ -320,11 +321,17 @@ def start():
             raise ValueError("Portable request does not select this target")
     elif TARGET != "default":
         raise ValueError("A paired comparison requires the original target")
-    if TARGET == "v6e4":
-        raise ValueError("Flex-start unavailable in this zone; use a Flex-supported v6e target")
+    model = request.get("provisioning", "flex-start")
+    if model == "spot":
+        scheduling = ["--spot"]
+    elif model == "flex-start" and TARGET not in ("v6e4", "v6e1eu"):
+        scheduling = ["--provisioning-model=flex-start", "--max-run-duration=1h"]
+    else:
+        raise ValueError("Unsupported provisioning model for this TPU target")
     if state("queuedResources") is not None or state("nodes") is not None:
         raise FileExistsError("A resource with this run identity already exists")
-    # The queue expires independently of the provider-enforced one-hour VM limit.
+    # Queue expiry is independent of the active deadline. Flex also has a
+    # provider TTL. On Spot the controller and always-run cleanup own teardown.
     queue_minutes = request.get("queue_minutes", 10)
     if type(queue_minutes) is not int or not 1 <= queue_minutes <= 30:
         raise ValueError("Queue duration must fit the bounded workflow timeout")
@@ -335,7 +342,7 @@ def start():
                     "--accelerator-type=" + TYPE, "--runtime-version=" + RUNTIME,
                     "--service-account=gh-tpubs-worker@" + PROJECT + ".iam.gserviceaccount.com",
                     "--scopes=https://www.googleapis.com/auth/cloud-platform",
-                    "--provisioning-model=flex-start", "--max-run-duration=1h",
+                    *scheduling,
                     f"--valid-until-duration={queue_minutes}m", "--metadata-from-file=startup-script=" + str(STARTUP)],
                    check=True, timeout=110)
     deadline = time.monotonic() + (queue_minutes + 3) * 60
