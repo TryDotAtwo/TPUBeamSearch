@@ -1204,7 +1204,10 @@ def test_move_stable_equalities_reduce_corrections_without_merging_scores():
     table = np.random.default_rng(13).integers(2**32, size=(4, 16, 256), dtype=np.uint32)
     keys = table.reshape(4, -1)
     raw = prepare_sparse_hash_inputs(g, goal, keys)
-    plan = prepare_sparse_hash_inputs(g, goal, keys, _checked_equal=graph.equal_positions)
+    plan = prepare_sparse_hash_inputs(g, goal, keys, _checked_equal=graph.equal_positions,
+                                      _checked_graph=graph)
+    assert raw.base_keys.shape[1] == 2 and plan.base_keys.shape[1] == 1
+    assert graph.s2_high_xor not in (None, 0)  # 255 and 127 alias under a plain bit mask
     assert sum(b.sources.size for b in raw.buckets) == 48
     assert sum(b.sources.size for b in plan.buckets) == 16
     assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
@@ -1234,6 +1237,7 @@ def test_common_action_is_removed_only_from_static_s2_tables():
     for i in range(1, len(generators)):
         generators[i, [2*i, 2*i+1]] = generators[i, [2*i+1, 2*i]]
     goal = np.arange(120, dtype=np.uint8)
+    goal[-1] = 128  # low columns 0..118 used. The only safe shared mask is 119.
     mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
     session = prepare_permutation_search(
         generators, goal, lambda rows, _: jnp.zeros((len(rows), 8), jnp.uint32), (),
@@ -1242,11 +1246,16 @@ def test_common_action_is_removed_only_from_static_s2_tables():
     graph = session.structure
     assert graph.supports == (120,) * 8
     assert session.sparse_s2 and graph.reference_move == 0
+    from tpu_beam_search.beam_graph_structure import analyse_permutations
+    single = np.roll(np.arange(129, dtype=np.int32), 1)[None, :]
+    assert analyse_permutations(single, np.arange(129, dtype=np.uint8),
+                                state_width=144).s2_high_xor is None
     assert graph.s2_positions(128, 128, 1) == (128 * 1024, 128 * 192)
     plan = session._session.zobrist
     assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
     np.testing.assert_array_equal(np.asarray(session._session.generators)[:, :120], generators)
-    table = np.random.default_rng(13).integers(2**32, size=(4, 128, 120), dtype=np.uint32)
+    assert graph.s2_high_xor == 119 and plan.base_keys.shape[1] == 1
+    table = np.random.default_rng(13).integers(2**32, size=(4, 128, 129), dtype=np.uint32)
     starts = np.stack([goal[np.argsort(row)] for row in generators])
     parents = np.pad(starts, ((0, 1), (0, 8)))
     hashes, hit, live = map(np.asarray, pallas_sparse_hash_goal(

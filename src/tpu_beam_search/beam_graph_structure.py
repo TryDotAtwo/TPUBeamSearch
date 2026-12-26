@@ -125,6 +125,33 @@ def _reference_layout(generators, fixed, equal=()):
     return len(rows), best, reorder, reference
 
 
+_CLASS_LANES = 128  # last dimension of the uint32 S2 gather
+
+
+def _orbit_column_map(orbits, goal):
+    """Compress a byte label to one TPU lane without changing any hash word.
+
+    Map low labels to themselves, high labels to their low bits XOR m.
+    Each half is injective. A cross-half pair can collide only at m = lo
+    XOR (hi - 128). Exclude these differences *within each position orbit*.
+    The checked root and permutations preserve those alphabets at all depths.
+    """
+    if int(goal.max()) < _CLASS_LANES:
+        return None  # already one bank, keep the ordinary input contract
+    forbidden = np.zeros(_CLASS_LANES, dtype=bool)
+    for orbit in orbits:
+        alphabet = np.unique(goal[list(orbit)])
+        if alphabet.size > _CLASS_LANES:
+            return None
+        low = alphabet[alphabet < _CLASS_LANES]
+        high = alphabet[alphabet >= _CLASS_LANES] - _CLASS_LANES
+        forbidden[np.bitwise_xor.outer(low, high)] = True
+    allowed = np.flatnonzero(~forbidden)
+    # Zero eliminates the XOR and select. Other admissible masks use the
+    # same instructions, so take the first in the natural byte order.
+    return int(allowed[0]) if allowed.size else None
+
+
 @dataclass(frozen=True)
 class GraphStructure:
     orbits: tuple[tuple[int, ...], ...]
@@ -138,6 +165,7 @@ class GraphStructure:
     equal_positions: tuple[tuple[int, ...], ...] = ()
     fold_equal: bool = False
     reference_move: int | None = None
+    s2_high_xor: int | None = None
 
     def check_start(self, start, goal):
         for orbit in self.orbits:
@@ -211,7 +239,9 @@ def analyse_permutations(generators, goal, *, state_width):
         if work < deltas:
             effective, deltas, reorder, reference = projected, work, order, base
             fold_equal = True
-    classes = ((int(goal.max()) + 1 + 127) // 128) * 128
+    high_xor = _orbit_column_map(orbits, goal)
+    classes = (_CLASS_LANES if high_xor is not None else
+               (int(goal.max()) // _CLASS_LANES + 1) * _CLASS_LANES)
     # uint32 Hash128 keys plus source and goal-change words, optional
     # restoration of the original move order, and the uint8 padded goal.
     size = (state_width + deltas) * classes * 4 * 4 + deltas * 8 + state_width
@@ -220,4 +250,4 @@ def analyse_permutations(generators, goal, *, state_width):
     if fold_equal:
         size += state_width  # One byte of comparison mask per physical position.
     return GraphStructure(tuple(orbits), supports, effective, upper, deltas, size,
-                          reorder, tuple(fixed), equal, fold_equal, reference)
+                          reorder, tuple(fixed), equal, fold_equal, reference, high_xor)

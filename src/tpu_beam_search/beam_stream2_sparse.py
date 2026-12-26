@@ -1,5 +1,6 @@
 """Immediate S2 using a shared parent hash and exact per-move corrections."""
 
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import jax
@@ -7,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 
-from .beam_graph_structure import _representatives, correction_groups
+from .beam_graph_structure import _CLASS_LANES, _representatives, correction_groups
 from .beam_stream2 import _fold_position_rows, _gather_class_keys
 from .tpu_layout import pad_to_multiple
 
@@ -18,12 +19,19 @@ class _MoveBucket(NamedTuple):
     goal_changes: jax.Array | np.ndarray
 
 
+@jax.tree_util.register_static
+@dataclass(frozen=True)
+class _HashColumns:
+    high_xor: int
+
+
 class SparseHashPlan(NamedTuple):
     base_keys: jax.Array | np.ndarray
     goal: jax.Array | np.ndarray
     buckets: tuple[_MoveBucket, ...]
     restore_order: jax.Array | np.ndarray | None
     compare_positions: jax.Array | np.ndarray | None = None
+    columns: _HashColumns | None = None
 
     @property
     def move_count(self):
@@ -33,7 +41,7 @@ class SparseHashPlan(NamedTuple):
 
 
 def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), _checked_equal=(),
-                               reference_move=None):
+                               reference_move=None, _checked_graph=None):
     """Prepare host arrays from the session's immutable permutation and hash inputs."""
     moves, goal, zobrist = map(np.asarray, (generators, goal, zobrist))
     if (moves.ndim != 2 or moves.dtype != np.int32 or min(moves.shape) <= 0
@@ -48,6 +56,23 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), 
     positions = np.arange(width, dtype=np.int32)
     if np.any(np.sort(moves, axis=1) != positions):
         raise ValueError('sparse S2 requires full storage permutations')
+    columns = None
+    if _checked_graph is not None and _checked_graph.s2_high_xor is not None:
+        # Index the ORIGINAL random table by logical position and label.
+        # Re-key before any change of basis or equal-position XOR reduction.
+        columns = _HashColumns(_checked_graph.s2_high_xor)
+        raw = zobrist.reshape(4, width, classes)
+        one_bank = np.zeros((4, width, _CLASS_LANES), dtype=np.uint32)
+        for orbit in _checked_graph.orbits:
+            pos = np.asarray(orbit, dtype=np.int32)
+            alphabet = np.unique(goal[pos]).astype(np.int32)
+            code = np.where(alphabet < _CLASS_LANES, alphabet,
+                            (alphabet - _CLASS_LANES) ^ columns.high_xor)
+            if np.unique(code).size != len(code) or alphabet[-1] >= classes:
+                raise ValueError("sparse S2 projection disagrees with the checked orbit")
+            one_bank[:, pos[:, None], code] = raw[:, pos[:, None], alphabet]
+        # Identity padding has zero keys in the public permutation ABI.
+        zobrist, classes = one_bank, _CLASS_LANES
     if reference_move is not None:
         if type(reference_move) is not int or not 0 <= reference_move < len(moves):
             raise ValueError('S2 reference must be an original move index')
@@ -93,12 +118,17 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), 
             goal_changes[slot, live] = (goal[source].astype(np.uint32)
                                         | (goal[dest].astype(np.uint32) << 8))
         buckets.append(_MoveBucket(deltas, sources, goal_changes))
-    return SparseHashPlan(np.ascontiguousarray(base), goal, tuple(buckets), restore_order, compare)
+    return SparseHashPlan(np.ascontiguousarray(base), goal, tuple(buckets), restore_order, compare, columns)
 
 
-def _hash_columns(values):
+def _hash_columns(values, mapping):
     values = values.astype(jnp.uint32)
-    return (values & 127).astype(jnp.int32), values >= 128
+    low = values & jnp.uint32(_CLASS_LANES - 1)
+    if mapping is None:
+        return low.astype(jnp.int32), values >= _CLASS_LANES
+    if mapping.high_xor:
+        low = jnp.where(values >= _CLASS_LANES, low ^ jnp.uint32(mapping.high_xor), low)
+    return low.astype(jnp.int32), None
 
 
 def _position_hashes(table, columns, upper):
@@ -133,7 +163,7 @@ def pallas_sparse_hash_goal(parents, plan: SparseHashPlan, count, *, interpret=F
 
     def parent_kernel(rows, table, target, hashes, misses):
         values = rows[0]
-        columns, upper = _hash_columns(values)
+        columns, upper = _hash_columns(values, plan.columns)
         hashes[0] = _position_hashes(table, columns, upper)
         if plan.compare_positions is None:
             mismatch = values != target[...]
@@ -158,7 +188,7 @@ def pallas_sparse_hash_goal(parents, plan: SparseHashPlan, count, *, interpret=F
 
     def move_kernel(rows, deltas, targets, parent_hashes, parent_misses, hashes, goals):
         values = rows[0, 0].astype(jnp.uint32)
-        columns, upper = _hash_columns(values)
+        columns, upper = _hash_columns(values, plan.columns)
         hashes[0, 0] = parent_hashes[0] ^ _position_hashes(deltas[0], columns, upper)
         goal_bytes = targets[0]
         old_matches = values == (goal_bytes & jnp.uint32(0xff))

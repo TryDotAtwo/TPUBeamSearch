@@ -43,6 +43,10 @@ def _fold_position_rows(values, combine):
 def _gather_class_keys(table, columns, upper, word):
     lower_keys = jnp.take_along_axis(
         table[:, 0, word, :], columns, axis=1, mode='promise_in_bounds')
+    if upper is None:
+        # An orbit-checked sparse plan already maps every reachable label
+        # into the sole bank. Unmapped inputs retain the upper-lane guard.
+        return lower_keys
     upper_keys = jnp.uint32(0)
     if table.shape[1] > 1:
         upper_keys = jnp.take_along_axis(
