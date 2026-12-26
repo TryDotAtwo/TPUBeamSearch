@@ -216,6 +216,18 @@ def creation_status(operation):
 
 def check():
     request = json.loads((BASE / "request.json").read_text())
+    if request.get("mode") == "stop":
+        # Explicit withdrawal only. Resource names can only refer to first
+        # attempts of this workflow in this project and selected TPU zone.
+        if (request.get("previous_commit") != os.environ.get("BEFORE")
+                or os.environ.get("GITHUB_RUN_ATTEMPT") != "1" or TARGET == "default"):
+            raise ValueError("Stopping a request needs an explicit single-use instruction")
+        run = request["stop_runs"][TARGET]
+        if type(run) is not int or not 0 < run < int(os.environ["GITHUB_RUN_ID"]):
+            raise ValueError("Expected an earlier workflow run number")
+        name = f"tpubs-gh-{run}-1{SUFFIX}"
+        remove_request(name)
+        return
     if request.get("mode") == "inspect":
         run = request.get("run_id")
         if type(run) is not int or run <= 0:
@@ -295,8 +307,10 @@ def start():
     last_state = None
     control = False
     reached_outbox = False
+    last_seen = False
     while time.monotonic() < deadline:
         status = state("queuedResources")
+        last_seen |= status is not None
         if status != last_state:
             print("Queued resource", NAME, status, flush=True)
             last_state = status
@@ -319,8 +333,9 @@ def start():
                     RESULT.write_text(json.dumps(partial))
                     print("Control complete. Candidate on the same TPU.", flush=True)
                     control = True
-        if status in ("FAILED", "SUSPENDED", "DELETING", "SUSPENDING"):
-            raise RuntimeError("Google ended the queued resource: " + status)
+        if status in ("FAILED", "SUSPENDED", "DELETING", "SUSPENDING") or (
+                status is None and last_seen):
+            raise RuntimeError("Google ended the queued resource: " + (status or "NOT_FOUND"))
         time.sleep(30 if started else 20)
     raise TimeoutError("Queue or search deadline reached")
 
@@ -328,10 +343,14 @@ def start():
 def cleanup():
     if not MARKER.exists() or MARKER.read_text() != SHA:
         return
+    remove_request(NAME)
+
+
+def remove_request(name):
     observed = False
     for attempt in range(24):
-        qr, vm = state("queuedResources"), state("nodes")
-        print(NAME, "queue", qr or "NOT_FOUND", "node", vm or "NOT_FOUND", flush=True)
+        qr, vm = state("queuedResources", name), state("nodes", name)
+        print(name, "queue", qr or "NOT_FOUND", "node", vm or "NOT_FOUND", flush=True)
         if qr is None and vm is None:
             if observed or attempt:
                 return
@@ -339,9 +358,9 @@ def cleanup():
         else:
             observed = True
         if qr is not None and qr != "DELETING" and attempt % 3 == 0:
-            subprocess.run([*VMS, "delete", NAME, *FLAGS, "--force"], timeout=75)
+            subprocess.run([*VMS, "delete", name, *FLAGS, "--force"], timeout=75)
         elif qr is None and vm and vm != "DELETING" and attempt % 3 == 0:
-            subprocess.run(["gcloud", "compute", "tpus", "tpu-vm", "delete", NAME,
+            subprocess.run(["gcloud", "compute", "tpus", "tpu-vm", "delete", name,
                             *FLAGS], timeout=75)
         time.sleep(15)
     raise RuntimeError("Resource removal not confirmed at Google")

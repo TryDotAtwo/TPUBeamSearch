@@ -1,16 +1,14 @@
 {
-  "mode": "check",
+  "mode": "stop",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [],
-  "zones": [
-    "us-east1-d",
-    "europe-west4-a",
-    "us-central1-b",
-    "us-central1-a",
-    "europe-west4-b",
-    "us-east5-b",
-    "southamerica-west1-a",
-    "us-central2-b"
-  ]
+  "targets": [
+    "v6e1asia",
+    "v5e8"
+  ],
+  "previous_commit": "99460fcecad56eb7da69c509923a49332d0ba77c",
+  "stop_runs": {
+    "v6e1asia": 52012576592,
+    "v5e8": 52013049200
+  }
 }

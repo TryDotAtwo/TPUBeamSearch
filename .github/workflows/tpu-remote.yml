@@ -35,9 +35,9 @@ jobs:
           n=$(jq -er '.project_number | strings' ops/tpu/request.json)
           n=${n:-$NUMBER}
           mode=$(jq -er '.mode | strings' ops/tpu/request.json)
-          [[ "$mode" == prepare || "$mode" == check || "$mode" == inspect || "$mode" == archive || "$mode" == search || "$mode" == compare ]]
+          [[ "$mode" == prepare || "$mode" == check || "$mode" == inspect || "$mode" == archive || "$mode" == search || "$mode" == compare || "$mode" == stop ]]
           [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" != search && "$mode" != inspect && "$mode" != archive && -z "$n" ) ]]
-          if [[ "$mode" == search ]]; then
+          if [[ "$mode" == search || "$mode" == stop ]]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
             test "$(jq -er '.previous_commit | strings' ops/tpu/request.json)" = "$BEFORE"
           fi
@@ -46,7 +46,7 @@ jobs:
           work=$(jq -r '.workload // "pair"' ops/tpu/request.json)
           [[ "$work" == portable || "$work" == pair ]]
           targets='["default"]'
-          if [[ "$work" == portable && ( "$mode" == search || "$mode" == inspect ) ]]; then
+          if [[ "$work" == portable && ( "$mode" == search || "$mode" == inspect || "$mode" == stop ) ]]; then
             targets=$(jq -ce '.targets | select(type == "array" and length > 0 and
               (length == (unique | length)) and
               all(.[]; .=="v5e1" or .=="v5e4" or .=="v5e8" or .=="v6e4" or .=="v6e4east" or .=="v6e1east" or .=="v6e4south" or .=="v6e1asia" or .=="v6e4asia" or .=="v6e8asia" or .=="v5p8east") and
