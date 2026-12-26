@@ -9,11 +9,10 @@ cd "$root/installed"
 unset PYTHONPATH
 cube=(cube555 --row 40 --beam 1000 --max-steps 4 --cache-dir "$root/data" --check-inputs)
 if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
-    # Run the user-facing, self-contained install from the immutable archive.
-    "$root/tools/bin/uv" tool run --python 3.12 --with 'torch==2.8.0+cpu' \
-        --index https://download.pytorch.org/whl/cpu \
-        --from "tpu-beam-search[tpu,cube555] @ https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz" \
-        tpubeam "${cube[@]}"
+    # Run the published script from outside the checkout with isolated dependencies.
+    "$root/tools/bin/uv" run "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/tpubeam.py" \
+        "${cube[@]}" --output cube.json
+    jq -e '.status == "inputs_verified"' cube.json >/dev/null
 else
     "$root/venv/bin/tpubeam" "${cube[@]}"
 fi

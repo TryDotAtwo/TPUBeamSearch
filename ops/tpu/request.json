@@ -1,12 +1,6 @@
 {
-  "mode": "check",
+  "mode": "prepare",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [],
-  "zones": [
-    "us-south1-ai1b",
-    "us-east5-a",
-    "us-west4-a",
-    "asia-northeast1-b"
-  ]
+  "targets": []
 }
