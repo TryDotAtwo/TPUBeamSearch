@@ -240,7 +240,8 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                                 rings_per_consume=1, compact_immediate_solutions=False,
                                 implicit_window_ordinals=False, frontier_codec=None,
                                 decoded_state_width=160, ring_relative_payload=False,
-                                direct_word_features=False, prefer_aligned_gather=False):
+                                direct_word_features=False, prefer_aligned_gather=False,
+                                allow_aligned_gather=True):
     """Build rank-local producer and collective consumer ``shard_map`` calls.
 
     ``frontier_counts`` is a replicated host-published vector. Each producer
@@ -515,10 +516,14 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                 ))
 
             aligned_override = os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER')
-            aligned = prefer_aligned_gather if aligned_override is None else aligned_override == '1'
+            preferred = prefer_aligned_gather if aligned_override is None else aligned_override == '1'
+            # The session has already checked line shape and live memory.
+            # A rejected implementation cannot be reached by calibration,
+            # retained evidence, or a manual preference override.
+            aligned = allow_aligned_gather and preferred
             gather_window = build_gather(aligned)
 
-            if word_features and aligned_override is None:
+            if word_features and allow_aligned_gather and aligned_override is None:
                 primary = 'aligned' if aligned else 'words'
                 readers = {primary: gather_window}
 

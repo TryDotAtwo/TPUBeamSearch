@@ -741,9 +741,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                 reader = 'aligned' if reader_bytes is not None else 'words'
                 override = os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER')
                 if override is not None:
-                    reader = 'aligned' if override == '1' else 'words'
+                    reader = 'aligned' if override == '1' and reader_bytes is not None else 'words'
         score_options = {'score_ring': score_logical_states, 'direct_word_features': direct_words,
-                         'prefer_aligned_gather': reader == 'aligned'}
+                         'prefer_aligned_gather': reader == 'aligned',
+                         'allow_aligned_gather': reader_bytes is not None}
 
     shard_alignment = ranks * shard_count * 1024
     logical_shard = (beam_width + shard_alignment - 1) // shard_alignment * 1024

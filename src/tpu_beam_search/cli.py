@@ -324,7 +324,9 @@ def _run(args, events):
         return result
     result["frontier_reader"] = session.frontier_reader
     result["reader_intermediate_bytes_per_rank"] = session.reader_intermediate_bytes_per_rank
-    readers = GatherEvidence(root, target, plan, args.max_steps, baseline=session.frontier_reader)
+    readers = GatherEvidence(
+        root, target if session.reader_intermediate_bytes_per_rank else None,
+        plan, args.max_steps, baseline=session.frontier_reader)
     used_prior = False
     if args.plan:
         result.update(status="prepared")

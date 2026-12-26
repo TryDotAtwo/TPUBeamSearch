@@ -200,8 +200,12 @@ class FullInputEvidence:
                     ready_median_seconds REAL, ready_layers INTEGER,
                     PRIMARY KEY (program, beam, shards, bank_capacity, parents_per_slot,
                         rings_per_consume, final_chunk, arenas, history_mode, replayed))""")
-                db.executemany("INSERT OR REPLACE INTO committed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                               observations)
+                # Preserve the entire timed observation, including its own peak.
+                # A newer untimed completion still updates last_attempt separately.
+                db.executemany("""INSERT INTO committed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT DO UPDATE SET peak_bytes=excluded.peak_bytes,
+                    ready_median_seconds=excluded.ready_median_seconds, ready_layers=excluded.ready_layers
+                    WHERE excluded.ready_layers > 0 OR committed.ready_layers = 0""", observations)
             return True
         except (OSError, sqlite3.Error):
             return False

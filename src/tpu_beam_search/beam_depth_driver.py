@@ -157,7 +157,7 @@ def make_sharded_search_calls(mesh, *, bins, period, clean_ready_threshold,
                               interpret=False, frontier_codec=None, paged_capacity=None,
                               s3_peer_batch_size=None, packed_move_plan=None,
                               ring_relative_payload=True, direct_word_features=False,
-                              prefer_aligned_gather=False):
+                              prefer_aligned_gather=False, allow_aligned_gather=True):
     """Build the donor-style sharded candidate and final-depth call set.
 
     Supply exactly one scorer. ``score_one_slot`` is a local device function
@@ -241,7 +241,8 @@ def make_sharded_search_calls(mesh, *, bins, period, clean_ready_threshold,
         rings_per_consume=rings_per_consume,
         compact_immediate_solutions=True, implicit_window_ordinals=True,
         frontier_codec=frontier_codec, ring_relative_payload=ring_relative_payload,
-        direct_word_features=direct_word_features, prefer_aligned_gather=prefer_aligned_gather)
+        direct_word_features=direct_word_features, prefer_aligned_gather=prefer_aligned_gather,
+        allow_aligned_gather=allow_aligned_gather)
     final_call = make_sharded_final_depth_call(
         mesh, round_call.stream_round_call, state_specs=state_specs,
         state_len=state_len, move_count=move_count,

@@ -238,6 +238,7 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     row['layers'] = [dict(step, seconds=100., events={'backend_events': 1}),
                      step, dict(step, traced=True, seconds=50.)]
     assert evidence.observe(plan, [row], devices)
+    assert evidence.observe(plan, [dict(row, layers=[])], [dict(allocator=dict(peak_bytes_in_use=17))])
     assert [ready_transition(layer, 512) for layer in row['layers']] == [False, True, False]
     assert not ready_transition(dict(step, input_counts=[511]), 512)
     sampled = dict(row, depth=3, status="sample_limit", layers=[dict(step, depth=3)])

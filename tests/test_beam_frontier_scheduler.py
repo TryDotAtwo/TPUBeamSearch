@@ -75,7 +75,7 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
 
     monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_GATHER', raising=False)
 
-    def produce(enabled, *, disable=False, parents=448, tune=False):
+    def produce(enabled, *, disable=False, parents=448, tune=False, allowed=True):
         monkeypatch.delenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', raising=False)
         if disable:
             monkeypatch.setenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', '0')
@@ -87,7 +87,12 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
         calls = make_sharded_frontier_calls(
             Capture(), mesh, state_specs=None, score_ring=score, parents_per_slot=parents,
             slot_count=1, move_count=30, weights_example=(), rings_per_consume=2,
-            frontier_codec=codec, ring_relative_payload=True, direct_word_features=enabled)
+            frontier_codec=codec, ring_relative_payload=True, direct_word_features=enabled,
+            prefer_aligned_gather=not allowed, allow_aligned_gather=allowed)
+        if not allowed:
+            assert calls.consumer_block.tune_gather is None
+            assert calls.consumer_block.activate_alternative is None
+            return
         if tune:
             from tpu_beam_search.beam_permutation_search import PermutationSearchSession
 
@@ -114,6 +119,7 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
             frontier, jnp.uint32([553]), jnp.uint32([0]), jnp.uint32(2),
             (), jnp.int32(0), jnp.uint8(0), jnp.uint32(0), None, None)
 
+    produce(True, allowed=False)  # ineligible under the session budget
     reference = produce(False)
     for result in (produce(True, tune=True), produce(True, disable=True)):
         for actual, expected in zip(jax.tree.leaves(result), jax.tree.leaves(reference), strict=True):
