@@ -73,13 +73,23 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), 
             one_bank[:, pos[:, None], code] = raw[:, pos[:, None], alphabet]
         # Identity padding has zero keys in the public permutation ABI.
         zobrist, classes = one_bank, _CLASS_LANES
-    if reference_move is not None:
-        if type(reference_move) is not int or not 0 <= reference_move < len(moves):
-            raise ValueError('S2 reference must be an original move index')
+    basis = _checked_graph.reference_permutation if _checked_graph is not None else ()
+    if basis or reference_move is not None:
+        if basis:
+            if reference_move is not None or len(basis) > width:
+                raise ValueError("conflicting S2 references or reference longer than state")
+            reference = positions.copy()
+            reference[:len(basis)] = basis
+            if not np.array_equal(np.sort(reference), positions):
+                raise ValueError("S2 reference must be a permutation")
+        else:
+            if type(reference_move) is not int or not 0 <= reference_move < len(moves):
+                raise ValueError('S2 reference must be an original move index')
+            reference = moves[reference_move]
         # Only relabel destinations in these immutable S2 tables. For s=p[d],
         # Z[d, x[g[d]]] = Z[inv[s], x[g[inv[s]]]], also for the goal test.
         # This moves no parent data and does not alter the scorer or S3.
-        inv = np.argsort(moves[reference_move])
+        inv = np.argsort(reference)
         moves, goal = moves[:, inv], goal[inv]
         zobrist = zobrist.reshape(4, width, classes)[:, inv, :]
     # The input move names the source of each destination. The inverse

@@ -299,6 +299,9 @@ def _run(args, events):
                              s2_folded=bool(session.sparse_s2 and structure.fold_equal),
                              s2_reference_move=structure.reference_move if session.sparse_s2 else None,
                              s2_high_xor=structure.s2_high_xor if session.sparse_s2 else None,
+                             s2_basis=(None if not session.sparse_s2 else
+                                       "assignment" if structure.reference_permutation else
+                                       "action" if structure.reference_move is not None else "identity"),
                              s2_delta_positions=structure.delta_positions if session.sparse_s2 else None,
                              s2_position_work=structure.s2_positions(
                                  160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,

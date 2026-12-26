@@ -85,44 +85,105 @@ _REDUCTION_SUBLANES = 8  # _fold_position_rows contracts one TPU sublane group.
 
 
 def move_groups(supports):
-    """Partition the move list into at most two shapes for the delta kernel.
+    """One shape per occupied number of physical sublane groups.
 
-    The position reduction folds groups of eight sublanes. An identity
-    action still needs a masked group, since its score/route can win.
+    Equal padded widths can share one invocation with no wasted gather.
+    Merging different widths adds padding. This minimizes the table and
+    the number of rows read by that kernel, not compile or wall time.
     """
     tile = _REDUCTION_SUBLANES
     widths = ((np.maximum(np.asarray(supports, dtype=np.int64), 1) + tile - 1) // tile) * tile
-    order = np.argsort(widths, kind='stable')
-    ordered = widths[order]
-    split_points = np.arange(len(widths))
-    cost = (split_points * np.r_[0, ordered[:-1]]
-            + (len(widths) - split_points) * ordered[-1])
-    split = int(cost.argmin())
-    ids = (order[:split], order[split:]) if split else (split_points,)
-    return tuple((group, int(widths[group].max())) for group in ids)
+    return tuple((np.flatnonzero(widths == w), int(w)) for w in np.unique(widths))
 
 
-def _reference_layout(generators, fixed, equal=()):
-    """Minimize physical correction lanes over identity and generator bases.
+def _orbits(rows):
+    """Connected components of the finite permutation action."""
+    unvisited = set(range(rows.shape[1]))
+    while unvisited:
+        seed = min(unvisited)
+        unvisited.remove(seed)
+        orbit = [seed]
+        for position in orbit:
+            for i in rows[:, position].tolist():
+                if i in unvisited:
+                    unvisited.remove(i)
+                    orbit.append(i)
+        yield tuple(sorted(orbit))
 
-    For a reference p and action g, g[p^-1] differs from the identity
-    precisely where the rows g and p differ, up to permutation. The same
-    holds on the invariant quotient. Compare the *padded* buckets, retaining
-    identity on ties. Each occupied action needs at least one 8-lane group.
+
+def _assignment_basis(rows):
+    """Minimize the sum of unpadded supports over all reference permutations.
+
+    Matching destination i to column j saves one correction per row with
+    g[i] == j. Components are independent. If the column maxima already
+    form a permutation they meet the assignment upper bound directly.
+    """
+    positions = np.arange(rows.shape[1], dtype=np.int32)
+    votes = np.zeros((positions.size, positions.size), np.int32)
+    np.add.at(votes, (positions[None, :], rows), 1)
+    p = np.argmax(votes, axis=1).astype(np.int32)
+    if not np.array_equal(np.sort(p), positions):
+        from scipy.optimize import linear_sum_assignment
+        for orbit in _orbits(rows):
+            indices = np.asarray(orbit)
+            _, cols = linear_sum_assignment(votes[np.ix_(indices, indices)], maximize=True)
+            p[indices] = indices[cols]
+    return p
+
+
+def _lift_basis(p, orbits, equal):
+    """Lift a quotient permutation without crossing a physical orbit.
+
+    Every generator bijects a class's intersection with each orbit onto
+    the corresponding intersection for its image. Classes in the same
+    quotient orbit thus have the same cardinality even in each copy.
+    """
+    if not equal:
+        return tuple(map(int, p))
+    reps = _representatives(len(p), equal)
+    lifted = np.empty_like(p)
+    for orbit in orbits:
+        pieces = {}
+        for i in orbit:
+            pieces.setdefault(reps[i], []).append(i)
+        for rep, source in pieces.items():
+            target = pieces[p[rep]]
+            if len(source) != len(target):
+                raise ValueError("incompatible position classes in S2 basis")
+            lifted[source] = target
+    return tuple(map(int, lifted))
+
+
+def _reference_layout(generators, fixed, orbits, equal=()):
+    """Compare the actual padded cost of identity, named and consensus bases.
+
+    For reference p, support(g[p^-1]) is the Hamming distance between g
+    and p. The assignment minimizes unpadded work only. A tie keeps the
+    simpler basis. Each distinct action needs at least one sublane group.
     """
     rows, first, labels = _corrections(generators, fixed, equal)
-    reference = None
-    groups = move_groups(np.count_nonzero(rows != np.arange(rows.shape[1]), axis=1))
-    best = sum(len(ids) * width for ids, width in groups)
+
+    def cost(row):
+        groups = move_groups(np.count_nonzero(rows != row, axis=1))
+        return sum(len(ids) * width for ids, width in groups), len(groups)
+
+    reference, permutation = None, ()
+    best = cost(np.arange(rows.shape[1]))
+    floor = (len(rows) * _REDUCTION_SUBLANES, 1)
     for action, row in zip(first, rows, strict=True):
-        if best == len(rows) * _REDUCTION_SUBLANES:
+        if best == floor:
             break
-        relative = move_groups(np.count_nonzero(rows != row, axis=1))
-        work = sum(len(ids) * width for ids, width in relative)
+        work = cost(row)
         if work < best:
-            reference, best, groups = action, work, relative
-    reorder = len(first) != len(labels) or len(groups) > 1
-    return len(rows), best, reorder, reference
+            reference, best = action, work
+    if best > floor:
+        basis = _assignment_basis(rows)
+        work = cost(basis)
+        if work < best:
+            reference, best = None, work
+            permutation = _lift_basis(basis, orbits, equal)
+    reorder = len(first) != len(labels) or best[1] > 1
+    return len(rows), best[0], reorder, reference, permutation
 
 
 _CLASS_LANES = 128  # last dimension of the uint32 S2 gather
@@ -166,6 +227,7 @@ class GraphStructure:
     fold_equal: bool = False
     reference_move: int | None = None
     s2_high_xor: int | None = None
+    reference_permutation: tuple[int, ...] = ()
 
     def check_start(self, start, goal):
         for orbit in self.orbits:
@@ -197,23 +259,13 @@ class GraphStructure:
 def analyse_permutations(generators, goal, *, state_width):
     """Accept validated logical permutations, before extending them with identity padding."""
     n = len(goal)
-    unvisited = set(range(n))
-    orbits, fixed = [], []
+    orbits, fixed = tuple(_orbits(generators)), []
     upper = 1
     equal = _position_classes(generators, goal)
     reps = _representatives(n, equal)
     counted = set()
-    while unvisited:
-        seed = min(unvisited)
-        unvisited.remove(seed)
-        orbit = [seed]
-        for position in orbit:
-            for i in generators[:, position].tolist():
-                if i in unvisited:
-                    unvisited.remove(i)
-                    orbit.append(i)
-        orbit.sort()
-        orbits.append(tuple(orbit))
+    for positions in orbits:
+        orbit = list(positions)
         # Each image is a whole orbit of the quotient action. Coincident
         # image orbits contribute only once, even across disjoint copies.
         projected = tuple(sorted(set(reps[orbit].tolist())))
@@ -230,14 +282,14 @@ def analyse_permutations(generators, goal, *, state_width):
     # Products of orbit multinomials are upper bounds. A generator may
     # couple different orbits, so this does not decide reachability.
     supports = tuple(map(int, np.count_nonzero(generators != np.arange(n), axis=1)))
-    effective, deltas, reorder, reference = _reference_layout(generators, fixed)
+    effective, deltas, reorder, reference, permutation = _reference_layout(generators, fixed, orbits)
     fold_equal = False
     if equal:
-        projected, work, order, base = _reference_layout(generators, fixed, equal)
+        projected, work, order, base, perm = _reference_layout(generators, fixed, orbits, equal)
         # Only pay for the representative comparison mask when an actual
         # group of padded correction lanes disappears.
         if work < deltas:
-            effective, deltas, reorder, reference = projected, work, order, base
+            effective, deltas, reorder, reference, permutation = projected, work, order, base, perm
             fold_equal = True
     high_xor = _orbit_column_map(orbits, goal)
     classes = (_CLASS_LANES if high_xor is not None else
@@ -250,4 +302,4 @@ def analyse_permutations(generators, goal, *, state_width):
     if fold_equal:
         size += state_width  # One byte of comparison mask per physical position.
     return GraphStructure(tuple(orbits), supports, effective, upper, deltas, size,
-                          reorder, tuple(fixed), equal, fold_equal, reference, high_xor)
+                          reorder, tuple(fixed), equal, fold_equal, reference, high_xor, permutation)

@@ -1269,6 +1269,37 @@ def test_common_action_is_removed_only_from_static_s2_tables():
             assert hit[0, i * 8 + move] == (move == i)
     assert not hashes[:, 64:].any() and not hit[:, 64:].any()
 
+    # Two coupled copies, three different support widths. The common
+    # cycle itself is absent. Each position votes for it twice out of
+    # three. Best named basis costs 8+24+32, the assignment 8+16+24.
+    common = np.roll(np.arange(48, dtype=np.int32), 1)
+    raw = np.tile(common, (3, 1))
+    for row, a, b in zip(raw, (0, 8, 24), (8, 24, 48), strict=True):
+        row[a:b] = np.roll(row[a:b], 1)
+    moves = np.column_stack((raw, raw + 48))
+    target = np.tile(np.r_[np.arange(47, dtype=np.uint8), np.uint8(128)], 2)
+    search = prepare_permutation_search(
+        moves, target, lambda rows, _: jnp.zeros((len(rows), 3), jnp.uint32), (),
+        mesh=mesh, beam_width=128, max_steps=2, parents_per_slot=128, shard_count=1,
+        score_scale=1, score_max_q=1, interpret=True, zobrist_seed=13)
+    graph, plan = search.structure, search._session.zobrist
+    assert graph.fold_equal and search.sparse_s2
+    assert graph.reference_permutation == tuple(np.r_[common, common + 48])
+    assert graph.delta_positions == 48 and [b.sources.shape[1] for b in plan.buckets] == [8, 16, 24]
+    assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
+    table = np.random.default_rng(13).integers(2**32, size=(4, 112, 129), dtype=np.uint32)
+    starts = np.stack([target[np.argsort(g)] for g in moves])
+    parents = np.pad(starts, ((0, 1), (0, 16)))
+    h, hits, live = map(np.asarray, pallas_sparse_hash_goal(
+        jnp.asarray(parents), plan, jnp.uint32([3]), interpret=True))
+    np.testing.assert_array_equal(np.flatnonzero(live), np.arange(9))
+    for i, parent in enumerate(starts):
+        for j, g in enumerate(moves):
+            child = parent[g]
+            np.testing.assert_array_equal(h[:, 3*i+j], np.bitwise_xor.reduce(
+                table[:, np.arange(96), child], axis=1))
+            assert hits[0, 3*i+j] == np.array_equal(child, target)
+
 
 def test_orbits_bound_growth_without_dropping_labelled_actions():
     from tpu_beam_search.beam_graph_structure import analyse_permutations
