@@ -24,6 +24,7 @@ TARGETS = {
     "v5p8east": ("us-east5-a", "v5p-8", "v2-alpha-tpuv5", 4),
     # Keep this identity for inspecting the old failed attempt only.
     "v6e4": ("us-central1-b", "v6e-4", "v2-alpha-tpuv6e", 4),
+    "v6e4south": ("us-south1-ai1b", "v6e-4", "v2-alpha-tpuv6e", 4),
     "v6e4east": ("us-east5-a", "v6e-4", "v2-alpha-tpuv6e", 4),
 }
 TARGET = os.environ.get("TPUBS_TARGET", "default")
