@@ -15,7 +15,7 @@ ARMS = ("control", "candidate")
 def comparison():
     request = json.loads(Path(__file__).with_name("request.json").read_text())
     kind = request.get("comparison", "combined")
-    if kind not in ("combined", "history", "retirement", "pressure", "line_moves"):
+    if kind not in ("combined", "history", "retirement", "pressure", "line_moves", "score_cdf"):
         raise ValueError("Unknown physical comparison")
     return kind
 
@@ -34,7 +34,7 @@ def options(work, arm, *, output=None):
     ]
     kind = comparison()
     if ((kind == "retirement" and arm == "control")
-            or (kind == "pressure" and arm == "candidate")):
+            or (kind in ("pressure", "score_cdf") and arm == "candidate")):
         # All 16 windows of the separate ninth depth. The three warm
         # measurements and the input snapshot finish before the profiler.
         args.extend(["--candidate-trace-after-full-layers", "3", "--candidate-trace-windows", "16"])
@@ -57,8 +57,15 @@ def environment(work, arm):
                TPUBS_EXPERIMENTAL_WORD_FEATURES="1")
     kind = comparison()
     enabled = set()
-    if kind in ("pressure", "line_moves"):
+    if kind in ("pressure", "line_moves", "score_cdf"):
         enabled.update(("HISTORY", "RETIRE"))
+    # Reproduce prior comparisons even after a policy becomes the default.
+    env["TPUBS_EXPERIMENTAL_LINE_MOVES"] = "0"
+    env["TPUBS_EXPERIMENTAL_PRESSURE_CDF"] = "0"
+    if kind == "score_cdf":
+        enabled.add("UNION")
+        env["TPUBS_EXPERIMENTAL_LINE_MOVES"] = "1"
+        env["TPUBS_EXPERIMENTAL_PRESSURE_CDF"] = "1" if arm == "candidate" else "0"
     if kind == "line_moves":
         env["TPUBS_EXPERIMENTAL_LINE_MOVES"] = "1" if arm == "candidate" else "0"
         enabled.add("UNION")
@@ -91,7 +98,8 @@ def check(work, *, root_only=False):
         base, variant = (environment(work, name) for name in ARMS)
         changed = {key for key in base.keys() | variant.keys() if base.get(key) != variant.get(key)}
         axis = {"history": "R8_HISTORY", "retirement": "R8_RETIRE",
-                "pressure": "R8_UNION", "line_moves": "LINE_MOVES"}[kind]
+                "pressure": "R8_UNION", "line_moves": "LINE_MOVES",
+                "score_cdf": "PRESSURE_CDF"}[kind]
         if changed != {"TPUBS_EXPERIMENTAL_" + axis}:
             raise ValueError("Unexpected additional switch in " + kind)
     if not root_only:

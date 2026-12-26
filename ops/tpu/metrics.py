@@ -179,8 +179,10 @@ def show_outcome(name, raw):
 
 def show_timings(receipt):
     """Print numeric stage timings only. The paired check still decides publication."""
-    phases = ("candidate_s1_s5", "final_selection_and_routing", "final_birth_plan",
-              "final_materialize_and_ready", "final_publish_history", "history_wait")
+    phases = ("driver_entry", "reset_round", "candidate_s1_s5", "candidate_exit",
+              "final_freeze_and_retire_banks", "final_compaction_and_routing_dispatch",
+              "final_selection_and_routing", "final_birth_plan", "final_materialize_and_ready",
+              "final_publish_history", "driver_tail", "sync_frontier", "history_wait")
     for name in ("control", "candidate"):
         raw = receipt.get("arms", {}).get(name, {})
         show_outcome(name, raw)
@@ -258,7 +260,11 @@ def public_metrics(receipt, destination):
         if fused != [False, True]:
             raise ValueError("Expected separate and fused reads on the same blocked writer")
         print("Fused parent line", fused)
-    if comparison in ("retirement", "pressure", "line_moves"):
+    if comparison == "score_cdf":
+        if control["geometry"]["fused_line_moves"] != candidate["geometry"]["fused_line_moves"]:
+            raise ValueError("The retirement reader changed during the pressure comparison")
+        print("Fused parent line for both searches", control["geometry"]["fused_line_moves"])
+    if comparison in ("retirement", "pressure", "line_moves", "score_cdf"):
         rows = [a["geometry"]["retirement_block_rows"] for a in arms.values()]
         if (rows[0] != (0 if comparison == "retirement" else rows[1]) or rows[1] <= 0
                 or any(a["geometry"]["history_transport_bytes_per_state"] != 4

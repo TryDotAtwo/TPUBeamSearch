@@ -130,7 +130,8 @@ def _op_metadata(data, metadata, stat_names):
         else:
             scope = 'unattributed'
         return display, 'bitonic', (scope, planes, width)
-    for scope in ("request2_r8_union_scores", "request2_r8_union_histogram"):
+    for scope in ("request2_r8_union_scores", "request2_r8_union_histogram",
+                  "request2_exact_score_cdf"):
         if scope in call.split('/'):
             return display, scope, None
     if _S3_WIRE_ORDINALS.search(call):

@@ -800,12 +800,16 @@ def _profile_paged_depth(session, current, state, profile, request_tables, *,
     from tpu_beam_search import beam_depth_driver, beam_paged_publication
 
     candidate_call = beam_depth_driver.run_sharded_frontier_depth
+    reset_call = beam_depth_driver.reset_candidate_round_depth
     final_call = session.calls.final_depth_call
     boundaries = []
     devices = tuple(session.calls.frontier_calls.mesh.devices.flat)
     allocator_by_rank = profile.setdefault("allocator_by_rank", {})
     seconds = profile["seconds"]
     profile["phase_scope"] = {
+        "driver_entry": "session entry, published counts and terminal flag checks",
+        "reset_round": "per-depth buffers and controls until candidate entry, dispatch only",
+        "candidate_exit": "candidate memory sample, solved controls, stop and checks until final entry",
         "final_freeze_and_retire_banks": "freeze dispatch, existing readiness wait, and bank retirement",
         "final_compaction_and_routing_dispatch": "compaction and its existing wait, then route dispatch",
         "final_selection_and_routing": "legacy dispatch, including any existing bank-release wait",
@@ -874,13 +878,17 @@ def _profile_paged_depth(session, current, state, profile, request_tables, *,
             if rank == 0:
                 profile["allocator_rank0"][phase] = snapshot
 
+    def reset_round(*args, **kwargs):
+        boundaries.append(("reset_round", perf_counter()))
+        return reset_call(*args, **kwargs)
+
     def run_candidates(*args, **kwargs):
         profile["last_entered"] = "candidate_s1_s5"
-        candidate_start = perf_counter()
+        boundaries.append(("candidate_s1_s5", perf_counter()))
         try:
             result = candidate_call(*args, **kwargs)
         finally:
-            seconds["candidate_s1_s5"] = perf_counter() - candidate_start
+            boundaries.append(("candidate_exit", perf_counter()))
         sample_memory("candidate_drained")
         return result
 
@@ -923,9 +931,11 @@ def _profile_paged_depth(session, current, state, profile, request_tables, *,
     publish = mark_entry("final_publish_history", beam_paged_publication.publish_paged_depth,
                          stop_at_return=True)
     try:
-        with (patch.object(beam_depth_driver, "run_sharded_frontier_depth", run_candidates),
+        with (patch.object(beam_depth_driver, "reset_candidate_round_depth", reset_round),
+              patch.object(beam_depth_driver, "run_sharded_frontier_depth", run_candidates),
               patch.object(beam_paged_publication, "publish_paged_depth", publish),
               patch.object(session, "calls", profiled_calls)):
+            boundaries.append(("driver_entry", perf_counter()))
             return session.run_depth(current, state, capture_jobs=False)
     finally:
         failed = sys.exc_info()[0] is not None
