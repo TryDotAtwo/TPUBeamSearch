@@ -1,4 +1,5 @@
 """Compare public paired input snapshots without cloud credentials or model downloads."""
+import gzip
 import json
 from pathlib import Path
 import re
@@ -25,6 +26,10 @@ def fetch(ref):
             if i < 5 or any(s in entry['path'].lower() for s in ('paired', 'participant', 'index')):
                 print('File', entry['size'], json.dumps(entry['path']))
         return None
+    if path.endswith('.jsonl.gz'):
+        url = f'https://huggingface.co/{DATASET}/resolve/{rev}/{quote(path)}'
+        with urlopen(url, timeout=40) as stream, gzip.GzipFile(fileobj=stream) as archive:
+            return [json.loads(row) for row in archive if row.strip()]
     if not path.endswith('.json'):
         raise ValueError('Expected a public JSON measurement')
     return read(f'https://huggingface.co/{DATASET}/resolve/{rev}/{quote(path)}')
@@ -53,8 +58,27 @@ def inputs(report):
 
 
 def main(request):
-    reference = inputs(fetch(request['reference']))
+    archive = fetch(request['reference'])
     current = inputs(fetch(request['measurement']))
+    if isinstance(archive, list):
+        # Discovery can locate old schemas where filenames or whole records
+        # were redacted. It cannot certify a pair from a time alone.
+        print('Archive records', len(archive), 'example fields', list(archive[0]) if archive else [])
+        if not current:
+            raise ValueError('Measurement has no captured inputs')
+        for key in ('logical_frontier_sha256', 'frontier_sha256'):
+            hashes = [current[d][key] for d in request['depths']]
+            print('Archive reports containing all requested', key,
+                  sum(all(token in json.dumps(record) for token in hashes) for record in archive))
+        if 'row' not in request:
+            for index, record in enumerate(archive):
+                data = json.dumps(record)
+                if any(hint in data for hint in request.get('find', [])):
+                    print('Archive match', index, len(data), data[:340])
+            print('Discovery only. Supply a specific archive row to verify a pair.')
+            return
+        archive = archive[request['row']]
+    reference = inputs(archive)
     if not reference or not current:
         print('Discovery only. Input match has not been established.')
         return
