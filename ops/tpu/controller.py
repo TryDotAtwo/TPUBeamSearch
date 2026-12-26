@@ -76,10 +76,10 @@ def state(kind, name=NAME):
     return value.get("state", "UNKNOWN") if isinstance(value, dict) else value
 
 
-def fetch(name):
-    key = quote(f"actions/{NAME}/{name}.json", safe="")
+def fetch(name, *, launch=NAME, revision=SHA):
+    key = quote(f"actions/{launch}/{name}.json", safe="")
     result = get(f"{OUTBOX}/{key}?alt=media", optional=True)
-    if result is not None and result.get("sha") != SHA:
+    if result is not None and result.get("sha") != revision:
         raise ValueError("Report belongs to a different source revision")
     return result
 

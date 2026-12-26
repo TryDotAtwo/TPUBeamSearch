@@ -1,4 +1,4 @@
-"""Publish only the two reports produced by this Actions run, without a key file."""
+"""Publish only the validated reports selected for this Actions run, without a key file."""
 import os
 from pathlib import Path
 from urllib.request import urlopen
@@ -14,10 +14,16 @@ def publish():
     directory = Path(os.environ["RUNNER_TEMP"]) / "public"
     revision = os.environ["GITHUB_SHA"]
     run_id = os.environ["GITHUB_RUN_ID"]
-    paths = [directory / f"{arm}.json" for arm in ("control", "candidate")]
+    request = json.loads(Path(__file__).with_name("request.json").read_text())
+    archive = request["mode"] == "archive"
+    if archive:
+        revision, run_id = request["source"], str(request["run_id"])
+    arms = ("control",) if archive else ("control", "candidate")
+    paths = [directory / f"{arm}.json" for arm in arms]
     for path in paths:
         doc = json.loads(path.read_bytes())
-        if (doc["source"] != revision or doc["variant"] != path.stem
+        if (doc["status"] != "passed" or doc["source"] != revision or doc["variant"] != path.stem
+                or (archive and doc.get("comparison") != "unpaired_control_candidate_incomplete")
                 or doc["run"] != "tpubs-gh-" + run_id + "-1"):
             raise ValueError("Artifact and Actions run differ")
 
@@ -26,7 +32,7 @@ def publish():
     commit = api.upload_folder(
         repo_id=DATASET, repo_type="dataset", folder_path=directory, path_in_repo=prefix,
         allow_patterns=[p.name for p in paths],
-        commit_message="Cube555 paired eight-chip measurements at " + revision[:12])
+        commit_message=("Cube555 unpaired control at " if archive else "Cube555 paired eight-chip measurements at ") + revision[:12])
     print(f"{HUB}/datasets/{DATASET}/tree/{commit.oid}/{prefix}", flush=True)
     for path in paths:
         url = f"{HUB}/datasets/{DATASET}/resolve/{commit.oid}/{prefix}/{path.name}"
@@ -40,7 +46,7 @@ def publish():
             except OSError:
                 if delay == 6:
                     raise
-    print("Verified anonymous retrieval of both reports at the published revision")
+    print("Verified anonymous retrieval of", len(paths), "report(s) at the published revision")
 
 
 if __name__ == "__main__":

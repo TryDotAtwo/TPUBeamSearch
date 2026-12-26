@@ -33,8 +33,8 @@ jobs:
           n=$(jq -er '.project_number | strings' ops/tpu/request.json)
           n=${n:-$NUMBER}
           mode=$(jq -er '.mode | strings' ops/tpu/request.json)
-          [[ "$mode" == prepare || "$mode" == check || "$mode" == inspect || "$mode" == search ]]
-          [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" != search && "$mode" != inspect && -z "$n" ) ]]
+          [[ "$mode" == prepare || "$mode" == check || "$mode" == inspect || "$mode" == archive || "$mode" == search ]]
+          [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" != search && "$mode" != inspect && "$mode" != archive && -z "$n" ) ]]
           if [[ "$mode" == search ]]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
             test "$(jq -er '.previous_commit | strings' ops/tpu/request.json)" = "$BEFORE"
@@ -118,8 +118,12 @@ jobs:
         if: always() && steps.launch.outcome != 'skipped'
         id: metrics
         run: python3 ops/tpu/metrics.py
+      - name: Recover a completed control from a specific interrupted comparison
+        if: needs.inputs.outputs.mode == 'archive'
+        id: archive
+        run: python3 ops/tpu/metrics.py archive
       - name: Save only public measurements
-        if: always() && (steps.metrics.outcome == 'success' || steps.metrics.outputs.partial == 'true')
+        if: always() && (steps.archive.outcome == 'success' || steps.metrics.outcome == 'success' || steps.metrics.outputs.partial == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: cube555-pair
@@ -127,7 +131,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: [inputs, cloud]
-    if: needs.inputs.outputs.mode == 'search' && needs.cloud.result == 'success'
+    if: (needs.inputs.outputs.mode == 'search' || needs.inputs.outputs.mode == 'archive') && needs.cloud.result == 'success'
     permissions:
       contents: read
       id-token: write
@@ -141,7 +145,7 @@ jobs:
         with:
           name: cube555-pair
           path: ${{ runner.temp }}/public
-      - name: Publish paired JSON and read both files back at the Hub commit
+      - name: Publish the filtered measurements and read them back at the Hub commit
         run: |
           python3 -m pip install --quiet --disable-pip-version-check 'huggingface_hub>=1,<2'
           python3 ops/tpu/publish.py

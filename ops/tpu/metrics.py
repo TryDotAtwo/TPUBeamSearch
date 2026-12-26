@@ -2,16 +2,17 @@
 import json
 import os
 import re
+import sys
 from statistics import median
 
-from controller import NAME, RESULT, SHA, WORK
+from controller import BASE, NAME, RESULT, SHA, WORK, fetch
 
 
 def select(obj, fields):
     return {k: obj[k] for k in fields.split() if k in obj}
 
 
-def arm_metrics(raw, name):
+def arm_metrics(raw, name, *, launch=NAME, revision=SHA):
     out = select(raw, """status input runtime_versions first_depth_seconds_including_compilation
         observed_layer_backend_compile_seconds setup_seconds wall_seconds warm_full_layers
         warm_full_layer_median_seconds warm_full_layer_sample_depths allocator_peak_bytes_by_rank
@@ -39,8 +40,8 @@ def arm_metrics(raw, name):
             layer["paged_phase_profile"] = select(
                 sample["paged_phase_profile"], "seconds request_schedule")
         out["layers"].append(layer)
-    out["source"] = SHA
-    out["run"] = NAME
+    out["source"] = revision
+    out["run"] = launch
     out["variant"] = name
     geometry = out["geometry"]
     out["live_keys_per_full_layer"] = geometry["beam_width"] * out["model"]["move_count"]
@@ -103,6 +104,51 @@ def public_metrics(receipt, destination):
     return arms
 
 
+def archive_control():
+    """Keep one verified control. The original comparison remains failed."""
+    request = json.loads((BASE / "request.json").read_text())
+    run, revision = request["run_id"], request["source"]
+    if (request["mode"] != "archive" or type(run) is not int or run <= 0
+            or not re.fullmatch(r"[a-f0-9]{40}", revision)):
+        raise ValueError("Expected the original run ID and source revision")
+    launch = f"tpubs-gh-{run}-1"
+    receipt = fetch("result", launch=launch, revision=revision)
+    if (not receipt or receipt["launch"] != launch or receipt["ok"]
+            or receipt.get("stage") != "candidate"):
+        raise ValueError("Expected a stopped comparison with a completed control")
+    control = receipt["arms"]["control"]
+    if control.get("status") != "passed":
+        raise ValueError("Control did not pass")
+    out = arm_metrics(control, "control", launch=launch, revision=revision)
+    out["comparison"] = "unpaired_control_candidate_incomplete"
+    destination = WORK / "public"
+    destination.mkdir()
+    write_metrics(out, destination)
+    other = receipt["arms"].get("candidate", {})
+    inflight = other.get("in_flight_layer", {})
+    trial = {s["published_depth"]: s for s in other.get("layers", [])}
+    if "attempted_depth" in inflight:
+        trial[inflight["attempted_depth"]] = inflight
+    for layer in out["layers"]:
+        depth = layer["published_depth"]
+        item = trial.get(depth, {})
+        same = lambda key: None if key not in item else item[key] == layer.get(key)
+        print("depth", depth, "seconds", layer["seconds"], "equal history", same("history_sha256"),
+              "equal counts", same("published_counts"), "history captured", "history_sha256" in item)
+        if "paired_input" in item:
+            print("ordered input match", item["paired_input"]["frontier_sha256"]
+                  == layer["paired_input"]["frontier_sha256"])
+        if "paged_phase_profile" in layer:
+            print("control phases", layer["paged_phase_profile"]["seconds"])
+    print("control warm seconds", out["warm_full_layer_median_seconds"],
+          "compile", out["observed_layer_backend_compile_seconds"],
+          "peak", out["allocator_peak_bytes_by_rank"])
+    print("history mismatch raised by comparator",
+          str(other.get("error_message", "")).startswith("ordered parent or route mismatch"))
+    print("candidate selected aligned reader", other.get("gather_tuning", {}).get("selected") == "aligned")
+    print("candidate history word bytes", int(other.get("geometry", {}).get("history_transport_bytes_per_state", 0)))
+
+
 def main():
     if not RESULT.exists():
         raise RuntimeError("No measurement received from Google")
@@ -120,4 +166,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["archive"]:
+        archive_control()
+    else:
+        main()
