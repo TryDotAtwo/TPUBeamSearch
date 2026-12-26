@@ -605,13 +605,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                 move_plan = candidate
         fixed = (shared + device_generators.nbytes + device_goal.nbytes +
                  sum(x.nbytes for x in jax.tree.leaves((codec, move_plan))))
-        timing_target = _geometry_target(
-            mesh, generators, goal, score_ring, weights,
-            (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
-             stop_on_found, solution_mode, solved_capacity, s3_peer_batch_size, reuse_frontier,
-             move_plan is not None, interpret))
+        # First resolve the representation independently of any measurements.
+        # Otherwise even a stale record could suppress paged storage.
         options = dict(
-            geometry_timings=geometry_timings, timing_target=timing_target,
+            geometry_timings=(), timing_target=None,
             forward_depth=forward_depth, expected_full_layers=expected_full_layers,
             rank_count=mesh.size, beam_width=beam_width, move_count=move_count,
             state_width=state_width, parents_per_slot=parents_per_slot, shard_count=shard_count,
@@ -637,6 +634,12 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                     known_device_bytes_per_rank=plan.known_device_bytes_per_rank + extra,
                     estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
                     device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
+        timing_target = _geometry_target(
+            mesh, generators, goal, score_ring, weights,
+            (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
+             stop_on_found, solution_mode, solved_capacity, s3_peer_batch_size, reuse_frontier,
+             move_plan is not None, interpret))
+        options["timing_target"] = timing_target
         return plan, options, fixed, codec, move_plan, device_generators, device_goal, zobrist, sparse_s2
 
     def choose_layout():
@@ -653,7 +656,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                 raise GeometryCapacityError(f'{refusal}. Packed layout: {packed_refusal}') from refusal
         # Without matched timing, do not buy extra padded S2 work to save
         # already available space. Preserve scorer shape and S3 tie traversal.
-        if not eligible or (not _capacity_only and (paged_width != base_width or geometry_timings)):
+        if not eligible or (not _capacity_only and paged_width != base_width):
             return ordinary
         try:
             candidate = layout(True)
@@ -682,7 +685,17 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     timing_target = options['timing_target']
     reuse_frontier = options['reuse_frontier']
     collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
-    if _delivery_evidence is not None and not geometry_timings:
+    # Price only matched shapes for the actual scorer, S2 mode and codec.
+    # An unrelated or over-budget observation must not turn off passive
+    # learning for this session. Recheck all actual memory and ABI limits.
+    measured = None
+    if geometry_timings and timing_target is not None and geometry_timings[0].target == timing_target:
+        measured = plan_permutation_search_geometry(
+            **(options | dict(geometry_timings=geometry_timings, _measured_only=True)),
+            weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+    if measured is not None:
+        plan = measured
+    elif _delivery_evidence is not None:
         chunk = _delivery_evidence.select(
             plan, max_steps, pinned=final_chunk_width is not None, structure=structure)
         if chunk != plan.final_chunk_width:
@@ -693,7 +706,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                                   rings_per_consume=plan.rings_per_consume,
                                   final_chunk_width=chunk)),
                 weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
-    elif not geometry_timings and expected_full_layers is None:
+    elif expected_full_layers is None:
         axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width)
         preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
         if preferred is not plan:

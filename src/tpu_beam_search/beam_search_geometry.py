@@ -417,8 +417,7 @@ def _measured_choice(timings, *, target, viable, forward_depth, moves, beam, exp
     # are affine, so their two endpoints suffice. A caller with measured
     # exposure can instead supply its expectation conditional on this task.
     horizons = (0, limit) if exposure is None else (min(limit, exposure),)
-    if horizons[-1] == 0:
-        return None
+
     def eligible(t):
         return (t.target == target and t.sample_ids and all(t.sample_ids)
                 and len(t.sample_ids) == len(t.layer_seconds)
@@ -431,17 +430,25 @@ def _measured_choice(timings, *, target, viable, forward_depth, moves, beam, exp
     reference = timings[0]
     if not eligible(reference):
         return None
-    # All alternatives use the same paired empirical distribution. Exact
-    # ties keep the control. No implicit prior on early termination.
-    chosen, best_gain = reference, 0.0
+    # Require no expected loss against the control at either endpoint.
+    # Among the remaining plans minimize the worst shortfall to the best
+    # of them. Regret is the maximum of affine differences, so its maximum
+    # occurs at an endpoint. With measured exposure (including zero) this
+    # reduces to minimum posterior expected cost. Exact ties keep control.
+    alternatives = [(reference, (0.0,) * len(horizons))]
     for trial in timings[1:]:
         if trial.sample_ids != reference.sample_ids or not eligible(trial):
             continue
         posterior = matched_horizons(reference, trial, horizons)
-        gain = posterior[-1].expected_gain_seconds
-        if gain > best_gain and all(p.expected_gain_seconds >= 0 for p in posterior):
-            chosen, best_gain = trial, gain
-    return chosen.geometry
+        gains = tuple(p.expected_gain_seconds for p in posterior)
+        if min(gains) >= 0:
+            alternatives.append((trial, gains))
+    best = tuple(map(max, zip(*(gains for _, gains in alternatives), strict=True)))
+
+    def loss(pair):
+        return max(x - y for x, y in zip(best, pair[1], strict=True))
+
+    return min(alternatives, key=loss)[0].geometry
 
 
 def plan_permutation_search_geometry(
@@ -449,7 +456,8 @@ def plan_permutation_search_geometry(
         shard_count=None, rings_per_consume=None, final_chunk_width=None,
         hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False,
         geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None,
-        structure=None, window_scorer=True, immediate=True, score_bins=None, score_layout=None):
+        structure=None, window_scorer=True, immediate=True, score_bins=None, score_layout=None,
+        _measured_only=False):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -592,6 +600,8 @@ def plan_permutation_search_geometry(
     chosen = _measured_choice(
         geometry_timings, target=timing_target, viable=viable, forward_depth=forward_depth,
         moves=move_count, beam=beam_width, exposure=expected_full_layers, structure=structure)
+    if chosen is None and _measured_only:
+        return None
     best = None
     best_cost = None
     if chosen is not None:

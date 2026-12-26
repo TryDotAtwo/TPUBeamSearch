@@ -396,6 +396,30 @@ def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(mon
     assert select(10, model=lambda x, w: score(x, w)) == control.geometry
     assert select(10, parents_per_slot=128).parents_per_slot == 128
 
+    # No early-stop probability is known. A cheaper setup saves ten
+    # seconds at every horizon. The low steady cost saves 0..15 s.
+    # Their worst losses at the two endpoints are 5 s and 10 s respectively.
+    first = replace(a, startup_seconds=10., layer_seconds=(2., 2.))
+    quick = replace(b, startup_seconds=0., layer_seconds=(2., 2.))
+    sustained = replace(a, geometry=replace(a.geometry, final_chunk_width=512),
+                        startup_seconds=10., layer_seconds=(.5, .5))
+    choices = (first, quick, sustained)
+    assert prepare(13, choices).geometry == trial.geometry
+    assert prepare(13, choices, expected_full_layers=0).geometry == trial.geometry
+    assert prepare(13, choices, expected_full_layers=10).geometry.final_chunk_width == 512
+
+    # An unrelated observation cannot veto a packed layout. This graph
+    # has five-label position orbits and a padded 160-byte wide ABI.
+    labels = np.arange(150, dtype=np.uint8)
+    permutation = np.roll(np.arange(150).reshape(-1, 5), 1, axis=1).ravel()
+    def auto(timings):
+        return prepare_permutation_search(
+            [permutation, np.argsort(permutation), np.arange(150)], labels, score, (),
+            mesh=mesh, beam_width=1 << 14, max_steps=20, geometry_timings=timings)
+    stock = auto(())
+    assert stock.geometry.frontier_arena_count == 1
+    assert auto((a, b)).geometry == stock.geometry
+
 
 @pytest.mark.parametrize('solution_mode,raw_capacity', [(None, 128), ('first', 1024)])
 def test_public_single_rank_uses_donor_s5_period(monkeypatch, solution_mode, raw_capacity):
