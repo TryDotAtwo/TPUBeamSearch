@@ -54,16 +54,18 @@ session = prepare_permutation_search(
     generators, goal, score_ring, weights, mesh=mesh,
     beam_width=1_048_576, max_steps=111, reuse_frontier=True,
     packed_frontier_moves=True, sparse_s2=True, s3_peer_batch_size=4,
+    shard_count=16, parents_per_slot=512, rings_per_consume=16, final_chunk_width=4096,
 )
 result, solutions = session.search(start)
 ```
 
-At this width the automatic plan chooses 16 shards of 131,072 entries,
-512 parents per ring, 16 rings per window and chunks of 4,096. The
-[measurement](docs/TPU_PORT_LEDGER.md) pinned these dimensions and timed
-three full layers. The 111-step budget is an example. To reproduce an
-older placement, pin both `shard_count` and `parents_per_slot`. Changing
-shard count can affect the traversal order for tied scores.
+The example pins the [measured layout](docs/TPU_R8_COMPLETION.md) and uses
+an illustrative 111-step limit. For automatic selection omit the last four
+dimensions and read `session.geometry` to see what was admitted. The
+[planner](docs/REMOTE_WORKFLOW.md#geometry-and-ordinary-search-costs) compares
+shard counts, bank capacities and ring layouts. Changing shards can change
+the traversal order for equal scores. Retain the measured settings for a
+paired reproduction.
 
 The mesh has one local axis named `core`. A generator row gives the input
 position of each output byte, so move `m` applies as `state[generators[m]]`.
@@ -202,11 +204,10 @@ took 358.28 s at P448 and 412.39 s at P256 for one compile-free full
 layer each. The projections for 111 depths including their cold starts
 are 10 h 38 min and 12 h 12 min. Retaining history needs about 159 GB.
 Among tested profiles, the time estimates fit 236,978,176 in nine hours
-and 300,000,000 in 11.5 hours. Neither is a proven limit. The automatic
-host planner now selects P448 in this S64 tier through the measured
-300M occupancy. The shipped notebook ZIP pins its precompiled K100M
-release and predates the host-only 300M rule. For a manual reproduction
-of the larger run set `parents_per_slot=448` and `shard_count=64`.
+and 300,000,000 in 11.5 hours. Neither is a proven limit. The 300M run used
+`parents_per_slot=448`, `shard_count=64`, `rings_per_consume=16` and
+`final_chunk_width=4096`. Pin these axes for reproduction. The shipped
+notebook ZIP pins its own precompiled K100M release.
 
 A separate physical check of the current tiled TPU initializer allocated the
 same arena capacity in 0.748 s, including 0.527 s backend compilation, with
