@@ -1,0 +1,11 @@
+TPUBeamSearch · Google Cloud · tpubeamsearch
+
+Первичная настройка доверия GitHub Actions для проекта tpubeamsearch.
+Скрипт привязывает только ветку codex/tpu-remote-20261226 и tpu-remote.yml.
+Он создаёт учётные записи запуска и TPU, а также закрытый бакет для результатов.
+Аренда TPU на этом шаге не запускается. Выполни в этом терминале Google
+
+    bash "$(git rev-parse --show-toplevel)/ops/tpu/bootstrap.sh"
+
+После успеха передай в чат только последнюю строку TPUBS_PROJECT_NUMBER=...
+Ключи и коды авторизации не нужны.
