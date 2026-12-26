@@ -307,6 +307,21 @@ def check():
         if (request.get("previous_commit") != os.environ.get("BEFORE")
                 or os.environ.get("GITHUB_RUN_ATTEMPT") != "1" or TARGET == "default"):
             raise ValueError("Stopping a request needs an explicit single-use instruction")
+        if request.get("retire_node") == "tpubs-v5e4-torchtpu-20261202" and TARGET == "v5e4":
+            name = request["retire_node"]
+            node = get(f"{TPU}/nodes/{name}", optional=True)
+            if node:
+                print("Legacy TPU", name, node.get("state"), "data disks", len(node.get("dataDisks", [])), flush=True)
+                qr = node.get("queuedResource", "").rsplit("/", 1)[-1]
+                if qr and qr != name:
+                    associated = get(f"{TPU}/queuedResources/{qr}", optional=True)
+                    if associated:
+                        specs = associated["tpu"]["nodeSpec"]
+                        if len(specs) != 1 or specs[0].get("nodeId") != name:
+                            raise ValueError("Unexpected group of nodes")
+                        remove_request(qr)
+            remove_request(name)
+            return
         run = request["stop_runs"][TARGET]
         if type(run) is not int or not 0 < run < int(os.environ["GITHUB_RUN_ID"]):
             raise ValueError("Expected an earlier workflow run number")
