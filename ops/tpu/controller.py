@@ -98,6 +98,13 @@ def check():
         seen = {obj["name"] for obj in objects.get("items", [])}
         for item in ("started", "control", "result"):
             print(item, "received" if prefix + item + ".json" in seen else "absent")
+        if request.get("audit_root") is True:
+            result = fetch("result", launch=name, revision=request["source"])
+            if not result or result["launch"] != name:
+                raise ValueError("Missing requested comparison")
+            RESULT.write_text(json.dumps(result))
+            with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+                print("audit_root=true", file=stream)
         return
 
     # Objects.list is covered by storage.objectViewer. Bucket admin is unnecessary.

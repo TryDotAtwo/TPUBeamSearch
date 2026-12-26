@@ -118,7 +118,7 @@ def _rank_local_frontiers(frontier, mesh):
     return tuple(shards[key] for key in device_keys)
 
 
-def _hash_shard(hash_words):
+def _hash_shard(hash_words, *, shard_count=None):
     """CPU mirror of the independent Hash128 shard salt and modulo."""
     mask = (1 << 64) - 1
     lo = int(hash_words[0]) | (int(hash_words[1]) << 32)
@@ -127,7 +127,7 @@ def _hash_shard(hash_words):
     added = (hi + 0x9e3779b97f4a7c15) & mask
     mixed = donor_gate._mix64(
         lo ^ rotated_hi ^ 0x13198a2e03707344 ^ donor_gate._mix64(added))
-    return mixed % donor_gate.SHARD_COUNT
+    return mixed % (donor_gate.SHARD_COUNT if shard_count is None else shard_count)
 
 
 def _cpu_deduplicate_final_records(candidates, *, rank_count=donor_gate.RANKS):

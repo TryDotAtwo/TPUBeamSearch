@@ -104,7 +104,16 @@ jobs:
         with:
           install_components: alpha
       - name: Confirm TPU inventory and private object access
+        id: inventory
         run: python3 ops/tpu/controller.py check
+      - name: Compare the first published history to every legal root transition
+        if: steps.inventory.outputs.audit_root == 'true'
+        env:
+          JAX_PLATFORMS: cpu
+          PYTHONPATH: src:.
+        run: |
+          bash ops/tpu/runtime.sh "$RUNNER_TEMP/runtime"
+          "$RUNNER_TEMP/runtime/venv/bin/python" -B ops/tpu/root_history.py
       - name: Submit and follow this one Flex-start request
         id: launch
         if: needs.inputs.outputs.mode == 'search'
