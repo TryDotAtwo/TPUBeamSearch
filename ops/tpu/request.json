@@ -1,10 +1,17 @@
 {
-  "mode": "inspect",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v6e4"
+    "v6e4east"
   ],
-  "run_id": 51986524700,
-  "operation": "operation-1798308171666-6638d3fc4d534-4da35288-f86a7222"
+  "case": {
+    "beam": 1048576,
+    "depth": 9,
+    "row": 40,
+    "scramble": 20,
+    "seed": 20261122,
+    "profile": true
+  },
+  "previous_commit": "1d791c81369b834e92c7df80723e795a25deabea"
 }

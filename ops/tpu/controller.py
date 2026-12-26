@@ -16,6 +16,7 @@ PROJECT = "tpubeamsearch"
 TARGETS = {
     "default": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite"),
     "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite"),
+    # Keep this identity for inspecting the old failed attempt only.
     "v6e4": ("us-central1-b", "v6e-4", "v2-alpha-tpuv6e"),
     "v6e4east": ("us-east5-a", "v6e-4", "v2-alpha-tpuv6e"),
 }
@@ -211,6 +212,8 @@ def start():
             raise ValueError("Portable request does not select this target")
     elif TARGET != "default":
         raise ValueError("A paired comparison requires the original target")
+    if TARGET == "v6e4":
+        raise ValueError("Flex-start unavailable in this zone; use v6e4east")
     if state("queuedResources") is not None or state("nodes") is not None:
         raise FileExistsError("A resource with this run identity already exists")
     render()

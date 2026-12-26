@@ -26,7 +26,12 @@ def plugin(root):
     return _pywrap_profiler_plugin
 
 
-def timeline(path):
+def _hlo_identifier(name):
+    """Normalize just the optional HLO '%' prefix. Never use substring matches."""
+    return name.partition(' = ')[0].strip().lstrip('%')
+
+
+def timeline(path, links):
     ranks = {}
     with path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
         for field, plane in xp._fields(data, (0, len(data))):
@@ -57,9 +62,19 @@ def timeline(path):
                 else:
                     label = "other"
                 groups[label].append((start, end))
+            # Disambiguate *before* attributing registers. An unclassified
+            # instruction bearing the same identifier vetoes attribution too.
+            opnames = {}
             for line in lines["XLA Ops"]:
                 for key, name, start, end in xp._events(data, line, names):
                     phase = metadata[key][1]
+                    if key not in opnames:
+                        insn = next((xp._text(data, val) for tag, val in xp._fields(
+                            data, entries[key]) if tag == 2), "")
+                        opnames[key] = (_hlo_identifier(insn), _hlo_identifier(name))
+                        for ident in opnames[key]:
+                            if ident:
+                                links[ident].add(phase)
                     if phase:
                         phases[phase].append((start, end))
 
@@ -73,7 +88,7 @@ def timeline(path):
     return ranks
 
 
-def registers(tool, path):
+def registers(tool, path, links):
     if not tool.built_with_embedded():
         return dict(status="unsupported_build")
     raw = tool.analyze_llo(str(path))
@@ -94,9 +109,22 @@ def registers(tool, path):
             elif type(value) in (int, float) and re.search("spill|register|vreg|vmem|mxu|vpu|cycle|bundle|instruction", name, re.I):
                 measures[name].append(value)
 
+    by_phase = defaultdict(list)
     for mod in modules:
         walk(mod)
-    return dict(status="analyzed", modules=len(modules),
+        phases = set()
+        for field in ("hlo_instruction_name", "kernel_name"):
+            name = mod.get(field)
+            if isinstance(name, str):
+                phases.update(links.get(_hlo_identifier(name), ()))
+        phase = next(iter(phases)) if len(phases) == 1 else None
+        if phase and type(mod.get("unique_registers")) is int:
+            by_phase[phase].append(mod["unique_registers"])
+    # Static counts of distinct register names per program. They are
+    # neither simultaneous liveness nor runtime spill counters.
+    grouped = {k: dict(modules=len(v), min_unique=min(v), max_unique=max(v))
+               for k, v in by_phase.items()}
+    return dict(status="analyzed", modules=len(modules), unique_registers_by_phase=grouped,
                 fields={k: dict(observations=len(v), maximum=max(v), total=sum(v))
                         for k, v in measures.items()})
 
@@ -109,13 +137,15 @@ def main(root):
         return
     path, = files
     report = dict(status="observed", xplane_bytes=path.stat().st_size)
+    links = defaultdict(set)
     try:
-        report["ranks"] = timeline(path)
+        report["ranks"] = timeline(path, links)
     except Exception as exc:
+        links.clear()
         report["timeline_error"] = type(exc).__name__
     target.write_text(json.dumps(report, allow_nan=False))
     try:
-        report["llo"] = registers(plugin(root), path)
+        report["llo"] = registers(plugin(root), path, links)
     except Exception as exc:
         report["llo"] = dict(status="unavailable", reason=type(exc).__name__)
     target.write_text(json.dumps(report, allow_nan=False))
