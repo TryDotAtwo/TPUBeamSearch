@@ -1,7 +1,6 @@
 {
-  "mode": "inspect",
+  "mode": "archive",
   "project_number": "464602775770",
   "run_id": 51961027345,
-  "source": "1b0483c4df74c90f8477e7dcbf80f3fd3604fc2c",
-  "show_root": true
+  "source": "1b0483c4df74c90f8477e7dcbf80f3fd3604fc2c"
 }

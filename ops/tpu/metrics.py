@@ -67,12 +67,37 @@ def show_root(receipt):
                 print("Root", key, root[key])
 
 
+def show_outcome(name, raw):
+    """Keep non-exception driver exits distinct from process failures."""
+    fields = ("status", "stage", "search_status", "consecutive_full_layers",
+              "failure_kind", "warm_full_layers", "verified_solution_count")
+    for key in fields:
+        value = raw.get(key)
+        if value is not None and re.fullmatch(r"[-a-zA-Z0-9_]{1,64}", str(value)):
+            print(name, key, value)
+    for layer in raw.get("layers", []):
+        print(name, "step", int(layer["attempted_depth"]), "counts",
+              int(layer["input_count"]), int(layer["published_count"]),
+              "committed", layer["status"] == "published", "wall ms",
+              round(float(layer["seconds"]) * 1000, 3))
+    controls = raw.get("terminal_controls", {})
+    for key in ("round_error_by_rank", "round_stop_by_rank"):
+        if key in controls:
+            print(name, key, list(map(int, controls[key])))
+    for rank, shards in enumerate(controls.get("stream_controls_lane0_by_rank_shard", [])):
+        if shards:
+            columns = list(zip(*shards, strict=True))
+            print(name, "controls", rank, "min/max",
+                  [(int(min(v)), int(max(v))) for v in columns])
+
+
 def show_timings(receipt):
     """Print numeric stage timings only. The paired check still decides publication."""
     phases = ("candidate_s1_s5", "final_selection_and_routing", "final_birth_plan",
               "final_materialize_and_ready", "final_publish_history", "history_wait")
     for name in ("control", "candidate"):
         raw = receipt.get("arms", {}).get(name, {})
+        show_outcome(name, raw)
         if raw.get("status") != "passed":
             continue
         for layer in raw.get("layers", ()):
@@ -164,6 +189,7 @@ def archive_control():
     destination.mkdir()
     write_metrics(out, destination)
     other = receipt["arms"].get("candidate", {})
+    show_outcome("candidate", other)
     inflight = other.get("in_flight_layer", {})
     trial = {s["published_depth"]: s for s in other.get("layers", [])}
     if "attempted_depth" in inflight:
