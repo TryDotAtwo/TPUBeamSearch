@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 with patch.dict(os.environ, {
-        "RUNNER_TEMP": "/tmp", "NUMBER": "1", "GITHUB_RUN_ID": "17",
+        "RUNNER_TEMP": "/tmp", "NUMBER": "123456789", "GITHUB_RUN_ID": "17",
         "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "c" * 40}):
     import controller
     import metrics
