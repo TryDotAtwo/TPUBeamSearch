@@ -86,6 +86,11 @@ def run(sha, bucket, launch):
             env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
                        JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none")
             env.pop("PYTHONPATH", None)
+            if spec.get("cache_replay"):
+                env.update(JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
+                           JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="-1",
+                           JAX_COMPILATION_CACHE_MAX_SIZE="-1",
+                           JAX_COMPILATION_CACHE_DIR=str(work / "xla"))
             if spec.get("profile"):
                 for lib in (root / "venv/lib").glob("python*/site-packages/libtpu/libtpu.so"):
                     with lib.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as image:
@@ -127,6 +132,34 @@ def run(sha, bucket, launch):
                     receipt["capacity"] = json.loads(capacity.read_text())
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     receipt["capacity"] = {"status": "unavailable", "reason": type(exc).__name__}
+            if spec.get("cache_replay"):
+                # A new process sees a clean cache populated only with the
+                # compiler entries from this search. Keep model inputs in place.
+                import shutil
+                import re
+                replica = root / "replay-xla"
+                fresh = root / "fresh.json"
+                try:
+                    replica.mkdir(mode=0o700)
+                    count = size = 0
+                    for path in (work / "xla").glob("*-cache"):
+                        if (not re.fullmatch(r"[A-Za-z0-9_.$-]+-[0-9a-f]{64}-cache", path.name)
+                                or path.is_symlink() or not path.is_file()):
+                            continue
+                        shutil.copyfile(path, replica / path.name)
+                        count += 1
+                        size += path.stat().st_size
+                    if not count:
+                        raise ValueError("No prewarmed entries")
+                    before = time.monotonic()
+                    step("cache_replay", [args[0], "cube555", "--row", str(spec["row"]),
+                         "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
+                         "--cache-dir", str(work), "--cache-stats", "--timings", "--output", str(fresh)],
+                         720, env=dict(env, JAX_COMPILATION_CACHE_DIR=str(replica)), cwd=root)
+                    receipt["cache_replay"] = dict(process_seconds=time.monotonic() - before,
+                        entries=count, seed_bytes=size, result=json.loads(fresh.read_text()))
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    receipt["cache_replay"] = {"reason": type(exc).__name__}
             receipt.update(ok=True, stage="complete")
             return
         step("inputs", [*command, "prepare", str(work)], 240)

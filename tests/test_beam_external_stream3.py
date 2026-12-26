@@ -276,9 +276,9 @@ def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypa
     seen = []
     verifier = f'_{variant}_stream3_order'
     for name in (verifier, '_native_sort_keys'):
-        def observe(*args, fn=getattr(module, name), tag=name):
+        def observe(*args, fn=getattr(module, name), tag=name, **kwargs):
             jax.debug.callback(lambda: seen.append(tag), ordered=True)
-            return fn(*args)
+            return fn(*args, **kwargs)
         monkeypatch.setattr(module, name, observe)
     if variant == 'rank11':
         monkeypatch.setenv('TPUBS_EXPERIMENTAL_S3_RANK11', '1')

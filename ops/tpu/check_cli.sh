@@ -20,7 +20,7 @@ cat > graph.json <<'JSON'
 JSON
 "${cli[@]}" solve graph.json --beam 3 --max-steps 3 --cpu --timings --verify-frontier \
     --cache-dir "$root/data" --output result.json
-"${cli[@]}" solve graph.json --beam 3 --max-steps 3 --cpu --timings --plan \
+"${cli[@]}" solve graph.json --beam 3 --max-steps 3 --cpu --timings --plan --cache-stats \
     --cache-dir "$root/data" --output plan.json
 if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
     # Size only. The tiny permutation cannot saturate the device budget.
@@ -37,6 +37,8 @@ assert result["delivery_observation_saved"] and result["capacity_observation_sav
 plan = json.load(open("plan.json"))
 assert plan["delivery_selection"]["observed_reference_cases"] == 1
 assert plan["observed_capacity"]["largest_committed"]["beam"] == 3
+assert plan["observed_capacity"]["latest_for_layout"]["status"] == "stop"
+assert plan["cache_stats"]["used_keys"] >= plan["cache_stats"]["missed_keys"]
 case, = result["searches"]
 assert case["status"] == "stop" and case["replayed"] == 1
 assert sorted(case["paths"][0]) == ["left", "middle", "right"]

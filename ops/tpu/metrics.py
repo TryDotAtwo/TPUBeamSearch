@@ -459,6 +459,28 @@ def portable_result(receipt, destination):
         else:
             out["capacity"] = {"status": "unavailable", "reason": capacity.get("reason", "shape")}
         print("Capacity estimate", json.dumps(out["capacity"]))
+    if requested.get("cache_replay"):
+        replay = receipt.get("cache_replay", {})
+        warm = replay.get("result", {})
+        stats = warm.get("cache_stats", {})
+        cold_shape = ("beam_width", "shard_count", "bank_capacity", "parents_per_slot",
+                      "rings_per_consume", "final_chunk_width", "frontier_arena_count")
+        if warm:
+            if (warm.get("status") != "complete" or len(warm["searches"]) != 1
+                    or warm["checkpoint"] != raw["checkpoint"] or warm["versions"] != raw["versions"]
+                    or [d["coords"] for d in warm["devices"]] != [d["coords"] for d in raw["devices"]]
+                    or any(warm["geometry"][k] != geometry[k] for k in cold_shape)):
+                raise ValueError("Fresh-process target or geometry changed")
+            trial, = warm["searches"]
+            if any(trial[k] != row[k] for k in ("status", "depth", "paths", "replayed", "counts", "task")):
+                raise ValueError("Precompiled replay differed from the initial solution")
+            result = select(replay, "entries seed_bytes process_seconds")
+            result.update(status="measured", search_seconds=trial["seconds"], path_verified=True,
+                          stats=stats, backend_events=trial.get("events", {}).get("backend_events", 0))
+        else:
+            result = dict(status="unavailable", reason=replay.get("reason", "missing"))
+        out["cache_replay"] = result
+        print("Cache replay", json.dumps(result))
     if requested.get("tune_gather"):
         data = raw.get("gather_choice", {})
         reader = select(data, "selected baseline reason input_depth checked_rows tuning_seconds build_seconds "

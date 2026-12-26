@@ -1,11 +1,12 @@
 """Installed public search. No checkout or benchmark imports required."""
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from tempfile import TemporaryDirectory
 from collections import Counter
 from dataclasses import asdict
 from importlib.metadata import PackageNotFoundError, version
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -56,6 +57,50 @@ class Events:
     def __exit__(self, *args):
         jax.monitoring.unregister_event_duration_listener(self.duration)
         jax.monitoring.unregister_event_listener(self.event)
+
+
+@contextmanager
+def _compilation_cache_stats():
+    """Count distinct keys touched in this process, including any first miss.
+
+    Read only JAX's cache decisions. A later hit cannot erase a miss. This
+    diagnostic is opt-in and neither accesses executable bytes nor changes
+    the cache policy. Absent logging support must not imply a warm launch.
+    """
+    hits, misses = set(), set()
+
+    class EventsHandler(logging.Handler):
+        def emit(self, record):
+            if (not isinstance(record.msg, str) or not isinstance(record.args, tuple)
+                    or len(record.args) < 2 or not isinstance(record.args[1], str)):
+                return
+            if record.msg.startswith("Persistent compilation cache hit for"):
+                hits.add(record.args[1])
+            elif record.msg.startswith("PERSISTENT COMPILATION CACHE MISS for"):
+                misses.add(record.args[1])
+
+    logger = logging.getLogger("jax._src.compiler")
+    level, propagate = logger.level, logger.propagate
+    handler = EventsHandler()
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    report = {}
+    try:
+        yield report
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        logger.propagate = propagate
+        report.update(hit_keys=len(hits), missed_keys=len(misses),
+                      both_hit_and_miss=len(hits & misses), used_keys=len(hits | misses))
+        # Module names suffice to identify the hot programs. Do not emit
+        # executable keys, files, paths or a potentially sensitive HLO.
+        tracked = ("jit_gather_window_local", "jit_prefix_local", "jit_head_local",
+                   "jit_assemble_window_local", "jit_call_owned", "jit_local")
+        def groups(keys):
+            return {name: sum(key.startswith(name + "-") for key in keys) for name in tracked}
+        report.update(hits=groups(hits), misses=groups(misses))
 
 
 def _devices(mesh):
@@ -131,6 +176,8 @@ def _parser():
                         help="per-rank ceiling including weights, capped by available device memory")
     common.add_argument("--max-steps", required=True, type=int, help="total depth limit")
     common.add_argument("--cache-dir", type=Path, help="private persistent inputs and JAX cache")
+    common.add_argument("--cache-stats", action="store_true",
+                        help="report persistent JAX key hits and misses separately from backend loads")
     common.add_argument("--history-dir", type=Path, help="write accepted history to disk")
     common.add_argument("--final-chunk", type=int,
                         help="pin the final delivery width for a controlled comparison")
@@ -424,8 +471,11 @@ def main():
             parser.error("--scramble requires a positive length and a nonnegative --seed")
         if args.check_inputs and args.plan:
             parser.error("--check-inputs and --plan are separate modes")
-    with Events() as events:
+    stats = _compilation_cache_stats() if args.cache_stats else nullcontext()
+    with Events() as events, stats as counters:
         result = _run(args, events)
+    if counters is not None:
+        result["cache_stats"] = counters
     text = json.dumps(result, allow_nan=False)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
