@@ -3,14 +3,14 @@
 Inter-tile passes exchange aligned blocks through HBM. Consecutive passes
 whose partners share a tile run together while the tile is in VMEM.
 """
-import os
-
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from .beam_hash import hash128_owner, hash128_shard, pallas_route_hashes
-from .beam_stream3_capacity import MAX_BANK_CAPACITY, MAX_CANDIDATE_CAPACITY, fits_score_ordinal
+from .beam_stream3_capacity import (
+    MAX_BANK_CAPACITY, directory_projection, fits_score_ordinal, native_directory_pack,
+)
 
 _STREAM3_HASH_ORDER = (3, 2, 1, 0, 4, 5, 6)
 NATIVE_WINNER_SORT_LIMIT = 8192
@@ -833,9 +833,7 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
     # The gap sort needs a unique u32 below the padding sentinel per
     # (owner, lane-or-gap). The response carries the original ordinal
     # and owner in another u32. Neither bound depends on a puzzle profile.
-    native_pack = (implicit and not interpret and world_size > 1
-                   and world_size * (capacity + 128) <= 0xffffffff
-                   and (world_size << ordinal_bits) <= 0xffffffff)
+    native_pack = native_directory_pack(implicit, interpret, world_size, capacity)
 
     def add_route(keys):
         owner = hash128_owner(keys[:4], world_size)
@@ -946,13 +944,10 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
     if ordinal_key_bounds is None:
         return generic()
     bins, pitch = ordinal_key_bounds
-    if (native_pack and buckets <= 1 << 7 and 0 < pitch <= capacity <= 1 << 14
-            and os.environ.get('TPUBS_EXPERIMENTAL_S3_RANK11') == '1'):
-        return generic(rank11=True)
-    if (native_pack and hash_prefix_min_width is None and 0 < bins <= 0xffffffff
-            and 0 < pitch <= capacity <= MAX_CANDIDATE_CAPACITY
-            and (buckets - 1).bit_length() + max(0, int(bins).bit_length() + ordinal_bits - 32) <= 32):
-        return generic(projected=True)
+    projection = directory_projection(bins, pitch, capacity, buckets, native=native_pack,
+                                      hash_prefix_min_width=hash_prefix_min_width)
+    if projection is not None:
+        return generic(rank11=projection[0] == 2, projected=projection[0] == 3)
     if not fits_score_ordinal(bins, pitch, capacity):
         return generic()
 

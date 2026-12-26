@@ -1,5 +1,6 @@
 """One checked geometry for padded S3 inputs and resident A/B banks."""
 from dataclasses import dataclass
+import os
 
 
 # The S3 directory has one count tile with a total followed by shard counts.
@@ -24,6 +25,31 @@ def uses_extent_table(shards, sources):
 
 def uses_shard_directory(shards, sources):
     return sources > 1 and shards <= MAX_LOGICAL_SHARDS and uses_extent_table(shards, sources)
+
+
+def native_directory_pack(implicit, interpret, ranks, capacity):
+    # The gap sort and packed (owner, ordinal) each reserve a u32 sentinel.
+    return (implicit and not interpret and ranks > 1
+            and ranks * (capacity + 128) <= 0xffffffff
+            and (ranks << (capacity - 1).bit_length()) <= 0xffffffff)
+
+
+def directory_projection(bins, pitch, capacity, buckets, *, native, hash_prefix_min_width=None):
+    """Return (words, prefix bits) for the checked first pass, or no projection."""
+    if not native or bins is None:
+        return None
+    if (buckets <= 1 << 7 and 0 < pitch <= capacity <= 1 << 14
+            and os.environ.get("TPUBS_EXPERIMENTAL_S3_RANK11") == "1"):
+        return 2, 32
+    if (hash_prefix_min_width is not None or not 0 < bins <= 0xffffffff
+            or not 0 < pitch <= capacity <= MAX_CANDIDATE_CAPACITY):
+        return None
+    route_bits = (buckets - 1).bit_length()
+    # Leave a code for padding and keep at least one hash word.
+    spill = max(0, int(bins).bit_length() + (capacity - 1).bit_length() - 32)
+    if 0 < route_bits < 32 and route_bits + spill <= 32:
+        return 3, 64 - route_bits - spill
+    return None
 
 
 def fits_score_ordinal(bins, pitch, capacity):

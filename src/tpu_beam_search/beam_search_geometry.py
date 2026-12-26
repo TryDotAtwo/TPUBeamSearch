@@ -22,7 +22,8 @@ from .beam_s4_commit import s4_sort_widths
 from .beam_s4_ready import clean_ready_threshold
 from .beam_stream3_capacity import (
     MAX_BANK_CAPACITY, MAX_CANDIDATE_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
-    EXTENT_WORDS, fits_score_ordinal, make_stream3_capacity_plan, uses_shard_directory,
+    EXTENT_WORDS, directory_projection, fits_score_ordinal, make_stream3_capacity_plan,
+    native_directory_pack, uses_shard_directory,
 )
 
 _MAX_BEAM_WIDTH = (1 << 31) - 1
@@ -286,6 +287,8 @@ class LayoutWork:
     s4_span: int
     s4_lane_passes: int
     final_slots: int
+    sort_prefix_bits: int
+    sort_retry_planes: int
 
     @property
     def order(self):
@@ -317,13 +320,21 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     # Outside the scalar-prefetched directory, partition each source's
     # padded records separately. Single rank also uses a local partition.
     partition = 0 if direct else rings * ranks * pitch
-    # Directory full-key selector: four hash words and one bucket, plus
-    # a score/ordinal word or separate words. Explicit payloads retain the
-    # input position as the last key. The non-directory prefix sorts
-    # hash, score, payload and input position.
+    # Charge the actual first pass. An ambiguous prefix triggers another
+    # full sort. Report that bound without inventing a collision probability.
     implicit = window_scorer and window > 1
-    joint = direct and bins is not None and fits_score_ordinal(bins, live, pitch)
-    planes = (6 if joint else 6 + (1 if implicit else 2)) if direct else 7
+    native = direct and native_directory_pack(implicit, False, ranks, pitch)
+    projection = directory_projection(bins, live, pitch, ranks * shards, native=native)
+    prefix_bits = retry_planes = 0
+    if projection is not None:
+        planes, prefix_bits = projection
+        retry_planes = 7  # route + full Hash128 + score + lane
+    elif not direct:
+        planes = 7  # Hash128 + score + explicit payload + input position
+    elif bins is not None and fits_score_ordinal(bins, live, pitch):
+        planes = 6  # joint score/ordinal when the source is in lane order
+    else:
+        planes = 7 if implicit else 8
     directory = _ceil_div(ranks * shards, 128) if direct else 0
     # Count the reduction selected from the actual modulus, including
     # non-power-of-two meshes. Both salts use the same integer reducer.
@@ -345,7 +356,8 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     scan = 2 * shards * bank
     delivery = next_power_of_two(min(beam, scan))
     return LayoutWork(rings, windows, slots, slots * moves, planes, rings * pitch,
-                      admission, extents, partition, route, width, merge, scan + delivery)
+                      admission, extents, partition, route, width, merge, scan + delivery,
+                      prefix_bits, retry_planes)
 
 
 def _full_layer_limit(beam, moves, depth, structure=None):

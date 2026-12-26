@@ -86,20 +86,23 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
         plan(1_000_000, rings_per_consume=wide.rings_per_consume, **fixed)
 
 
-def test_structural_work_counts_every_shard_and_exact_key_word_limit():
+def test_structural_work_counts_every_shard_and_exact_key_word_limit(monkeypatch):
+    monkeypatch.delenv("TPUBS_EXPERIMENTAL_S3_RANK11", raising=False)
     from tpu_beam_search.beam_stream3_capacity import uses_shard_directory
 
-    def plan(ranks, shards, parents, bins):
+    def plan(ranks, shards, parents, bins, **options):
         return plan_permutation_search_geometry(
             rank_count=ranks, beam_width=1 << 20, move_count=30, state_width=160,
-            shard_count=shards, parents_per_slot=parents, score_bins=bins, reuse_frontier=True)
+            shard_count=shards, parents_per_slot=parents, score_bins=bins, reuse_frontier=True, **options)
 
-    # The last representable key is below the sentinel. One more bin
-    # requires separate score and ordinal, irrespective of example name.
     limit = 0xffffffff // (30 * 512)
     wide = plan(4, 16, 512, limit)
-    assert wide.work.sort_planes == 6
-    assert plan(4, 16, 512, limit + 1).work.sort_planes == 7
+    # 6 bits for 64 destinations, one spill bit for the 19-bit score and 14-bit lane.
+    assert (wide.work.sort_planes, wide.work.sort_prefix_bits, wide.work.sort_retry_planes) == (3, 57, 7)
+    assert plan(4, 16, 512, limit + 1).work.sort_planes == 3
+    # Explicit payloads can use a joint key only below the sentinel.
+    assert plan(4, 16, 512, limit, rings_per_consume=1).work.sort_planes == 6
+    assert plan(4, 16, 512, limit + 1, rings_per_consume=1).work.sort_planes == 8
     small = plan(4, 64, 128, limit)
     assert small.work.sort_slots == wide.work.sort_slots == 8388608
     assert small.work.admission_words == 2048 * 64 * 8 * 128
@@ -192,10 +195,10 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
         cache = DeliveryEvidence(tmp_path, target)
         chosen = replace(plan, final_chunk_width=width)
         assert cache.select(chosen, 3, pinned=True) == width
-        saved = dict(status="depth_limit", history_mode="ram", counts=[512], paths=[],
+        saved = dict(status="depth_limit", history_mode="ram", counts=[plan.beam_width], paths=[],
                      verification={"layers": [links]})
         return cache.observe(chosen, [("problem", start)], [saved], seconds,
-                             [{"allocator": {"peak_bytes_in_use": peak}}],
+                             [{"allocator": {"peak_bytes_in_use": peak}}] * plan.rank_count,
                              dict(cache_hits=hits, compile_requests_use_cache=1))
 
     assert add(base, [2, 1], 10.)
@@ -220,6 +223,16 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     assert add(base, [2, 1], 3., hits=1)
     assert add(base // 2, [2, 1], 4., hits=1)
     assert pick()[0] == base  # cannot transfer the win across a cache regime
+
+    # A direct transfer can fit even when staging the full receive wave cannot.
+    plan = plan_permutation_search_geometry(
+        rank_count=8, beam_width=(1 << 20) + 1, move_count=30, state_width=160,
+        reuse_frontier=True)
+    base = plan.final_chunk_width
+    assert add(base, [2, 1], 10.)
+    assert add(8192, [2, 1], 4.)
+    assert pick(plan)[0] == 8192
+    assert pick(replace(plan, device_memory_budget_bytes=122))[0] == base
 
 
 def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):

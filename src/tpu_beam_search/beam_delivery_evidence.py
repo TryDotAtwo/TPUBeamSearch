@@ -22,7 +22,6 @@ import numpy as np
 
 from .beam_decision import expected_product_range, paired_posterior
 from .beam_final_exchange import MAX_VARIABLE_CHUNK
-from .beam_final_paged_delivery import MAX_DEFERRED_RESPONSE_ROWS
 
 
 def _key(obj):
@@ -343,12 +342,11 @@ class DeliveryEvidence:
                            AVG(seconds), MIN(peak), MAX(peak)
                     FROM trials WHERE scope = ? GROUP BY width, problem, regime
                 """, (self.scope,)).fetchall()
-            # Keep the transfer ABI class fixed. Outside this envelope
-            # the runtime needs a different exchange or allocation strategy.
-            limit = MAX_VARIABLE_CHUNK
-            if plan.frontier_arena_count == 1:
-                limit = min(limit, MAX_DEFERRED_RESPONSE_ROWS // plan.rank_count)
-            self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes, limit)
+            # A staging span limits deferred writes, never the direct transfer.
+            # Reuse measurements through the whole variable-width ABI. _choose
+            # checks actual peaks and ordered histories before ordinary admission.
+            self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
+                                    MAX_VARIABLE_CHUNK)
         except (OSError, ValueError, TypeError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
             return baseline
