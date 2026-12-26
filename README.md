@@ -15,15 +15,15 @@ on row 40 with all local TPU devices. This command installs an isolated Python
 environment and retrieves the pinned checkpoint and graph automatically.
 
 ```sh
-uv tool run --python 3.12 --with 'torch==2.8.0+cpu' \
-  --index https://download.pytorch.org/whl/cpu \
-  --from 'tpu-beam-search[tpu,cube555] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/e3471840ea3cb4e532ea621c7f2696ef57e07664.tar.gz' \
-  tpubeam cube555 --row 40 --beam 1048576 --max-steps 4
+uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/8e42f77717201f1dfe621cd1ac0bd08edf90db19/tpubeam.py cube555 --row 40 --beam 1048576 --max-steps 4
 ```
 
-The [installation check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51992677259)
-runs the archive install and Cube555 input loader on Linux. Add `--check-inputs`
-for that CPU-only check. First use on a TPU can include XLA compilation.
+The [Linux installation check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52003391517)
+runs this URL outside the checkout. It loads the checkpoint with
+`--check-inputs`, solves a small graph on CPU, checks replay and reads
+the measured choice in a fresh process. The [physical run](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/d956a6199d096ac295e1933708892db75dce91ce/cube555/portable/52000927378/v5e8)
+used the same installed search implementation on eight Google Cloud v5e
+chips. The first search includes XLA compilation.
 Keep the private cache directory between runs. A cached program is specific
 to the executable, device topology, versions and compiler flags.
 
@@ -49,7 +49,8 @@ to the executable, device topology, versions and compiler flags.
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
 | Trained short searches | Two T4 and two TPU ranks each solved all 12 inputs on the [fixed quality panel](benchmarks/beam_cube555_trained_quality_panel.py). All 24 paths replayed, 12 lengths matched and 8 move sequences matched. Three inputs are original rows and nine use fixed prefixes. |
-| Participant speed comparison | On eight v5e at K=1,048,576 the [exact pressure change](docs/REMOTE_WORKFLOW.md#exact-threshold-from-staged-winners) reduced the ready median from 438.897 to **420.529 ms** on depths 6–8. This is **2.041×** relative to the archived participant median of 858.408 ms. Selection and history differ. The participant was timed on December 14. The December 26 paired run compared two TPUBeamSearch versions. |
+| Participant speed comparison | The [ordinary selector](docs/research/2026-12-26-portable-selector.md) on eight v5e chips produced a **385.872 ms** ready median at K=1,048,576, **2.225×** relative to the archived 858.408 ms. The two measurements use the same model and scramble on different dates. The participant uses a different selection and history scheme. |
+| Non-divisible beam | [Four v5e chips](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/fa904371c79e834e532ed7169db5461f0b7f1096/cube555/portable/52000933366/v5e4) published 8,388,609 states per full depth. Independent checks covered 42,390,214 accepted links and replayed all final rows. |
 | Ordered history and block retirement | [Paired ready latency](docs/REMOTE_WORKFLOW.md#page-retirement-and-pressure-on-the-compact-layout) decreased from 465.122 to 458.973 ms with the four-byte history held fixed. Ordered link digests cover all 5,690,049 entries at depths 1–9. The two processes shared a compilation cache. |
 | Precompiled notebook | On eight Google Cloud v5e chips the [shipped notebook](notebooks/cube555_tpu_beam_q.ipynb) loaded the S32 executable and recorded 72/72 fresh-process cache hits with zero new compilations. Row 40 took 30.26 s in search and 63.02 s for the fresh process. Replay reached the goal via `f1,-f3,f0,d0`. |
 
@@ -183,7 +184,9 @@ full `.wide` copies of compact layers. Accepted transfers still complete
 before readable old arena storage is consumed. The current wide paged history
 format and its transfer volume are unchanged.
 
-For capacity planning, `plan_permutation_search_geometry` accepts
+For capacity planning with the installed graph, model and mesh, see
+[capacity and host storage](docs/research/2026-12-26-portable-selector.md#capacity-and-host-storage).
+For independent storage calculations, `plan_permutation_search_geometry` accepts
 `beam_width="max"` with an explicit per-rank `hbm_budget_bytes`. It finds the
 largest width under the named-array and source-phase estimates, including padded
 frontiers, publication, resident A/B, local/peer reserve and supplied weight
