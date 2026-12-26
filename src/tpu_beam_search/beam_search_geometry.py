@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from math import gcd, isfinite
-from statistics import fmean
+from .beam_decision import matched_horizons
 
 from .beam_cube555_frontier_codec import CUBE555_PACKED_BYTES
 from .beam_final_depth import uses_split_paged_selection_geometry
@@ -215,8 +215,12 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     return candidate + merge + scan + delivery, windows, slots, rings
 
 
-def _full_layer_limit(beam, moves, depth):
+def _full_layer_limit(beam, moves, depth, structure=None):
     """Optimistic count of full *inputs* starting from one root."""
+    if structure is not None:
+        if structure.state_upper_bound < beam:
+            return 0
+        moves = structure.effective_actions
     count = 1
     if moves == 1 and beam > 1:
         return 0
@@ -267,11 +271,11 @@ class GeometryTiming:
     target: object
 
 
-def _measured_choice(timings, *, target, viable, forward_depth, moves, beam, exposure):
+def _measured_choice(timings, *, target, viable, forward_depth, moves, beam, exposure, structure=None):
     """Use paired evidence only. Never launch a speculative compilation here."""
     if not timings or target is None or forward_depth is None:
         return None
-    limit = _full_layer_limit(beam, moves, forward_depth)
+    limit = _full_layer_limit(beam, moves, forward_depth, structure)
     if not limit:
         return None
     # With unknown early termination, demand dominance for every horizon,
@@ -293,20 +297,16 @@ def _measured_choice(timings, *, target, viable, forward_depth, moves, beam, exp
     reference = timings[0]
     if not eligible(reference):
         return None
-    # With no defensible prior over different input mixes, do not promote
-    # a plan whose advantage disappears under reweighting the matched rows.
-    # Rank robust improvements by empirical expected total cost.
-    chosen = reference
-    def cost(t):
-        return t.startup_seconds + horizons[-1] * fmean(t.layer_seconds)
+    # All alternatives use the same paired empirical distribution. Exact
+    # ties keep the control. No implicit prior on early termination.
+    chosen, best_gain = reference, 0.0
     for trial in timings[1:]:
-        if (trial.sample_ids != reference.sample_ids or not eligible(trial)
-                or cost(trial) >= cost(chosen)):
+        if trial.sample_ids != reference.sample_ids or not eligible(trial):
             continue
-        if all(trial.startup_seconds + n * later <= reference.startup_seconds + n * earlier
-               for n in horizons
-               for later, earlier in zip(trial.layer_seconds, reference.layer_seconds, strict=True)):
-            chosen = trial
+        posterior = matched_horizons(reference, trial, horizons)
+        gain = posterior[-1].expected_gain_seconds
+        if gain > best_gain and all(p.expected_gain_seconds >= 0 for p in posterior):
+            chosen, best_gain = trial, gain
     return chosen.geometry
 
 
@@ -314,7 +314,8 @@ def plan_permutation_search_geometry(
         *, rank_count, beam_width, move_count, state_width, parents_per_slot=None,
         shard_count=None, rings_per_consume=None, final_chunk_width=None,
         hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False,
-        geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None):
+        geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None,
+        structure=None):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -438,7 +439,7 @@ def plan_permutation_search_geometry(
 
     chosen = _measured_choice(
         geometry_timings, target=timing_target, viable=viable, forward_depth=forward_depth,
-        moves=move_count, beam=beam_width, exposure=expected_full_layers)
+        moves=move_count, beam=beam_width, exposure=expected_full_layers, structure=structure)
     best = None
     best_cost = None
     if chosen is not None:

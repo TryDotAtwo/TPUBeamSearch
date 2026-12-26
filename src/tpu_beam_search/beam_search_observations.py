@@ -11,6 +11,8 @@ from threading import Lock
 from time import perf_counter
 from weakref import WeakKeyDictionary
 
+from .beam_decision import paired_posterior
+
 
 @dataclass(frozen=True)
 class _Observation:
@@ -70,9 +72,10 @@ def remember(session, clock, start, result, solutions):
 def choose_observed(plan, target, max_steps, limits, pins):
     """Select only from matched, resident histories of normal, fresh searches.
 
-    Require the structural plan on the same inputs and horizon. A trial must
-    win across the observed range on every reference input. Missing evidence,
-    overlapping costs or different links leave the structural choice intact.
+    Compare complete costs on the same inputs and horizon. Only vary
+    final chunking automatically between starts. Changing S3 shards can
+    change ties, and changing ring shapes can change S1 rounding or stop.
+    Comparing links on past starts cannot justify such a change.
     """
     if target is None:
         return plan
@@ -90,27 +93,28 @@ def choose_observed(plan, target, max_steps, limits, pins):
         axes = _axes(obs.geometry)
         if axes == baseline or any(pin is not None and pin != value for pin, value in zip(pins, axes)):
             continue
+        if axes[:3] != baseline[:3]:
+            continue
         if budget is not None and (len(obs.peaks) != plan.rank_count or not all(obs.peaks) or max(obs.peaks) > budget
                                    or obs.geometry.estimated_device_peak_bytes_per_rank > budget):
             continue
         options.setdefault(axes, []).append((history, obs))
 
-    best = plan
-    best_seconds = float('inf')
+    best, gain = plan, 0.0
     for samples in options.values():
-        total = 0.0
+        differences = []
         for original, earlier in references:
             matches = [(history, later) for history, later in samples if later.key == earlier.key]
-            if not matches or any(later.seconds >= earlier.seconds for _, later in matches):
+            if not matches:
                 break
-            # Only pay to compare already transferred host words for a
-            # candidate that could win. Equal ordered backpointers from the
-            # same root and permutations specify the same logical states.
+            # Only the complete link sequence can establish identical
+            # publications. Keep the same case weights for every layout.
             if not all(original.same_published_links(history) for history, _ in matches):
                 break
-            total += sum(obs.seconds for _, obs in matches) / len(matches)
+            differences.append(earlier.seconds - sum(obs.seconds for _, obs in matches) / len(matches))
         else:
-            if total < best_seconds:
-                best_seconds = total
+            posterior = paired_posterior(differences)
+            if posterior.expected_gain_seconds > gain:
+                gain = posterior.expected_gain_seconds
                 best = samples[0][1].geometry
     return best

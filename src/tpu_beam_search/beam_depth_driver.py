@@ -854,7 +854,10 @@ def run_sharded_search(current, calls, pool, round_state,
     if callable(current):
         current = current()
     initial_depth = current.depth
-    capture_jobs = not hasattr(calls.final_depth_call, 'prepare_paged')
+    # BeamSearchResult carries no per-ring S4 diagnostics. Retaining those
+    # arrays for a wide depth costs rings * shards * 2 * 128 words per rank.
+    # Explicit session.run_depth(capture_jobs=True) still provides them.
+    capture_jobs = False
     for _ in range(max_depth):
         result = run_sharded_beam_depth(
             current, calls.frontier_calls, pool, round_state,
@@ -1140,7 +1143,7 @@ def prepare_sharded_search_session(calls, *, ring_count,
     if (not isinstance(central, jax.Array) or central.shape != (width,)
             or central.dtype != jnp.uint8):
         raise ValueError('central must be a uint8 state of the generator width')
-    if (not isinstance(zobrist, jax.Array) or zobrist.ndim != 2
+    if (not isinstance(zobrist, (jax.Array, np.ndarray) if sparse_s2 else jax.Array) or zobrist.ndim != 2
             or zobrist.shape[0] != 4 or zobrist.shape[1] % width
             or not 1 <= zobrist.shape[1] // width <= 256
             or zobrist.dtype != jnp.uint32):

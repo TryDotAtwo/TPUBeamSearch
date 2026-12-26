@@ -368,6 +368,7 @@ def test_search_loop_reuses_depth_state_until_limit(monkeypatch):
     observed = []
 
     def one_depth(old, frontier_calls, pool, state, final_call, *args, **kwargs):
+        assert kwargs['capture_jobs'] is False
         del pool, args, kwargs
         assert frontier_calls == 'frontier'
         assert final_call == 'final'

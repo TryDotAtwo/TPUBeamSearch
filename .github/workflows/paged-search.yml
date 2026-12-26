@@ -13,6 +13,10 @@ on:
       - 'benchmarks/beam_cube555_scale_physical_gate.py'
       - 'src/tpu_beam_search/beam_search_geometry.py'
       - 'src/tpu_beam_search/beam_search_observations.py'
+      - 'src/tpu_beam_search/beam_graph_structure.py'
+      - 'src/tpu_beam_search/beam_stream2_sparse.py'
+      - 'src/tpu_beam_search/beam_decision.py'
+      - 'src/tpu_beam_search/beam_depth_driver.py'
       - 'src/tpu_beam_search/beam_frontier_ring.py'
       - 'src/tpu_beam_search/beam_final_exchange.py'
       - 'src/tpu_beam_search/beam_stream3_capacity.py'
@@ -40,6 +44,11 @@ jobs:
           python -m pytest -q -rs
           tests/test_beam_permutation_search.py::test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve
           tests/test_beam_permutation_search.py::test_search_automatically_prices_only_matching_ready_requests
+          tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
+          tests/test_beam_permutation_search.py::test_paired_cost_accounts_for_covariance_and_rules_out_expensive_pilots
+          tests/test_beam_permutation_search.py::test_public_maximum_beam_requires_full_step_verification_before_preparation
+          tests/test_beam_depth_driver.py::test_search_loop_reuses_depth_state_until_limit
+          tests/test_beam_permutation_search.py::test_public_permutation_search_reuses_preparation_and_replays_distinct_starts[False-0]
           tests/test_beam_permutation_search.py::test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon
           tests/test_beam_permutation_search.py::test_maximum_named_beam_fits_exactly_at_layout_limits
           tests/test_beam_permutation_search.py::test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary

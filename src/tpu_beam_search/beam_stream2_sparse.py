@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 
+from .beam_graph_structure import move_groups
 from .beam_stream2 import _fold_position_rows, _gather_class_keys
 from .tpu_layout import pad_to_multiple
 
@@ -47,27 +48,18 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist):
     # permutation names the new position of each existing parent value.
     destinations = np.argsort(moves, axis=1)
     changed = destinations != positions
-    support_widths = ((np.maximum(changed.sum(axis=1), 1) + 7) // 8) * 8
     padded_width = pad_to_multiple(width, 8)
     padded_classes = pad_to_multiple(classes, 128)
     base = np.pad(zobrist.reshape(4, width, classes),
                   ((0, 0), (0, padded_width - width), (0, padded_classes - classes)))
     base = base.reshape(4, padded_width, padded_classes // 128, 128).transpose(1, 2, 0, 3)
 
-    # Minimize padded support rows with at most two move kernels. Split zero
-    # keeps a uniform-width workload in a single kernel and drops the reorder.
-    order = np.argsort(support_widths, kind='stable')
-    sorted_widths = support_widths[order]
-    split_points = np.arange(len(moves))
-    cost = (split_points * np.r_[0, sorted_widths[:-1]]
-            + (len(moves) - split_points) * sorted_widths[-1])
-    split = int(cost.argmin())
-    move_groups = (order[:split], order[split:]) if split else (split_points,)
-    restore_order = np.argsort(order).astype(np.int32) if split else None
-
+    groups = move_groups(changed.sum(axis=1))
+    restore_order = (np.argsort(np.concatenate([ids for ids, _ in groups])).astype(np.int32)
+                     if len(groups) > 1 else None)
     buckets = []
-    for move_ids in move_groups:
-        shape = (len(move_ids), int(support_widths[move_ids].max()))
+    for move_ids, support in groups:
+        shape = (len(move_ids), support)
         deltas = np.zeros((*shape, *base.shape[1:]), dtype=np.uint32)
         sources = np.full(shape, width, dtype=np.int32)
         goal_changes = np.zeros(shape, dtype=np.uint32)

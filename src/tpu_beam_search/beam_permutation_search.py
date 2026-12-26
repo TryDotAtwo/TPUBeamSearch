@@ -22,6 +22,7 @@ from .beam_depth_driver import (
     replay_sharded_search_result,
 )
 from .beam_k1_neighborhood import prepare_k1_neighborhood
+from .beam_graph_structure import GraphStructure, analyse_permutations
 from .beam_search_geometry import (
     PermutationSearchGeometry,
     next_power_of_two as _next_power_of_two,
@@ -164,6 +165,8 @@ class PermutationSearchSession:
     _first: bool = False
     geometry_timing_target: object = None
     _first_request: object = None
+    structure: GraphStructure | None = None
+    sparse_s2: bool = False
 
     def tune_paged_gather(self, published):
         """Choose a reader for subsequent windows of this prepared session.
@@ -201,6 +204,8 @@ class PermutationSearchSession:
             raise ValueError('start must match the logical goal width')
         if not np.array_equal(np.sort(start), np.sort(self._goal)):
             raise ValueError('start byte multiset must match the goal')
+        if self.structure is not None:
+            self.structure.check_start(start, self._goal)
         if self._session.frontier_codec is not None:
             from .beam_cube555_frontier_codec import validate_cube555_frontier_state
 
@@ -238,7 +243,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
                                parents_per_slot=None, shard_count=None, rings_per_consume=None,
                                final_chunk_width=None, zobrist_seed=0x555E4,
                                hbm_budget_bytes=None, stop_on_found=True,
-                               sparse_s2=False, interpret=False, reuse_frontier=False,
+                               sparse_s2=None, interpret=False, reuse_frontier=False,
                                s3_peer_batch_size=None, packed_frontier_moves=False,
                                solution_mode=None, collect_extra_depths=1,
                                max_collected_solutions=2000, solved_capacity=None,
@@ -254,8 +259,9 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     prequantized uint32 keys, where smaller is better. Live keys must fit the
     configured score range.
     The total move budget and optional K1 radius are fixed across searches.
-    The K1 entry limit bounds the full inverse move tree. Sparse S2 is
-    available with direct goal checks.
+    The K1 entry limit bounds the full inverse move tree. With sparse_s2=None,
+    direct goal checks use the sparse correction only if it reduces padded
+    position work and its table fits. Explicit True/False pins the method.
     Explicit ``solution_mode='first'`` or ``'collect'`` takes precedence over
     ``stop_on_found``. First returns one replayed path. Multiple ranks drain
     the first successful depth and choose by total length, parent, route,
@@ -359,32 +365,14 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         if limits:
             hbm_budget_bytes = min(*limits, hbm_budget_bytes) if hbm_budget_bytes else min(limits)
     forward_depth, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
-    timing_target = _geometry_target(
-        mesh, generators, goal, score_ring, weights,
-        (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
-         stop_on_found, solution_mode, solved_capacity, s3_peer_batch_size, reuse_frontier,
-         packed_frontier_moves, interpret))
-    plan = plan_permutation_search_geometry(
-        geometry_timings=geometry_timings, timing_target=timing_target,
-        forward_depth=forward_depth, expected_full_layers=expected_full_layers,
-        rank_count=mesh.size, beam_width=beam_width, move_count=move_count,
-        state_width=state_width, parents_per_slot=parents_per_slot, shard_count=shard_count,
-        rings_per_consume=rings_per_consume, final_chunk_width=final_chunk_width,
-        hbm_budget_bytes=hbm_budget_bytes,
-        weights_bytes=sum(getattr(leaf, 'nbytes', 0) for leaf in jax.tree.leaves(weights)),
-        reuse_frontier=reuse_frontier)
-    collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
-    if not geometry_timings and expected_full_layers is None:
-        axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width)
-        preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
-        if preferred is not plan:
-            plan = replace(preferred, device_memory_budget_bytes=hbm_budget_bytes)
-    ranks = plan.rank_count
-    shard_count = plan.shard_count
-    parents_per_slot = plan.parents_per_slot
-    rings_per_consume = plan.rings_per_consume
-    bank_capacity = plan.bank_capacity
-
+    if sparse_s2 is not None and type(sparse_s2) is not bool:
+        raise ValueError('sparse_s2 must be True, False or None for automatic selection')
+    structure = analyse_permutations(generators, goal, state_width=state_width)
+    # The solved arena is ten uint32 planes per rank, independent of K.
+    solved_bytes = 10 * np.dtype(np.uint32).itemsize * solved_capacity
+    if hbm_budget_bytes is not None and solved_bytes > hbm_budget_bytes:
+        raise ValueError(f'solved arena alone needs {solved_bytes:,} bytes per rank, '
+                         f'budget {hbm_budget_bytes:,}')
     if type(touch_bfs_max_entries) is not int or not 0 < touch_bfs_max_entries < 1 << 64:
         raise ValueError('touch_bfs_max_entries must be a positive uint64 integer')
     if sparse_s2 and radius:
@@ -406,6 +394,53 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         neighborhood = prepare_k1_neighborhood(
             device_goal, device_generators, zobrist, state_len=state_len, radius=radius,
             max_entries=touch_bfs_max_entries, bucket_count=max(32, _next_power_of_two(entries)))
+
+    timing_target = _geometry_target(
+        mesh, generators, goal, score_ring, weights,
+        (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
+         stop_on_found, solution_mode, solved_capacity, s3_peer_batch_size, reuse_frontier,
+         packed_frontier_moves, interpret))
+    # Existing arrays that live alongside the banks on every rank. Do not
+    # charge transient host staging or all phases of XLA scratch as resident.
+    fixed = (solved_bytes + device_generators.nbytes + device_goal.nbytes
+             + sum(int(getattr(leaf, 'nbytes', 0)) for leaf in jax.tree.leaves(weights)))
+    if neighborhood is not None:
+        fixed += neighborhood.table.words.nbytes
+
+    options = dict(
+        geometry_timings=geometry_timings, timing_target=timing_target,
+        forward_depth=forward_depth, expected_full_layers=expected_full_layers,
+        rank_count=mesh.size, beam_width=beam_width, move_count=move_count,
+        state_width=state_width, parents_per_slot=parents_per_slot, shard_count=shard_count,
+        rings_per_consume=rings_per_consume, final_chunk_width=final_chunk_width,
+        hbm_budget_bytes=hbm_budget_bytes,
+        structure=structure, reuse_frontier=reuse_frontier)
+    plan = plan_permutation_search_geometry(
+        **options, weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+    if sparse_s2 is None:
+        dense, delta = structure.s2_positions(state_width, plan.parents_per_slot, plan.rings_per_consume)
+        extra = structure.delta_bytes - zobrist.nbytes
+        sparse_s2 = (radius == 0 and delta < dense and
+                     (hbm_budget_bytes is None or
+                      plan.estimated_device_peak_bytes_per_rank + extra <= hbm_budget_bytes))
+        if sparse_s2:
+            # A fixed table has the same size in every phase. Its addition
+            # cannot change the winning order among the admitted shapes.
+            plan = replace(plan,
+                known_device_bytes_per_rank=plan.known_device_bytes_per_rank + extra,
+                estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
+                device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
+    collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
+    if not geometry_timings and expected_full_layers is None:
+        axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width)
+        preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
+        if preferred is not plan:
+            plan = replace(preferred, device_memory_budget_bytes=hbm_budget_bytes)
+    ranks = plan.rank_count
+    shard_count = plan.shard_count
+    parents_per_slot = plan.parents_per_slot
+    rings_per_consume = plan.rings_per_consume
+    bank_capacity = plan.bank_capacity
 
     replicated = NamedSharding(mesh, P())
     weights = jax.device_put(weights, replicated)
@@ -471,8 +506,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     beam[0, 0] = beam_width
     neutral = np.zeros((8, plan.candidate_capacity), np.uint32)
     neutral[6] = np.iinfo(np.uint32).max
-    device_generators, device_goal, zobrist, beam, force, neutral = jax.device_put(
-        (device_generators, device_goal, zobrist, beam, np.zeros((1,), np.uint32), neutral), replicated)
+    device_generators, device_goal, beam, force, neutral = jax.device_put(
+        (device_generators, device_goal, beam, np.zeros((1,), np.uint32), neutral), replicated)
+    if not sparse_s2:
+        zobrist = jax.device_put(zobrist, replicated)
     session = prepare_sharded_search_session(
         calls, ring_count=2 * rings_per_consume, round_state_template=templates.round_state,
         final_state_template=templates.final_state, weights=weights, generators=device_generators,
@@ -484,4 +521,4 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     first_request = (_observations.FirstRequest(prepare_started) if timing_target is not None
                      and max_steps else None)
     return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits, first,
-                                    timing_target, first_request)
+                                    timing_target, first_request, structure, sparse_s2)

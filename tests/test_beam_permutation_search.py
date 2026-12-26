@@ -155,7 +155,10 @@ def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(mon
 
     def prepare(depth, timings=(), model=score, **pins):
         return prepare_permutation_search(
-            [[1, 0, 2], [0, 2, 1], [2, 1, 0]], [0, 1, 2], model, (),
+            # At least 16 distinguishable states. Three positions only
+            # admit six, regardless of the nominal branching factor.
+            [[1, 2, 3, 4, 0], [2, 0, 1, 4, 3], [4, 1, 3, 0, 2]],
+            [0, 1, 2, 3, 4], model, (),
             max_steps=depth, geometry_timings=timings, **options, **pins)
 
     control = prepare(20)
@@ -177,6 +180,9 @@ def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(mon
     assert select(10, touch_bfs_radius=2) == control.geometry
     assert prepare(10, (a, b)).geometry == control.geometry  # early stop is unresolved
     assert select(10, replace(b, layer_seconds=(2., 5.))) == control.geometry
+    # Paired gains of 2 and -0.25 per layer cover the 5 s setup after
+    # seven layers in expectation, even with a crossover on one input.
+    assert select(10, replace(b, layer_seconds=(1., 4.25))) == trial.geometry
     assert select(10, replace(b, sample_ids=key[::-1])) == control.geometry
     assert select(10, replace(b, layer_seconds=())) == control.geometry
     assert select(10, replace(b, peak_bytes_by_rank=(peak + 1,)),
@@ -225,6 +231,11 @@ def test_public_maximum_beam_requires_full_step_verification_before_preparation(
 
     monkeypatch.setattr(beam_permutation_search, 'make_sharded_search_calls', unexpected_preparation)
     mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    with pytest.raises(ValueError, match='solved arena alone needs 21,474,836,480'):
+        prepare_permutation_search(
+            [[1, 0]], [0, 1], lambda parents, _: jnp.zeros((parents.shape[0], 1)), (),
+            mesh=mesh, beam_width=1, max_steps=1, solved_capacity=1 << 29,
+            hbm_budget_bytes=16 << 30)
     with pytest.raises(ValueError, match='requires full-step capacity verification'):
         prepare_permutation_search(
             [[1, 0]], [0, 1], lambda parents, _: jnp.zeros((parents.shape[0], 1)), (),
@@ -721,3 +732,30 @@ def test_public_scalar_child_search_rejects_q_shaped_model_output():
         mesh=mesh, beam_width=2, max_steps=2, score_mode='scalar_children', interpret=True)
     with pytest.raises(ValueError, match='scalar child scorer must return'):
         session.search([2, 0, 1])
+
+
+def test_orbits_bound_growth_without_dropping_labelled_actions():
+    from tpu_beam_search.beam_graph_structure import analyse_permutations
+    from tpu_beam_search.beam_search_geometry import _full_layer_limit
+
+    g = np.array([[1, 0, 2, 3, 4], [1, 0, 3, 2, 4], [0, 1, 3, 2, 4]])
+    goal = np.array([0, 1, 1, 1, 2], np.uint8)
+    graph = analyse_permutations(g, goal, state_width=16)
+    assert graph.orbits == ((0, 1), (2, 3), (4,))
+    assert graph.state_upper_bound == graph.effective_actions == 2
+    assert graph.supports == (2, 4, 2)
+    assert _full_layer_limit(3, 3, 200, graph) == 0
+    assert _full_layer_limit(2, 3, 3, graph) == 2
+    graph.check_start(goal[g[1]], goal)
+    with pytest.raises(ValueError, match='orbit'):
+        graph.check_start(np.array([0, 1, 1, 2, 1], np.uint8), goal)
+
+
+def test_paired_cost_accounts_for_covariance_and_rules_out_expensive_pilots():
+    from tpu_beam_search.beam_decision import paired_posterior
+    # W is uniform on [0,1]. Gain = 3W - (1-W), mean 1 and variance 4/3.
+    post = paired_posterior([3, -1])
+    assert post.expected_gain_seconds == 1
+    assert post.posterior_sd_seconds ** 2 == pytest.approx(4/3)
+    assert post.rule_out_probe(1) and not post.rule_out_probe(0)
+    assert not paired_posterior([3]).rule_out_probe(1)
