@@ -1,5 +1,6 @@
 """Select public, reusable paired measurements from the private TPU response."""
 import json
+import os
 import re
 from statistics import median
 
@@ -10,7 +11,7 @@ def select(obj, fields):
     return {k: obj[k] for k in fields.split() if k in obj}
 
 
-def arm_metrics(raw):
+def arm_metrics(raw, name):
     out = select(raw, """status input runtime_versions first_depth_seconds_including_compilation
         observed_layer_backend_compile_seconds setup_seconds wall_seconds warm_full_layers
         warm_full_layer_median_seconds warm_full_layer_sample_depths allocator_peak_bytes_by_rank
@@ -35,12 +36,27 @@ def arm_metrics(raw):
             # These are replayed moves and backpointers on a generated scramble.
             layer["paired_replay"] = sample["paired_replay"]
         if "paged_phase_profile" in sample:
-            layer["paged_phase_profile"] = {"seconds": sample["paged_phase_profile"]["seconds"]}
+            layer["paged_phase_profile"] = select(
+                sample["paged_phase_profile"], "seconds request_schedule")
         out["layers"].append(layer)
+    out["source"] = SHA
+    out["run"] = NAME
+    out["variant"] = name
+    geometry = out["geometry"]
+    out["live_keys_per_full_layer"] = geometry["beam_width"] * out["model"]["move_count"]
+    out["history_payload_bytes_per_full_layer"] = (
+        geometry["history_transport_bytes_per_state"] * geometry["beam_width"])
+    rings = -(-geometry["frontier_capacity"] // geometry["parents_per_slot"])
+    out["s2_capacity_slots_per_full_layer"] = rings * geometry["candidate_capacity"] * geometry["rank_count"]
     return out
 
 
-def public_metrics(receipt):
+def write_metrics(out, destination):
+    payload = json.dumps(out, allow_nan=False, indent=2, sort_keys=True) + "\n"
+    (destination / (out["variant"] + ".json")).write_text(payload)
+
+
+def public_metrics(receipt, destination):
     if receipt.get("sha") != SHA or receipt.get("launch") != NAME:
         raise ValueError("Unexpected run")
     if not receipt.get("ok"):
@@ -52,9 +68,15 @@ def public_metrics(receipt):
         details = [stage, last.get("stage", "worker"), kind, str(depth), str(receipt.get("exit", 0))]
         if all(re.fullmatch(r"[-a-zA-Z0-9_]{1,64}", v) for v in details):
             print("Stopped at arm/stage/error/depth/exit", *details)
+        control = receipt.get("arms", {}).get("control", {})
+        if control.get("status") == "passed":
+            write_metrics(arm_metrics(control, "control"), destination)
+            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                print("partial=true", file=out)
+            print("Saved completed control only. No paired speed claim.")
         raise RuntimeError("TPU worker did not finish both searches")
 
-    arms = {name: arm_metrics(receipt["arms"][name]) for name in ("control", "candidate")}
+    arms = {name: arm_metrics(receipt["arms"][name], name) for name in ("control", "candidate")}
     control, candidate = arms.values()
     if control["input"] != candidate["input"] or control["devices"] != candidate["devices"]:
         raise ValueError("Input or device mismatch")
@@ -78,23 +100,17 @@ def public_metrics(receipt):
         times = [s["seconds"] for s in arm["layers"] if s["published_depth"] in samples]
         if median(times) != arm["warm_full_layer_median_seconds"]:
             raise ValueError("Timing sample mismatch")
-        arm["source"] = SHA
-        arm["run"] = NAME
-        arm["variant"] = name
-        geometry = arm["geometry"]
-        arm["live_keys_per_full_layer"] = geometry["beam_width"] * arm["model"]["move_count"]
-        arm["history_payload_bytes_per_full_layer"] = (
-            geometry["history_transport_bytes_per_state"] * geometry["beam_width"])
     return arms
 
 
 def main():
-    arms = public_metrics(json.loads(RESULT.read_text()))
+    if not RESULT.exists():
+        raise RuntimeError("No measurement received from Google")
     destination = WORK / "public"
-    destination.mkdir(exist_ok=True)
+    destination.mkdir()
+    arms = public_metrics(json.loads(RESULT.read_text()), destination)
     for name, arm in arms.items():
-        payload = json.dumps(arm, allow_nan=False, indent=2, sort_keys=True) + "\n"
-        (destination / (name + ".json")).write_text(payload)
+        write_metrics(arm, destination)
         print(name, "ready median seconds", arm["warm_full_layer_median_seconds"],
               "depths", arm["warm_full_layer_sample_depths"],
               "observed compile seconds", arm["observed_layer_backend_compile_seconds"],

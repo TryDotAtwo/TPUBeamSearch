@@ -147,13 +147,21 @@ def start():
 def cleanup():
     if not MARKER.exists() or MARKER.read_text() != SHA:
         return
+    observed = False
     for attempt in range(24):
         qr, vm = state("queuedResources"), state("nodes")
         print(NAME, "queue", qr or "NOT_FOUND", "node", vm or "NOT_FOUND", flush=True)
         if qr is None and vm is None:
-            return
+            if observed or attempt:
+                return
+            # A lost response from asynchronous create can precede visibility.
+        else:
+            observed = True
         if qr is not None and qr != "DELETING" and attempt % 3 == 0:
-            subprocess.run([*VMS, "delete", NAME, *FLAGS, "--force"], timeout=90)
+            subprocess.run([*VMS, "delete", NAME, *FLAGS, "--force"], timeout=75)
+        elif qr is None and vm and vm != "DELETING" and attempt % 3 == 0:
+            subprocess.run(["gcloud", "compute", "tpus", "tpu-vm", "delete", NAME,
+                            *FLAGS], timeout=75)
         time.sleep(15)
     raise RuntimeError("Resource removal not confirmed at Google")
 

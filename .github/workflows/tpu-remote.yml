@@ -36,8 +36,8 @@ jobs:
           n=$(jq -er '.project_number | strings' ops/tpu/request.json)
           n=${n:-$NUMBER}
           mode=$(jq -er '.mode | strings' ops/tpu/request.json)
-          [[ "$mode" == check || "$mode" == search ]]
-          [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" == check && -z "$n" ) ]]
+          [[ "$mode" == prepare || "$mode" == check || "$mode" == search ]]
+          [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" != search && -z "$n" ) ]]
           if [[ "$mode" == search ]]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
             test "$(jq -er '.previous_commit | strings' ops/tpu/request.json)" = "$BEFORE"
@@ -48,8 +48,11 @@ jobs:
         env:
           NUMBER: ${{ steps.settings.outputs.number }}
         run: python3 ops/tpu/controller.py render
+      - name: Check recovery on lost creation response and incomplete pair
+        if: steps.settings.outputs.mode == 'prepare'
+        run: python3 -B ops/tpu/test_flow.py
       - name: Load the pinned model and parse both scale commands on hosted Linux
-        if: steps.settings.outputs.mode == 'search'
+        if: steps.settings.outputs.mode != 'check'
         env:
           JAX_PLATFORMS: cpu
           PYTHONPATH: src:.
@@ -73,7 +76,7 @@ jobs:
         run: python3 ops/tpu/hf_identity.py
   cloud:
     needs: inputs
-    if: needs.inputs.outputs.number != ''
+    if: needs.inputs.outputs.mode != 'prepare' && needs.inputs.outputs.number != ''
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -112,7 +115,7 @@ jobs:
         id: metrics
         run: python3 ops/tpu/metrics.py
       - name: Save only public measurements
-        if: always() && steps.metrics.outcome == 'success'
+        if: always() && (steps.metrics.outcome == 'success' || steps.metrics.outputs.partial == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: cube555-pair
