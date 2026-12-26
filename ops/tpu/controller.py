@@ -17,6 +17,7 @@ TARGETS = {
     "default": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
     "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite", 4),
     "v5e8": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
+    "v6e1asia": ("asia-northeast1-b", "v6e-1", "v2-alpha-tpuv6e", 1),
     "v6e4asia": ("asia-northeast1-b", "v6e-4", "v2-alpha-tpuv6e", 4),
     "v6e8asia": ("asia-northeast1-b", "v6e-8", "v2-alpha-tpuv6e", 8),
     # v5p is sold as TensorCores. The single-host 2x2x1 slice has
@@ -130,15 +131,23 @@ def capacity_inventory(zones):
         images = [a["version"] for a in versions.get("runtimeVersions", [])
                   if "alpha-tpu" in a["version"] or "ubuntu" in a["version"]]
         print("Available types", zone, names, "images", images, flush=True)
+    quota_inventory("tpu", regions, zones)
+
+
+def quota_inventory(service, regions, zones):
     url = (f"https://serviceusage.googleapis.com/v1beta1/projects/{NUMBER}/services/"
-           "tpu.googleapis.com/consumerQuotaMetrics?view=FULL&pageSize=200")
+           f"{service}.googleapis.com/consumerQuotaMetrics?view=FULL&pageSize=200")
     try:
         page = ""
         while True:
             result = get(url + ("&pageToken=" + quote(page, safe="") if page else ""))
             for metric in result.get("metrics", []):
                 for limit in metric.get("consumerQuotaLimits", []):
-                    if not any(x in metric.get("metric", "").lower() for x in ("v5", "v6", "flex", "preempt")):
+                    name = metric.get("metric", "").lower()
+                    if service == "compute":
+                        if "tpu" not in name or not ("v6" in name or "v5p" in name):
+                            continue
+                    elif not any(x in name for x in ("v5", "v6", "flex", "preempt")):
                         continue
                     for bucket in limit.get("quotaBuckets", []):
                         dims = bucket.get("dimensions", {})
@@ -169,10 +178,15 @@ def compute_inventory(zones):
         types = get(f"{api}/zones/{zone}/machineTypes?filter=name%20eq%20ct.*&fields=items(name)")
         print("GCE types", zone, sorted(item["name"] for item in types.get("items", [])
                                         if item["name"].startswith(("ct5p-", "ct6e-"))), flush=True)
+    quota_inventory("compute", regions, zones)
+    global_limits = get(api + "?fields=quotas").get("quotas", [])
+    print("GCE GPU quota", [(q["metric"], q["limit"], q["usage"]) for q in global_limits
+                             if q["metric"] == "GPUS_ALL_REGIONS"], flush=True)
     for region in sorted(regions):
         quotas = get(f"{api}/regions/{region}?fields=quotas").get("quotas", [])
         print("GCE regional TPU quotas", region, [
-            (q["metric"], q["limit"], q["usage"]) for q in quotas if "TPU" in q["metric"]], flush=True)
+            (q["metric"], q["limit"], q["usage"]) for q in quotas if "TPU" in q["metric"] and
+            ("V5P" in q["metric"] or "V6" in q["metric"])], flush=True)
 
 
 def creation_status(operation):
