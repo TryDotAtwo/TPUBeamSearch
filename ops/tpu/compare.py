@@ -52,6 +52,52 @@ def compare(before, after, depths):
     print("Matched logical and padded inputs at", depths, "and", links, "ordered history links")
 
 
+def published_history(report):
+    """Normalize ordinary and installed reports to accepted canonical links."""
+    if report["variant"] == "search":
+        case = report["searches"][-1]
+        by_depth = {row["depth"]: row for row in case["layers"] if row["status"] == "published"}
+        records = []
+        for check in report["verification"]["layers"]:
+            row = by_depth.pop(check["depth"])
+            if sum(row["counts"]) != check["count"]:
+                raise ValueError(f"Incorrect link count at depth {row['depth']}")
+            records.append((row["depth"], row["counts"], check["history_sha256"]))
+        if by_depth or report["verification"]["checked_links"] != sum(sum(r[1]) for r in records):
+            raise ValueError("Incomplete history audit")
+        return case["task"], report["checkpoint"], records
+    config = report["configuration"]
+    name = f"scramble-{config['scramble_depth']}-seed-{config['scramble_seed']}"
+    return name, report["input"]["checkpoint_sha256"], [
+        (s["published_depth"], s["published_counts"], s["history_sha256"])
+        for s in report["layers"] if s["status"] == "published"]
+
+
+def compare_history(before, after):
+    """Check all ranks, layers and ordered links, independently of timing."""
+    for key in ("beam_width", "rank_count"):
+        if before["geometry"][key] != after["geometry"][key]:
+            raise ValueError(f"Unmatched geometry: {key}")
+    left, weights, a = published_history(before)
+    right, other, b = published_history(after)
+    if not a or (left, weights) != (right, other):
+        raise ValueError("Unmatched problem or model")
+    total = 0
+    for depth, (x, y) in enumerate(zip(a, b, strict=True), 1):
+        if x[0] != depth or not x[2] or x != y:
+            raise ValueError(f"First differing count or ordered link at depth {depth}")
+        total += sum(x[1])
+    print("Matched", left, len(a), "published layers,", total,
+          "ordered parent64 and route links, same rank counts")
+    print("Whole-layer ready medians (s)", before["warm_full_layer_median_seconds"],
+          after["warm_full_layer_median_seconds"])
+
+
 if __name__ == "__main__":
     request = json.loads(Path(__file__).with_name("request.json").read_text())
-    compare(load_report(request["reference"]), load_report(request["measurement"]), request["depths"])
+    before = load_report(request["reference"])
+    after = load_report(request["measurement"])
+    if request.get("comparison") == "history":
+        compare_history(before, after)
+    else:
+        compare(before, after, request["depths"])

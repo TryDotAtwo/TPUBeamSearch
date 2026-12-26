@@ -1,22 +1,9 @@
 {
-  "mode": "search",
+  "mode": "compare",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "v5e4",
-    "v5e8",
-    "v5p8east",
-    "v6e4east"
-  ],
-  "case": {
-    "beam": 1048576,
-    "depth": 9,
-    "row": 40,
-    "scramble": 20,
-    "seed": 20261122,
-    "profile": true,
-    "verify_frontier": true
-  },
-  "previous_commit": "ce6a5b698d468366e651eb0b1be510c8e3a27a57",
-  "queue_minutes": 30
+  "targets": [],
+  "comparison": "history",
+  "reference": "a03745a3fd8fb09f7038eb43989d5fb2d7c7a00b:cube555/r8-github/51978475654/candidate.json",
+  "measurement": "325c772a6982ee2b9412b7d497dd4f8f08ae84b0:cube555/portable/51991507039/v5e8/search.json"
 }
