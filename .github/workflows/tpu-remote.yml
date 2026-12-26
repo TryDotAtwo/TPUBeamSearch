@@ -39,8 +39,16 @@ jobs:
           [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" == check && -z "$n" ) ]]
           echo "number=$n" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-      - name: Resolve the notebook inputs and paired reference before renting
-        run: python3 ops/tpu/inputs.py "$RUNNER_TEMP/cube"
+      - name: Load the pinned model and parse both scale commands on hosted Linux
+        env:
+          JAX_PLATFORMS: cpu
+          PYTHONPATH: src:.
+        run: |
+          bash ops/tpu/runtime.sh "$RUNNER_TEMP/runtime"
+          python="$RUNNER_TEMP/runtime/venv/bin/python"
+          "$python" -B ops/tpu/paired.py check "$RUNNER_TEMP/cube"
+          "$RUNNER_TEMP/runtime/tools/bin/uv" pip install --python "$python" pytest
+          "$python" -m pytest -q tests/test_beam_cube555_model_search_physical_gate.py::test_paired_frontier_history_replays_parent_from_original_rank
   hub:
     permissions:
       contents: read

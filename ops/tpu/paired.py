@@ -1,0 +1,86 @@
+"""A single hosted Cube555 comparison. Run from the repository root."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from inputs import prepare
+
+MODULE = "benchmarks.beam_cube555_scale_physical_gate"
+REPORT = "beam_cube555_scale_physical_gate.json"
+ARMS = ("control", "candidate")
+
+
+def options(work, arm):
+    output = work / arm
+    args = [
+        "--dataset", str(work / "payload"), "--artgor-source", str(work),
+        "--output", str(output), "--chips", "8", "--beam", "1048576",
+        "--shards", "16", "--rings", "16", "--parents", "512",
+        "--final-chunk", "4096", "--s3-peer-batch-size", "4",
+        "--reuse-frontier", "--packed-frontier-moves",
+        "--scramble-seed", "20261122", "--scramble-depth", "20",
+        "--warmup-limit", "32", "--full-layers", "4", "--deadline-seconds", "1500",
+        "--paired-frontier-directory", str(output / "capture"), "--profile-paged-phases",
+    ]
+    if arm == "candidate":
+        args += ["--tune-paged-gather", "--paired-reference", str(work / "control" / REPORT)]
+    return args
+
+
+def environment(work, arm):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TPUBS_EXPERIMENTAL_")}
+    env.update(JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0", PYTHONPATH="src:.",
+               JAX_COMPILATION_CACHE_DIR=str(work / "xla"),
+               JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none",
+               TPUBS_EXPERIMENTAL_WORD_FEATURES="1")
+    for name in ("HISTORY", "RETIRE", "UNION"):
+        env["TPUBS_EXPERIMENTAL_R8_" + name] = "1" if arm == "candidate" else "0"
+    if arm == "control":
+        env["TPUBS_EXPERIMENTAL_R8_GATHER"] = "0"
+    return env
+
+
+def check(work):
+    """Exercise the real loader, scramble and CLI up to TPU discovery."""
+    from unittest.mock import patch
+    from benchmarks import beam_cube555_scale_physical_gate as scale
+    from benchmarks.beam_cube555_model_search_physical_gate import _load_module_from_path
+    from benchmarks.layernorm_quality import load_puzzle
+
+    loader = _load_module_from_path("tpu_gate_pinned_artgor_jax_model", work / "jax_model.py")
+    model = work / "payload/model"
+    puzzle = load_puzzle(model / "puzzle_info.json", state_len=150, move_count=30)
+    weights = loader.load_params_from_pt(model / "q555_2k_BEST.pt")
+    if not weights:
+        raise ValueError("Empty model")
+
+    def before_device(args, report, target, started):
+        task, _ = scale.make_scrambled_task(
+            puzzle, scramble_depth=args.scramble_depth, seed=args.scramble_seed)
+        if (task.initial_state == puzzle.solved).all():
+            raise ValueError("Empty scramble")
+        report.update(status="passed", stage="host_arguments_only")
+
+    with patch.object(scale, "run_scale", before_device):
+        for arm in ARMS:
+            if scale.main(options(work, arm)):
+                raise RuntimeError("Invalid arguments for " + arm)
+    print("Loaded real model and puzzle on CPU. Parsed both commands. TPU execution excluded.")
+
+
+if __name__ == "__main__":
+    mode, path = sys.argv[1:]
+    work = Path(path).resolve()
+    if mode in ("prepare", "check"):
+        prepare(work)
+        if mode == "check":
+            check(work)
+    elif mode in ARMS:
+        # No command-line secrets. Replace this process so the launcher's
+        # deadline also applies while the JAX backend compiles.
+        os.execve(sys.executable, [sys.executable, "-B", "-m", MODULE, *options(work, mode)],
+                  environment(work, mode))
+    else:
+        raise ValueError("Unknown mode")
