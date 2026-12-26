@@ -50,6 +50,7 @@ def timeline(path, links, *, windows=None):
             if len(lines["XLA Modules"]) != 1 or not lines["XLA Ops"]:
                 raise ValueError("missing XLA timeline")
             groups = defaultdict(list)
+            aux = defaultdict(list)
             phases = defaultdict(list)
             sorts = defaultdict(list)
             for _, name, start, end in xp._events(data, lines["XLA Modules"][0], names):
@@ -62,12 +63,21 @@ def timeline(path, links, *, windows=None):
                     label = "final"
                 else:
                     label = "other"
+                    # Only fixed public operation names. Preserve the old
+                    # aggregate so earlier traces are directly comparable.
+                    if key in ("jit_stage", "jit_materialize", "jit_convert_element_type",
+                               "jit_reshape", "jit_broadcast_in_dim", "jit__multi_slice",
+                               "jit_squeeze", "jit_concatenate", "jit_copy", "jit_dynamic_slice",
+                               "jit_slice", "jit_add", "jit_iota"):
+                        aux[key].append((start, end))
                 groups[label].append((start, end))
             # Disambiguate *before* attributing registers. An unclassified
             # instruction bearing the same identifier vetoes attribution too.
             opnames = {}
             consumers = sorted(groups.get(xp._CONSUMER, ()))
             ends = [b for _, b in consumers]
+            apply = xp._union(aux.get("jit_materialize", ()))
+            apply_ends = [b for _, b in apply]
             votes = []
             for line in lines["XLA Ops"]:
                 for key, name, start, end in xp._events(data, line, names):
@@ -82,7 +92,9 @@ def timeline(path, links, *, windows=None):
                         for ident in opnames[key]:
                             if ident:
                                 links[ident].add(phase)
-                    if phase:
+                    if phase in xp._PAGED_APPLY_SCOPES:
+                        phases[phase].extend(xp._intersections(start, end, apply, apply_ends))
+                    elif phase:
                         phases[phase].append((start, end))
                         if phase == "bitonic" and metadata[key][2] is not None:
                             scope, planes, width = metadata[key][2]
@@ -98,7 +110,7 @@ def timeline(path, links, *, windows=None):
             consumer = xp._union(groups.get(xp._CONSUMER, ()))
             both = xp._union(producer + consumer)
             all_spans = xp._union(span for spans in groups.values() for span in spans)
-            ranks[rank] = dict(modules=summary(groups), ops=summary(phases),
+            ranks[rank] = dict(modules=summary(groups), other_modules=summary(aux), ops=summary(phases),
                                bitonic_by_scope_and_shape=summary(sorts),
                                module_union_ms=xp._seconds(all_spans) * 1000)
             if consumers and windows:

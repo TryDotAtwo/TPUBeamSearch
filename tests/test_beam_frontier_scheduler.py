@@ -833,6 +833,7 @@ def test_sharded_frontier_scores_one_rank_local_batch_per_window(capture_jobs):
                 assert isinstance(window, CandidateRingBatch)
                 assert window.batch.words.shape == (width, ranks, 8, parent_pitch)
                 assert window.batch.words.sharding.is_equivalent_to(window_sharding, 4)
+                assert count.sharding.is_equivalent_to(NamedSharding(mesh, P()), 0)
                 consumed_counts.append(int(count))
                 return block.call(state, window, count, *args)
 

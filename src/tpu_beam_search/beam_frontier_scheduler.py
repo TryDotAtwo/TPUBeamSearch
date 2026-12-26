@@ -6,6 +6,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.sharding import NamedSharding, PartitionSpec as P
 
@@ -681,7 +682,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
 def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
                          weights, generators, central, zobrist, depth, beam,
                          force, neutral, k1_table, suffix_words, *, own_stream_buffers,
-                         capture_jobs):
+                         capture_jobs, replicated=None):
     if block.width > pool.ring_count:
         raise ValueError('candidate ring pool must cover rings_per_consume')
     pool.wait_for_consumers()
@@ -699,6 +700,23 @@ def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
         def consume(state, *args):
             return owned(*_split_owned_stream_buffers(state), *args)
 
+    # The frontier and message data remain sharded. These immutable controls
+    # already live on the host and all ranks use identical values. Place them
+    # in the P() layout consumed by the window calls without first executing
+    # scalar conversion programs on the default TPU. Only the full count and
+    # (when present) one tail count can be live, regardless of search width.
+    count_controls = {}
+
+    def counts(count):
+        if count not in count_controls:
+            if replicated is None:
+                pair = (jnp.uint32(count), jnp.int32(count))
+            else:
+                pair = (jax.device_put(np.uint32(count), replicated),
+                        jax.device_put(np.int32(count), replicated))
+            count_controls[count] = pair
+        return count_controls[count]
+
     def produce(rings, first, count):
         if block.produce_window is None:
             for index in range(first, first + count):
@@ -710,9 +728,11 @@ def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
             for ring in rings:
                 pool.validate_ring(ring)
         else:
+            offset = (jnp.asarray([first], jnp.uint32) if replicated is None else
+                      jax.device_put(np.asarray([first], np.uint32), replicated))
             rings.append(block.produce_window(
-                frontier, rank_counts, jnp.asarray([first], jnp.uint32),
-                jnp.uint32(count), weights, generators, central, zobrist,
+                frontier, rank_counts, offset,
+                counts(count)[0], weights, generators, central, zobrist,
                 k1_table, suffix_words))
             pool.validate_ring(rings[0], window_width=block.width)
 
@@ -737,7 +757,8 @@ def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
             if not rings:
                 produce(rings, first, count)
             inputs = tuple(rings) if block.produce_window is None else rings[0]
-            result = consume(state, inputs, jnp.int32(count), depth, beam, force, neutral)
+            span = counts(count)[1] if block.produce_window is not None else jnp.int32(count)
+            result = consume(state, inputs, span, depth, beam, force, neutral)
 
             prefetch_error = None
             next_first = first + block.width
@@ -825,17 +846,22 @@ def run_sharded_frontier_depth(calls, pool, state, frontier,
 
     parents_per_ring = calls.parents_per_slot * calls.slot_count
     ring_epochs = (max(frontier_counts) + parents_per_ring - 1) // parents_per_ring
-    rank_counts = jnp.asarray(frontier_counts, jnp.uint32)
     block = getattr(calls, 'consumer_block', None)
     # Benchmark capture and caller-provided executables replace these fields.
     # Honor the overridden calls through the existing per-ring scheduler.
     if (block is not None and calls.producer is block.producer
             and calls.consumer is block.consumer):
+        replicated = (NamedSharding(calls.mesh, P())
+                      if block.produce_window is not None and isinstance(calls.mesh, jax.sharding.Mesh)
+                      else None)
+        rank_counts = (jnp.asarray(frontier_counts, jnp.uint32) if replicated is None else
+                       jax.device_put(np.asarray(frontier_counts, np.uint32), replicated))
         return _run_consumer_blocks(
             block, pool, state, frontier, rank_counts, ring_epochs, weights,
             generators, central, zobrist, depth, beam, force, neutral,
             k1_table, suffix_words, own_stream_buffers=_own_stream_buffers,
-            capture_jobs=capture_jobs)
+            capture_jobs=capture_jobs, replicated=replicated)
+    rank_counts = jnp.asarray(frontier_counts, jnp.uint32)
     job_batches = []
     pending_terminal_controls = []
     _register_terminal_controls(state, pending_terminal_controls)

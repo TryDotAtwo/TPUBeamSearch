@@ -137,6 +137,11 @@ def _op_metadata(data, metadata, stat_names):
         else:
             scope = 'unattributed'
         return display, 'bitonic', (scope, planes, width)
+    # Keep the same names as the dedicated clipped materialisation report.
+    # The general timeline below clips these labels to jit_materialize.
+    for scope in _PAGED_APPLY_SCOPES:
+        if scope in call.split('/'):
+            return display, scope, None
     for scope in ("orbit_aligned_read", "orbit_scalar_read",
                   "s3_sorted_route_ends", "s3_checked_rank11", "s3_checked_hash_prefix",
                   "s3_checked_projection",

@@ -101,6 +101,8 @@ jobs:
           tests/test_beam_checked_history_export.py::test_compact_history_matches_wire_layout_at_all_move_and_rank_boundaries
           tests/test_beam_checked_history_export.py::test_eight_rank_compact_history_preserves_owner_source_and_max_parent
           tests/test_beam_paged_publication.py::test_paged_recovery_restores_cross_rank_moves_after_arena_deletion
+          tests/test_beam_frontier_scheduler.py::test_sharded_frontier_scores_one_rank_local_batch_per_window
+          tests/test_beam_frontier_scheduler.py::test_external_window_lookahead_drains_work_without_consuming_later_epochs
           tests/test_beam_frontier_scheduler.py::test_owned_consumer_window_aliases_only_banks_and_histograms
           tests/test_beam_frontier_scheduler.py::test_cube555_word_features_match_paged_window_and_s2_tail
           tests/test_beam_final_paged_arena.py::test_retirement_blocks_preserve_cross_block_parents_and_unwritten_pages
