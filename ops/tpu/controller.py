@@ -98,10 +98,14 @@ def check():
         seen = {obj["name"] for obj in objects.get("items", [])}
         for item in ("started", "root", "control", "result"):
             print(item, "received" if prefix + item + ".json" in seen else "absent")
-        if request.get("audit_root") is True:
+        if request.get("audit_root") is True or request.get("show_root") is True:
             result = fetch("result", launch=name, revision=request["source"])
             if not result or result["launch"] != name:
                 raise ValueError("Missing requested comparison")
+            if request.get("show_root") is True:
+                from metrics import show_root
+                show_root(result)
+                return
             RESULT.write_text(json.dumps(result))
             with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
                 print("audit_root=true", file=stream)

@@ -57,15 +57,20 @@ def write_metrics(out, destination):
     (destination / (out["variant"] + ".json")).write_text(payload)
 
 
-def public_metrics(receipt, destination):
-    if receipt.get("sha") != SHA or receipt.get("launch") != NAME:
-        raise ValueError("Unexpected run")
+def show_root(receipt):
+    """Report only public puzzle diagnostics, also during delayed VM teardown."""
     root = receipt.get("root", {})
     if root:
         for key in ("phase", "stage_words", "words", "expected_routes", "parents",
                     "decoded", "matching_children", "observed", "error_type", "locations"):
             if key in root and re.fullmatch(r"[a-zA-Z0-9_, '()<>\[\]\-]{1,650}", str(root[key])):
                 print("Root", key, root[key])
+
+
+def public_metrics(receipt, destination):
+    if receipt.get("sha") != SHA or receipt.get("launch") != NAME:
+        raise ValueError("Unexpected run")
+    show_root(receipt)
     if not receipt.get("ok"):
         # Never emit the driver's traceback, shell logs, runtime paths or credentials.
         stage = receipt.get("stage", "unknown")
