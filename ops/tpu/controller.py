@@ -98,18 +98,20 @@ def check():
         seen = {obj["name"] for obj in objects.get("items", [])}
         for item in ("started", "root", "control", "result"):
             print(item, "received" if prefix + item + ".json" in seen else "absent")
-        if request.get("audit_root") is True or request.get("show_root") is True:
+        show = request.get("show_root") is True or request.get("show_timings") is True
+        if request.get("audit_root") is True or show:
             marker = "result"
-            if request.get("show_root") is True and prefix + "result.json" not in seen:
+            if show and prefix + "result.json" not in seen:
                 if prefix + "control.json" not in seen:
                     return
                 marker = "control"
             result = fetch(marker, launch=name, revision=request["source"])
             if not result or result["launch"] != name:
                 raise ValueError("Missing requested comparison")
-            if request.get("show_root") is True:
+            if show:
                 from metrics import show_root, show_timings
-                show_root(result)
+                if request.get("show_root") is True:
+                    show_root(result)
                 show_timings(result)
                 return
             RESULT.write_text(json.dumps(result))

@@ -199,6 +199,22 @@ def show_timings(receipt):
                 show_pressure(name, layer)
             if profile:
                 show_materialize(name, layer["paged_phase_profile"])
+                # All counts are from the already captured owner -> birth
+                # intervals. The second table covers only outgoing surplus
+                # when the plan has independent balance intervals.
+                schedules = layer["paged_phase_profile"].get("request_schedule", {})
+                for channel in ("full", "apply"):
+                    if channel not in schedules:
+                        continue
+                    entry = schedules[channel]
+                    matrix = entry["counts_by_owner_and_birth"]
+                    by_birth = [sum(int(n) for n in col) for col in zip(*matrix, strict=True)]
+                    print(name, "request rows", channel, "epochs", int(entry["epochs"]),
+                          "per birth", by_birth, "max interval",
+                          max((int(n) for row in matrix for n in row), default=0),
+                          "remote request bytes logical, tiled",
+                          int(entry["logical_remote_payload_bytes"]),
+                          int(entry["tile_rounded_remote_payload_bytes"]))
                 print(name, "phase ms",
                       {key: round(float(profile[key]) * 1e3, 3) for key in phases if key in profile})
 
