@@ -331,34 +331,65 @@ def check():
     if request.get("mode") == "inspect":
         if request.get("project_inventory") is True:
             # Check for leftovers even outside the zone of the last request.
+            from concurrent.futures import ThreadPoolExecutor
+            auth = subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True, timeout=50).strip()
+
             def pages(url):
+                initial = url
                 while url:
-                    data = get(url)
+                    for delay in (0, 3, 12, 30):
+                        time.sleep(delay)
+                        try:
+                            with urlopen(Request(url, headers={"Authorization": "Bearer " + auth}), timeout=10) as stream:
+                                data = json.load(stream)
+                            break
+                        except HTTPError as err:
+                            if err.code not in (408, 429, 500, 502, 503, 504):
+                                raise RuntimeError(f"Inventory HTTP {err.code}") from None
+                        except (URLError, OSError):
+                            pass
+                    else:
+                        raise RuntimeError("Google inventory unavailable")
                     yield data
                     more = data.get("nextPageToken")
-                    url = url.split("&pageToken=")[0] + "&pageToken=" + quote(more, safe="") if more else None
+                    url = initial + "&pageToken=" + quote(more, safe="") if more else None
+
+            api = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/aggregated/instances"
+            try:
+                machines = [it for page in pages(api + "?fields=items,nextPageToken")
+                            for group in page.get("items", {}).values() for it in group.get("instances", [])]
+                print("Inventory Compute Engine instances", len(machines), flush=True)
+                for it in machines:
+                    if it["name"].startswith(("tpubs-", "tpubeamsearch-")):
+                        print("Project instance", it["zone"].split("/")[-1], it["name"], it["status"])
+            except RuntimeError as err:
+                print("Inventory Compute Engine", str(err), flush=True)
+                machines = None
 
             base = f"https://tpu.googleapis.com/v2/projects/{PROJECT}/locations"
             zones = [it["locationId"] for page in pages(base + "?fields=locations(locationId),nextPageToken")
                      for it in page.get("locations", [])]
             if not zones or ZONE not in zones:
                 raise RuntimeError("Incomplete TPU locations response")
-            for kind in ("nodes", "queuedResources"):
-                items = [item for z in zones
-                         for page in pages(f"{base}/{z}/{kind}?fields={kind}(name,state),nextPageToken")
-                         for item in page.get(kind, [])]
-                print("Inventory", len(zones), "TPU locations", kind, len(items), flush=True)
-                for item in items:
-                    leaf = item["name"].rsplit("/", 1)[-1]
-                    if leaf.startswith(("tpubs-", "tpubeamsearch-")):
-                        print("Project resource", item["name"].split("/locations/")[-1], flush=True)
-            api = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/aggregated/instances"
-            machines = [it for page in pages(api + "?fields=items,nextPageToken")
-                        for group in page.get("items", {}).values() for it in group.get("instances", [])]
-            print("Inventory Compute Engine instances", len(machines), flush=True)
-            for it in machines:
-                if it["name"].startswith(("tpubs-", "tpubeamsearch-")):
-                    print("Project instance", it["zone"].split("/")[-1], it["name"], it["status"])
+            kind = "queuedResources"
+            def read_zone(z):
+                try:
+                    return [item for page in pages(f"{base}/{z}/{kind}?fields={kind}(name,state),nextPageToken")
+                            for item in page.get(kind, [])]
+                except RuntimeError as err:
+                    print("Inventory unavailable", z, str(err), flush=True)
+                    return None
+
+            with ThreadPoolExecutor() as pool:
+                groups = list(pool.map(read_zone, zones))
+            items = [it for group in groups if group for it in group]
+            print("Inventory", len(zones)-groups.count(None), "TPU locations", kind, len(items), flush=True)
+            for item in items:
+                leaf = item["name"].rsplit("/", 1)[-1]
+                if leaf.startswith(("tpubs-", "tpubeamsearch-")):
+                    print("Project resource", item["name"].split("/locations/")[-1], item.get("state", {}).get("state"), flush=True)
+            if machines is None or None in groups:
+                raise RuntimeError("Partial inventory")
             return
         run = request.get("run_ids", {}).get(TARGET, request.get("run_id"))
         if type(run) is not int or run <= 0:

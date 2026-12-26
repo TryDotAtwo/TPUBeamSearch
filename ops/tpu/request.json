@@ -1,10 +1,9 @@
 {
-  "mode": "stop",
+  "mode": "inspect",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v5e4"
+    "v5p8east"
   ],
-  "previous_commit": "adee036ca48dc6b0485a2a408c884abcff089d3c",
-  "retire_node": "tpubs-v5e4-torchtpu-20261202"
+  "project_inventory": true
 }
