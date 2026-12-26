@@ -31,7 +31,7 @@ def _hlo_identifier(name):
     return name.partition(' = ')[0].strip().lstrip('%')
 
 
-def timeline(path, links):
+def timeline(path, links, *, windows=None):
     ranks = {}
     with path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
         for field, plane in xp._fields(data, (0, len(data))):
@@ -66,9 +66,15 @@ def timeline(path, links):
             # Disambiguate *before* attributing registers. An unclassified
             # instruction bearing the same identifier vetoes attribution too.
             opnames = {}
+            consumers = sorted(groups.get(xp._CONSUMER, ()))
+            ends = [b for _, b in consumers]
+            votes = []
             for line in lines["XLA Ops"]:
                 for key, name, start, end in xp._events(data, line, names):
                     phase = metadata[key][1]
+                    if (windows and name.startswith("pmax") and xp._OP_INSTANCE.sub("", name) == "pmax"
+                            and any(xp._intersections(start, end, consumers, ends))):
+                        votes.append((start, end))
                     if key not in opnames:
                         insn = next((xp._text(data, val) for tag, val in xp._fields(
                             data, entries[key]) if tag == 2), "")
@@ -95,6 +101,15 @@ def timeline(path, links):
             ranks[rank] = dict(modules=summary(groups), ops=summary(phases),
                                bitonic_by_scope_and_shape=summary(sorts),
                                module_union_ms=xp._seconds(all_spans) * 1000)
+            if consumers and windows:
+                try:
+                    exchanges = [span for span in phases.get("s3_ici_exchange", ())
+                                 if any(xp._intersections(*span, consumers, ends))]
+                    ranks[rank]["rounds"] = xp._pressure_profile(
+                        windows, consumers, exchanges, votes, partition=True)
+                except ValueError:
+                    # Other collective schedules or a truncated timeline.
+                    ranks[rank]["rounds"] = None
             if producer and consumer:
                 def ticks(spans):
                     return sum(stop - start for start, stop in spans)
@@ -170,7 +185,18 @@ def main(root):
     report = dict(status="observed", xplane_bytes=path.stat().st_size)
     links = defaultdict(set)
     try:
-        report["ranks"] = timeline(path, links)
+        windows = None
+        source = root / "search.json"
+        if source.is_file():
+            graph = json.loads(source.read_text())["geometry"]
+            count, step = graph["work"]["rings"], graph["rings_per_consume"]
+            windows = [(i, min(step, count - i)) for i in range(0, count, step)]
+        ranks = timeline(path, links, windows=windows)
+        report["ranks"] = ranks
+        paths = [row.get("rounds") for row in ranks.values()]
+        report["matched_votes"] = bool(
+            windows and len(paths) == graph["rank_count"] and all(paths)
+            and len({tuple(entry["rings"]) for entry in paths}) == 1)
     except Exception as exc:
         links.clear()
         report["timeline_error"] = type(exc).__name__

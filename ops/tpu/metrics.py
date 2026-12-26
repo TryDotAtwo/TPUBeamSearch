@@ -470,7 +470,7 @@ def portable_result(receipt, destination):
         print("Gather", json.dumps(reader))
         out["gather_choice"] = reader
     profile = receipt.get("profile", {})
-    out["profile"] = select(profile, "status xplane_bytes ranks llo reason timeline_error")
+    out["profile"] = select(profile, "status xplane_bytes ranks llo reason timeline_error matched_votes")
     if profile:
         # Count every dispatch in the measured full input. If a device
         # timeline is truncated, retain the intervals without claiming
@@ -486,7 +486,7 @@ def portable_result(receipt, destination):
                        for item in trace.values()))
         out["profile"]["matched_window_and_paged_counts"] = covered
         print("Matched profile dispatch counts", covered, windows)
-        print("XPlane bytes", profile.get("xplane_bytes"))
+        print("XPlane bytes", profile.get("xplane_bytes"), "matched votes", profile.get("matched_votes"))
         print("Profile", profile.get("status"), profile.get("llo"), profile.get("timeline_error"))
         for rank, summary in profile.get("ranks", {}).items():
             print("Device", rank, json.dumps(summary))

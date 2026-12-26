@@ -138,6 +138,8 @@ def _op_metadata(data, metadata, stat_names):
             scope = 'unattributed'
         return display, 'bitonic', (scope, planes, width)
     for scope in ("orbit_aligned_read", "orbit_scalar_read",
+                  "s3_sorted_route_ends", "s3_checked_rank11", "s3_checked_hash_prefix",
+                  "bounded_winner_ordinals", "s4_packed_provenance", "s4_wide_provenance",
                   "request2_r8_union_scores", "request2_r8_union_histogram",
                   "request2_exact_score_cdf"):
         if scope in call.split('/'):
@@ -228,7 +230,7 @@ def _plane_timelines(data, extent):
     return lines, entries, stat_names
 
 
-def _pressure_profile(windows, consumers, exchanges, votes):
+def _pressure_profile(windows, consumers, exchanges, votes, *, partition=False):
     """Identify the owned consumer's request-2 path by its four extra votes.
 
     Every ring has a request vote before the exchange and two votes after it.
@@ -242,6 +244,7 @@ def _pressure_profile(windows, consumers, exchanges, votes):
         raise ValueError('overlapping consumer votes')
     stages = ('dirty_drain', 'exact_union', 'publish_and_clean', 'reserve_retry')
     elapsed = Counter()
+    intervals = Counter()
     rings = []
     exchange_idx = vote_idx = 0
     for (first, count), (start, end) in zip(windows, consumers, strict=True):
@@ -257,6 +260,17 @@ def _pressure_profile(windows, consumers, exchanges, votes):
                     or not start <= votes[before][0] < a < b <= votes[vote_idx][0]
                     or votes[vote_idx + 1][1] > end):
                 raise ValueError(f'incomplete or unexpected vote sequence for ring {ring}')
+            if partition:
+                # Disjoint intervals on this device clock. Waiting for a peer
+                # is included in the duration of the corresponding vote.
+                intervals['prefix_to_request'] += votes[before][0] - start
+                intervals['request_vote'] += votes[before][1] - votes[before][0]
+                intervals['admission_to_exchange'] += a - votes[vote_idx - 1][1]
+                intervals['exchange'] += b - a
+                intervals['exchange_to_vote'] += votes[vote_idx][0] - b
+                intervals['first_return_vote'] += votes[vote_idx][1] - votes[vote_idx][0]
+                intervals['between_return_votes'] += votes[vote_idx + 1][0] - votes[vote_idx][1]
+                intervals['second_return_vote'] += votes[vote_idx + 1][1] - votes[vote_idx + 1][0]
             if vote_idx - before == 5:
                 rings.append(ring)
                 for i, stage in enumerate(stages, before):
@@ -264,10 +278,19 @@ def _pressure_profile(windows, consumers, exchanges, votes):
                     elapsed['agreement'] += votes[i + 1][1] - votes[i + 1][0]
             start = votes[vote_idx + 1][1]
             vote_idx += 2
+        if partition:
+            intervals['window_tail'] += end - start
     if vote_idx != len(votes) or exchange_idx != len(exchanges):
         raise ValueError('unmatched consumer votes or S3 exchanges')
-    return {'rings': rings, 'seconds': sum(elapsed.values()) / 1e12,
-            'stage_seconds': {k: v / 1e12 for k, v in elapsed.items()}}
+    result = {'rings': rings, 'seconds': sum(elapsed.values()) / 1e12,
+              'stage_seconds': {k: v / 1e12 for k, v in elapsed.items()}}
+    if partition:
+        intervals['pressure_refresh'] = sum(elapsed.values())
+        if (any(t < 0 for t in intervals.values())
+                or sum(intervals.values()) != sum(b - a for a, b in consumers)):
+            raise ValueError('consumer intervals do not partition the named modules')
+        result['consumer_ms'] = {k: v / 1e9 for k, v in intervals.items()}
+    return result
 
 
 def _device_profile(data, extent, sampled, leading, lookahead, windows=None):
