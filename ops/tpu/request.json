@@ -1,6 +1,19 @@
 {
-  "mode": "prepare",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": []
+  "targets": [
+    "v6e1east"
+  ],
+  "case": {
+    "beam": 1048576,
+    "depth": 9,
+    "row": 40,
+    "scramble": 20,
+    "seed": 20261122,
+    "profile": false,
+    "verify_frontier": true
+  },
+  "previous_commit": "8e42f77717201f1dfe621cd1ac0bd08edf90db19",
+  "queue_minutes": 30
 }
