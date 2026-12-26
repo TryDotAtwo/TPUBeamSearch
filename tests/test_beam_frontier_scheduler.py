@@ -479,6 +479,18 @@ def test_owned_consumer_window_aliases_only_banks_and_histograms(tmp_path):
     reference = jax.block_until_ready(reference_call(state, *reference_arguments))
     assert not any(value.is_deleted() for value in jax.tree.leaves(state))
 
+    # Exactly the same state and terminal decision, no job planes in the
+    # production loop carry or output. Only the private buffers are donated.
+    _, lean = _make_consumer_block(consumer, mesh, 2, capture_jobs=False)
+    scratch, lean_controls = _split_owned_stream_buffers(state)
+    scratch = jax.tree.map(lambda x: x.copy(), scratch)
+    lean_result = jax.block_until_ready(lean(scratch, lean_controls, *arguments))
+    assert lean_result[1] == ()
+    for expected, observed in zip(jax.tree.leaves((reference[0], (), reference[2])),
+                                  jax.tree.leaves(lean_result), strict=True):
+        np.testing.assert_array_equal(observed, expected)
+    assert all(value.is_deleted() for value in scratch.values())
+
     buffers, controls = _split_owned_stream_buffers(state)
     all_arguments = (buffers, controls, *arguments)
     payload = {

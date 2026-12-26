@@ -54,6 +54,7 @@ class _ConsumerBlock(NamedTuple):
     produce_window: object | None
     owned_call: object | None = None
     tune_gather: object | None = None
+    owned_without_jobs: object | None = None
 
 
 class ShardedFrontierCalls(NamedTuple):
@@ -153,7 +154,7 @@ def _split_owned_stream_buffers(state):
     return buffers, state._replace(streams=streams._replace(**dict.fromkeys(buffers)))
 
 
-def _make_consumer_block(consumer, mesh, width):
+def _make_consumer_block(consumer, mesh, width, *, capture_jobs=True):
     rank_stacked = NamedSharding(mesh, P(None, 'core'))
     replicated = NamedSharding(mesh, P())
 
@@ -183,10 +184,12 @@ def _make_consumer_block(consumer, mesh, width):
                 lambda *values: lax.with_sharding_constraint(
                     jnp.stack(values), rank_stacked), *rings)
             example_ring = rings[0]
-        _, job_spec = jax.eval_shape(
-            consumer, state, example_ring, depth, beam, force, neutral)
-        jobs = lax.with_sharding_constraint(
-            jnp.zeros((width, *job_spec.shape), job_spec.dtype), rank_stacked)
+        jobs = ()
+        if capture_jobs:
+            _, job_spec = jax.eval_shape(
+                consumer, state, example_ring, depth, beam, force, neutral)
+            jobs = lax.with_sharding_constraint(
+                jnp.zeros((width, *job_spec.shape), job_spec.dtype), rank_stacked)
 
         def condition(carry):
             index, _, _, stopped = carry
@@ -197,7 +200,8 @@ def _make_consumer_block(consumer, mesh, width):
             ring = jax.tree.map(lambda values: lax.dynamic_index_in_dim(
                 values, index, axis=0, keepdims=False), stacked)
             state, job = consumer(state, ring, depth, beam, force, neutral)
-            jobs = lax.dynamic_update_index_in_dim(jobs, job, index, axis=0)
+            if capture_jobs:
+                jobs = lax.dynamic_update_index_in_dim(jobs, job, index, axis=0)
             return index + 1, state, jobs, terminal(state)
 
         completed, state, jobs, stopped = lax.while_loop(
@@ -205,7 +209,8 @@ def _make_consumer_block(consumer, mesh, width):
         # Keep the existing per-ring diagnostic tuple without launching
         # one device slice per ring from Python.
         status = jnp.stack((completed, stopped.astype(jnp.int32)))
-        return state, tuple(jobs[i] for i in range(width)), status
+        diagnostics = tuple(jobs[i] for i in range(width)) if capture_jobs else ()
+        return state, diagnostics, status
 
     def call_owned(buffers, state, *args):
         # Keep only the depth-private banks and histogram storage in the donated
@@ -216,8 +221,9 @@ def _make_consumer_block(consumer, mesh, width):
 
     from .beam_owned_aot import _optional_owned_consumer_aot
 
-    return call, _optional_owned_consumer_aot(
-        jax.jit(call_owned, donate_argnums=(0,)), mesh, width)
+    owned = jax.jit(call_owned, donate_argnums=(0,))
+    # Serialized consumers have the original diagnostic result ABI.
+    return call, (_optional_owned_consumer_aot(owned, mesh, width) if capture_jobs else owned)
 
 
 def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
@@ -618,8 +624,14 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
     consumer_block = None
     if rings_per_consume > 1:
         block_call, owned_block_call = _make_consumer_block(consumer, mesh, rings_per_consume)
+        # Construct a lazy JIT, no second compile. Existing serialized
+        # programs must continue to load with the wide result signature.
+        lean = None
+        if not hasattr(owned_block_call, 'aot_status'):
+            _, lean = _make_consumer_block(consumer, mesh, rings_per_consume, capture_jobs=False)
         consumer_block = _ConsumerBlock(
-            rings_per_consume, producer, consumer, block_call, produce_window, owned_block_call, tune_gather)
+            rings_per_consume, producer, consumer, block_call, produce_window,
+            owned_block_call, tune_gather, lean)
     return ShardedFrontierCalls(
         producer, consumer, ranks, capacity, parents_per_slot, slot_count,
         move_count, bucket_count, suffix_count,
@@ -641,8 +653,12 @@ def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
 
     consume = block.call
     if own_stream_buffers and block.owned_call is not None:
+        owned = block.owned_call
+        if not capture_jobs and getattr(block, 'owned_without_jobs', None) is not None:
+            owned = block.owned_without_jobs
+
         def consume(state, *args):
-            return block.owned_call(*_split_owned_stream_buffers(state), *args)
+            return owned(*_split_owned_stream_buffers(state), *args)
 
     def produce(rings, first, count):
         if block.produce_window is None:
