@@ -1,11 +1,12 @@
 {
-  "mode": "inspect",
+  "mode": "check",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "v6e4east",
-    "v5p8east"
-  ],
-  "run_id": 51994514809,
-  "source": "408a4abd4c1a6b2e7234fa550e694a885de6f2ab"
+  "targets": [],
+  "zones": [
+    "us-south1-ai1b",
+    "us-east5-a",
+    "us-west4-a",
+    "asia-northeast1-b"
+  ]
 }
