@@ -1,0 +1,129 @@
+"""Reduce one private XSpace. No compiler text, source paths, raw states or device IDs leave the VM."""
+from collections import defaultdict
+import json
+from mmap import ACCESS_READ, mmap
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from benchmarks import beam_candidate_xplane_summary as xp
+
+
+def plugin(root):
+    # Isolate XProf from the measured interpreter. Do this after timing.
+    target = root / "profile-tools"
+    subprocess.run([str(root / "tools/bin/uv"), "pip", "install",
+                    "--only-binary", ":all:", "--python", sys.executable,
+                    "--target", str(target), "xprof==2.24.4"],
+                   env=dict(os.environ, UV_CACHE_DIR=str(root / "uv-cache")),
+                   check=True, timeout=120)
+    sys.path.insert(0, str(target))
+    from xprof.convert import _pywrap_profiler_plugin
+    return _pywrap_profiler_plugin
+
+
+def timeline(path):
+    ranks = {}
+    with path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+        for field, plane in xp._fields(data, (0, len(data))):
+            if field != 1:
+                continue
+            device = next((xp._text(data, ext) for k, ext in xp._fields(data, plane) if k == 2), "")
+            match = xp._TPU.fullmatch(device)
+            if not match:
+                continue
+            rank = int(match[1])
+            if rank in ranks:
+                raise ValueError("ambiguous TPU plane")
+            lines, entries, stat_names = xp._plane_timelines(data, plane)
+            metadata = {i: xp._op_metadata(data, v, stat_names) for i, v in entries.items()}
+            names = {i: meta[0] for i, meta in metadata.items()}
+            if len(lines["XLA Modules"]) != 1 or not lines["XLA Ops"]:
+                raise ValueError("missing XLA timeline")
+            groups = defaultdict(list)
+            phases = defaultdict(list)
+            for _, name, start, end in xp._events(data, lines["XLA Modules"][0], names):
+                key = name.split("(", 1)[0]
+                if key in (*xp._PRODUCER, xp._CONSUMER):
+                    label = key
+                elif "paged" in key:
+                    label = "paged"
+                elif "final" in key:
+                    label = "final"
+                else:
+                    label = "other"
+                groups[label].append((start, end))
+            for line in lines["XLA Ops"]:
+                for key, name, start, end in xp._events(data, line, names):
+                    phase = metadata[key][1]
+                    if phase:
+                        phases[phase].append((start, end))
+
+            def summary(by_name):
+                return {k: dict(count=len(v), union_ms=xp._seconds(xp._union(v)) * 1000)
+                        for k, v in by_name.items()}
+
+            ranks[rank] = dict(modules=summary(groups), ops=summary(phases),
+                               module_union_ms=xp._seconds(xp._union(
+                                   [span for spans in groups.values() for span in spans])) * 1000)
+    return ranks
+
+
+def registers(tool, path):
+    if not tool.built_with_embedded():
+        return dict(status="unsupported_build")
+    raw = tool.analyze_llo(str(path))
+    if not raw.get("success") or not raw.get("modules"):
+        return dict(status="no_llo_data")
+    modules = raw["modules"]
+    # Only emit numeric compiler fields. Missing fields stay missing.
+    measures = defaultdict(list)
+    def walk(obj, prefix=""):
+        if not isinstance(obj, dict):
+            return
+        for key, value in obj.items():
+            if not re.fullmatch(r"[A-Za-z_]+", key) or key in ("source_map", "instructions"):
+                continue
+            name = prefix + key
+            if isinstance(value, dict):
+                walk(value, name + ".")
+            elif type(value) in (int, float) and re.search("spill|register|vreg|vmem|mxu|vpu|cycle|bundle|instruction", name, re.I):
+                measures[name].append(value)
+
+    for mod in modules:
+        walk(mod)
+    return dict(status="analyzed", modules=len(modules),
+                fields={k: dict(observations=len(v), maximum=max(v), total=sum(v))
+                        for k, v in measures.items()})
+
+
+def main(root):
+    target = root / "profile.json"
+    files = list((root / "trace").rglob("*.xplane.pb"))
+    if len(files) != 1:
+        target.write_text(json.dumps(dict(status="unexpected_xplane_count", files=len(files))))
+        return
+    path, = files
+    report = dict(status="observed", xplane_bytes=path.stat().st_size)
+    try:
+        report["ranks"] = timeline(path)
+    except Exception as exc:
+        report["timeline_error"] = type(exc).__name__
+    target.write_text(json.dumps(report, allow_nan=False))
+    try:
+        report["llo"] = registers(plugin(root), path)
+    except Exception as exc:
+        report["llo"] = dict(status="unavailable", reason=type(exc).__name__)
+    target.write_text(json.dumps(report, allow_nan=False))
+
+
+if __name__ == "__main__":
+    root = Path(sys.argv[1])
+    if sys.argv[2:] == ["--check"]:
+        print("XProf embedded:", plugin(root).built_with_embedded())
+    else:
+        main(root)

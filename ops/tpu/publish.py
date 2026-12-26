@@ -19,20 +19,31 @@ def publish():
     if archive:
         revision, run_id = request["source"], str(request["run_id"])
     arms = ("control",) if archive else ("control", "candidate")
+    portable = request.get("workload") == "portable"
+    suffix = ""
+    if portable:
+        target = os.environ["TPUBS_TARGET"]
+        if target not in request["targets"]:
+            raise ValueError("Wrong TPU target")
+        suffix, arms = "-" + target, ("search",)
     paths = [directory / f"{arm}.json" for arm in arms]
     for path in paths:
         doc = json.loads(path.read_bytes())
         if (doc["status"] != "passed" or doc["source"] != revision or doc["variant"] != path.stem
                 or (archive and doc.get("comparison") != "unpaired_control_candidate_incomplete")
-                or doc["run"] != "tpubs-gh-" + run_id + "-1"):
+                or doc["run"] != "tpubs-gh-" + run_id + "-1" + suffix):
             raise ValueError("Artifact and Actions run differ")
 
     prefix = "cube555/r8-github/" + run_id
+    if portable:
+        prefix = "cube555/portable/" + run_id + "/" + target
     api = HfApi(token=exchange())
     commit = api.upload_folder(
         repo_id=DATASET, repo_type="dataset", folder_path=directory, path_in_repo=prefix,
         allow_patterns=[p.name for p in paths],
-        commit_message=("Cube555 unpaired control at " if archive else "Cube555 paired eight-chip measurements at ") + revision[:12])
+        commit_message=("Cube555 installed search " + target + " at " if portable else
+                        "Cube555 unpaired control at " if archive else
+                        "Cube555 paired eight-chip measurements at ") + revision[:12])
     print(f"{HUB}/datasets/{DATASET}/tree/{commit.oid}/{prefix}", flush=True)
     for path in paths:
         url = f"{HUB}/datasets/{DATASET}/resolve/{commit.oid}/{prefix}/{path.name}"

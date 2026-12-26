@@ -51,7 +51,7 @@ def run(sha, bucket, launch):
     def step(name, cmd, seconds, **kw):
         receipt["stage"] = name
         with (root / (name + ".log")).open("wb") as out:
-            subprocess.run(cmd, check=True, cwd=repo, timeout=seconds,
+            subprocess.run(cmd, check=True, cwd=kw.pop("cwd", repo), timeout=seconds,
                            stdout=out, stderr=subprocess.STDOUT, **kw)
 
     try:
@@ -64,9 +64,57 @@ def run(sha, bucket, launch):
                         "--no-same-owner", "--strip-components=1"], 120)
         step("environment", ["bash", "ops/tpu/runtime.sh", str(root)], 420)
         command = [str(root / "venv/bin/python"), "-B", "ops/tpu/paired.py"]
+        request = json.loads((repo / "ops/tpu/request.json").read_text())
+        if request.get("workload") == "portable":
+            import mmap
+            uv = str(root / "tools/bin/uv")
+            python = str(root / "venv/bin/python")
+            step("wheel", [uv, "pip", "install", "--python", python, "--no-deps", "."],
+                 180, env=dict(os.environ, UV_CACHE_DIR=str(root / "uv-cache")))
+            receipt["prepare_seconds"] = time.monotonic() - started
+            output = root / "search.json"
+            spec = request["case"]
+            args = [str(root / "venv/bin/tpubeam"), "cube555",
+                    "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
+                    "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
+                    "--seed", str(spec["seed"]), "--cache-dir", str(work),
+                    "--timings", "--output", str(output)]
+            env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
+                       JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none")
+            env.pop("PYTHONPATH", None)
+            if spec.get("profile"):
+                for lib in (root / "venv/lib").glob("python*/site-packages/libtpu/libtpu.so"):
+                    with lib.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as image:
+                        if image.find(b"xla_xprof_register_llo_debug_info") != -1:
+                            env["LIBTPU_INIT_ARGS"] = (env.get("LIBTPU_INIT_ARGS", "") +
+                                                      " --xla_xprof_register_llo_debug_info=true").strip()
+                            receipt["llo_flag"] = True
+                args.extend(["--trace-dir", str(root / "trace"), "--trace-depth", str(spec["depth"])])
+            try:
+                step("installed", args, 2400, env=env, cwd=root)
+            finally:
+                if output.is_file():
+                    receipt["search"] = json.loads(output.read_text())
+                else:
+                    # Private diagnostics only. The publisher has no path to this log.
+                    with (root / "installed.log").open("rb") as log:
+                        log.seek(max(0, os.fstat(log.fileno()).st_size - 16384))
+                        receipt["diagnosis"] = log.read().decode(errors="replace")
+            if receipt["search"]["status"] != "complete":
+                raise RuntimeError("Portable search incomplete")
+            if spec.get("profile"):
+                try:
+                    step("profile", [python, "ops/tpu/xprof_report.py", str(root)], 240)
+                    receipt["profile"] = json.loads((root / "profile.json").read_text())
+                except Exception as exc:
+                    if (root / "profile.json").is_file():
+                        receipt["profile"] = json.loads((root / "profile.json").read_text())
+                    else:
+                        receipt["profile"] = {"status": "unavailable", "reason": type(exc).__name__}
+            receipt.update(ok=True, stage="complete")
+            return
         step("inputs", [*command, "prepare", str(work)], 240)
         receipt["prepare_seconds"] = time.monotonic() - started
-        request = json.loads((repo / "ops/tpu/request.json").read_text())
         if request.get("verify_root") is True:
             try:
                 step("root", [*command, "root", str(work)], 360,

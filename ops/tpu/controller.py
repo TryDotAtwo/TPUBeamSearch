@@ -11,7 +11,17 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 PROJECT = "tpubeamsearch"
-ZONE = "us-west4-a"
+# Provisioning identities only. Search geometry comes from JAX's actual
+# devices, graph and allocations inside the installed command.
+TARGETS = {
+    "default": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite"),
+    "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite"),
+    "v6e4": ("us-central1-b", "v6e-4", "v2-alpha-tpuv6e"),
+    "v6e4east": ("us-east5-a", "v6e-4", "v2-alpha-tpuv6e"),
+}
+TARGET = os.environ.get("TPUBS_TARGET", "default")
+ZONE, TYPE, RUNTIME = TARGETS[TARGET]
+SUFFIX = "" if TARGET == "default" else "-" + TARGET
 TPU = f"https://tpu.googleapis.com/v2/projects/{PROJECT}/locations/{ZONE}"
 VMS = ["gcloud", "alpha", "compute", "tpus", "queued-resources"]
 BASE = Path(__file__).resolve().parent
@@ -23,6 +33,7 @@ if not (re.fullmatch(r"[0-9a-f]{40}", SHA)
         and (re.fullmatch(r"[1-9][0-9]+", NUMBER) or sys.argv[1:] == ["render"] and not NUMBER)
         and re.fullmatch(r"tpubs-gh-[0-9]+-[0-9]+", NAME)):
     raise ValueError("Missing or invalid launch identity")
+NAME += SUFFIX
 BUCKET = "tpubs-r8-" + (NUMBER or "offline") + "-results"
 OUTBOX = f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o"
 MARKER = WORK / ("submitted-" + NAME)
@@ -126,7 +137,7 @@ def check():
         run = request.get("run_id")
         if type(run) is not int or run <= 0:
             raise ValueError("Expected a positive GitHub run ID")
-        name = f"tpubs-gh-{run}-1"
+        name = f"tpubs-gh-{run}-1{SUFFIX}"
         print(name, "queue", state("queuedResources", name) or "NOT_FOUND",
               "node", state("nodes", name) or "NOT_FOUND", flush=True)
         prefix = f"actions/{name}/"
@@ -169,13 +180,18 @@ def start():
     if (request.get("mode") != "search" or os.environ["GITHUB_RUN_ATTEMPT"] != "1"
             or request.get("previous_commit") != os.environ["BEFORE"]):
         raise ValueError("Not an explicit one-use search request")
+    if request.get("workload") == "portable":
+        if TARGET == "default" or TARGET not in request["targets"]:
+            raise ValueError("Portable request does not select this target")
+    elif TARGET != "default":
+        raise ValueError("A paired comparison requires the original target")
     if state("queuedResources") is not None or state("nodes") is not None:
         raise FileExistsError("A resource with this run identity already exists")
     render()
     with MARKER.open("x") as marker:
         marker.write(SHA)
     subprocess.run([*VMS, "create", NAME, *FLAGS, "--node-id=" + NAME,
-                    "--accelerator-type=v5litepod-8", "--runtime-version=v2-alpha-tpuv5-lite",
+                    "--accelerator-type=" + TYPE, "--runtime-version=" + RUNTIME,
                     "--service-account=gh-tpubs-worker@" + PROJECT + ".iam.gserviceaccount.com",
                     "--scopes=https://www.googleapis.com/auth/cloud-platform",
                     "--provisioning-model=flex-start", "--max-run-duration=1h",
@@ -204,7 +220,7 @@ def start():
                 reached_outbox = bool(fetch("started"))
                 if not reached_outbox and time.monotonic() - started > 5 * 60:
                     raise RuntimeError("TPU active but startup did not reach the private outbox")
-            if not control and time.monotonic() - started > 120:
+            if TARGET == "default" and not control and time.monotonic() - started > 120:
                 partial = fetch("control")
                 if partial is not None:
                     RESULT.write_text(json.dumps(partial))

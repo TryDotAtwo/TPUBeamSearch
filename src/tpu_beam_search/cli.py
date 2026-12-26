@@ -90,6 +90,8 @@ def _parser():
     common.add_argument("--cache-dir", type=Path, help="private persistent inputs and JAX cache")
     common.add_argument("--history-dir", type=Path, help="write accepted history to disk")
     common.add_argument("--timings", action="store_true", help="time each depth through history readiness")
+    common.add_argument("--trace-depth", type=int, help="trace this one attempted depth of the last task")
+    common.add_argument("--trace-dir", type=Path, help="private XProf output for --trace-depth")
     common.add_argument("--output", type=Path, help="also save the JSON result")
     common.add_argument("--plan", action="store_true", help="prepare on this target without searching")
     solve = sub.add_parser("solve", parents=[common], help="labelled permutation graph with Hamming Q")
@@ -159,22 +161,41 @@ def _run(args, events):
     if args.plan:
         result.update(status="prepared")
         return result
-    for name, start in tasks:
+    for index, (name, start) in enumerate(tasks):
         layers = []
+        target = args.trace_depth if index == len(tasks) - 1 else None
+        tracing = False
+
+        def start_trace():
+            nonlocal tracing
+            jax.profiler.start_trace(str(args.trace_dir))
+            tracing = True
         before = events.counters.copy()
         last = before
 
         def observe(row):
-            nonlocal last
+            nonlocal last, tracing
+            row["traced"] = tracing
+            if tracing:
+                tracing = False
+                jax.profiler.stop_trace()
             row["events"] = dict(events.counters - last)
             last = events.counters.copy()
             # Only emit scalar progress. Do not retain a JAX buffer.
             print(json.dumps(dict(task=name, layer=row)), file=sys.stderr, flush=True)
             layers.append(row)
+            if target == len(layers) + 1 and row["status"] == "published":
+                start_trace()
 
+        if target == 1:
+            start_trace()
         began = perf_counter()
-        outcome, solutions = session.search(
-            start, history_directory=args.history_dir, on_depth=observe if args.timings else None)
+        try:
+            outcome, solutions = session.search(
+                start, history_directory=args.history_dir, on_depth=observe if args.timings else None)
+        finally:
+            if tracing:
+                jax.profiler.stop_trace()
         outcome.published.history.wait_for_transfers()
         elapsed = perf_counter() - began
         paths = [[names[int(i)] for i in s.path.moves] for s in solutions]
@@ -199,6 +220,12 @@ def main():
     args = parser.parse_args()
     if args.beam <= 0 or args.max_steps < 0:
         parser.error("--beam must be positive and --max-steps nonnegative")
+    if bool(args.trace_dir) != (args.trace_depth is not None):
+        parser.error("use --trace-dir with --trace-depth")
+    if args.trace_dir:
+        if args.plan or not 1 <= args.trace_depth <= args.max_steps:
+            parser.error("--trace-depth must be within the search horizon")
+        args.timings = True
     if args.task == "cube555":
         if not args.row and args.scramble is None:
             parser.error("supply --row or --scramble")

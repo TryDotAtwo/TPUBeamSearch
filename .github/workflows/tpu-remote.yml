@@ -13,6 +13,8 @@ jobs:
     outputs:
       number: ${{ steps.settings.outputs.number }}
       mode: ${{ steps.settings.outputs.mode }}
+      targets: ${{ steps.settings.outputs.targets }}
+      workload: ${{ steps.settings.outputs.workload }}
     permissions:
       contents: read
     steps:
@@ -41,7 +43,16 @@ jobs:
           fi
           echo "number=$n" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "workload=$(jq -r '.workload // "pair"' ops/tpu/request.json)" >> "$GITHUB_OUTPUT"
+          work=$(jq -r '.workload // "pair"' ops/tpu/request.json)
+          [[ "$work" == portable || "$work" == pair ]]
+          targets='["default"]'
+          if [[ "$work" == portable && ( "$mode" == search || "$mode" == inspect ) ]]; then
+            targets=$(jq -ce '.targets | select(type == "array" and length > 0 and
+              (length == (unique | length)) and all(.[]; .=="v5e4" or .=="v6e4" or .=="v6e4east") and
+              ([.[] | select(startswith("v6e"))] | length <= 1))' ops/tpu/request.json)
+          fi
+          echo "workload=$work" >> "$GITHUB_OUTPUT"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
       - name: Compare archived full inputs on a hosted runner
         if: steps.settings.outputs.mode == 'compare'
         run: python3 -B ops/tpu/compare.py
@@ -66,16 +77,7 @@ jobs:
           python="$RUNNER_TEMP/runtime/venv/bin/python"
           if [[ $(jq -r .workload ops/tpu/request.json) == portable ]]; then
             if [[ $(jq -r .mode ops/tpu/request.json) == prepare ]]; then
-              "$python" - <<'PY'
-          import importlib.util, mmap
-          from pathlib import Path
-          lib = Path(importlib.util.find_spec('libtpu').origin).parent / 'libtpu.so'
-          if lib.is_file():
-              with lib.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-                  print("libtpu static LLO flag available", m.find(b'xla_xprof_register_llo_debug_info') != -1)
-          PY
-              "$RUNNER_TEMP/runtime/tools/bin/uv" pip install --python "$python" --target "$RUNNER_TEMP/xprof" --no-deps 'xprof>=2.24.0' && \
-                grep -nlrE 'get_llo_analysis|register_spills' "$RUNNER_TEMP/xprof/xprof" --include='*.py' | head -30 || echo "XProf optional probe unavailable"
+              "$python" ops/tpu/xprof_report.py "$RUNNER_TEMP/runtime" --check
             fi
             bash ops/tpu/check_cli.sh "$RUNNER_TEMP/runtime"
           else
@@ -102,12 +104,17 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    # Read-only status requests can run while the one paid job owns the TPU.
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.inputs.outputs.targets) }}
+    # Each request has an independent cleanup on success or failure.
     concurrency:
-      group: ${{ needs.inputs.outputs.mode == 'search' && 'tpubeamsearch-remote-r8' || format('tpubeamsearch-read-{0}', github.run_id) }}
+      group: ${{ needs.inputs.outputs.mode == 'search' && format('tpubeamsearch-remote-{0}', matrix.target) || format('tpubeamsearch-read-{0}-{1}', github.run_id, matrix.target) }}
       cancel-in-progress: false
     timeout-minutes: 85
     env:
+      TPUBS_TARGET: ${{ matrix.target }}
       CLOUDSDK_CORE_PROJECT: tpubeamsearch
       CLOUDSDK_CORE_DISABLE_PROMPTS: '1'
       NUMBER: ${{ needs.inputs.outputs.number }}
@@ -144,7 +151,7 @@ jobs:
         if: always() && steps.launch.outcome != 'skipped'
         timeout-minutes: 10
         run: python3 ops/tpu/controller.py cleanup
-      - name: Extract public measurements and verify both arms
+      - name: Extract public measurements from the requested search
         if: always() && steps.launch.outcome != 'skipped'
         id: metrics
         run: python3 ops/tpu/metrics.py
@@ -156,12 +163,18 @@ jobs:
         if: always() && (steps.archive.outcome == 'success' || steps.metrics.outcome == 'success' || steps.metrics.outputs.partial == 'true')
         uses: actions/upload-artifact@v4
         with:
-          name: cube555-pair
+          name: cube555-${{ matrix.target }}
           path: ${{ runner.temp }}/public/*.json
           if-no-files-found: error
   publish:
     needs: [inputs, cloud]
-    if: (needs.inputs.outputs.mode == 'search' || needs.inputs.outputs.mode == 'archive') && needs.cloud.result == 'success'
+    if: always() && (needs.inputs.outputs.mode == 'search' || needs.inputs.outputs.mode == 'archive') && (needs.cloud.result == 'success' || (needs.inputs.outputs.workload == 'portable' && needs.cloud.result == 'failure'))
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.inputs.outputs.targets) }}
+    env:
+      TPUBS_TARGET: ${{ matrix.target }}
     permissions:
       contents: read
       id-token: write
@@ -173,7 +186,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: cube555-pair
+          name: cube555-${{ matrix.target }}
           path: ${{ runner.temp }}/public
       - name: Publish the filtered measurements and read them back at the Hub commit
         run: |

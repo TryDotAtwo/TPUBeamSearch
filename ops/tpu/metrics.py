@@ -347,11 +347,97 @@ def archive_control():
     print("candidate history word bytes", int(other.get("geometry", {}).get("history_transport_bytes_per_state", 0)))
 
 
+def portable_result(receipt, destination):
+    """Publish only aggregate measurements, names of replayed moves and numeric profiler summaries."""
+    from controller import TYPE, ZONE
+    if (receipt.get("launch"), receipt.get("sha")) != (NAME, SHA):
+        raise ValueError("Portable result identity mismatch")
+    requested = json.loads((BASE / "request.json").read_text())["case"]
+    if not receipt.get("ok"):
+        print("Stopped at", receipt.get("stage"), receipt.get("error"), receipt.get("exit"))
+        # Logs and tracebacks remain in the private bucket. Only show source
+        # locations, compiler error categories and the shape of the last depth.
+        lines = receipt.get("diagnosis", "").splitlines()
+        for line in lines:
+            frame = re.search(r'/([a-zA-Z0-9_]+\.py)", line (\d+), in ([a-zA-Z0-9_<>]+)', line)
+            if frame:
+                print("Frame", *frame.groups())
+            if re.search(r'(?:Error|Exception): ', line):
+                kind = line.split(":", 1)[0].rsplit(".", 1)[-1]
+                if re.fullmatch(r'[A-Za-z]+(?:Error|Exception)', kind):
+                    print("Failure class", kind)
+            if line.startswith('{"task":'):
+                data = json.loads(line).get("layer", {})
+                if data:
+                    print("Observed attempt", data["depth"], data["status"], data["counts"])
+        for flag in ("RESOURCE_EXHAUSTED", "E0100", "out of memory", "VMEM", "BlockSpec",
+                     "verification failed", "layout", "libtpu", "Backend.max_conn", "timeout"):
+            if flag in receipt.get("diagnosis", ""):
+                print("Diagnostic", flag)
+        if "search" in receipt:
+            for case in receipt["search"]["searches"]:
+                print("Last status", case["status"], case["depth"], case["counts"])
+        raise RuntimeError("Installed entry did not complete")
+    raw = receipt["search"]
+    geometry = raw["geometry"]
+    k = requested["beam"]
+    ranks = int(TYPE.rsplit("-", 1)[1])
+    if (raw["status"] != "complete" or raw["requested_beam"] != k or
+            raw["max_steps"] != requested["depth"] or geometry["beam_width"] != k or
+            geometry["rank_count"] != ranks or len(raw["devices"]) != ranks or
+            any(d["platform"] != "tpu" for d in raw["devices"])):
+        raise ValueError("Requested TPU or problem size differs from installed execution")
+    row, sample = raw["searches"]
+    if (row["task"] != f"row-{requested['row']}" or not row["replayed"] or
+            len(row["paths"]) != row["replayed"] or row["status"] != "stop"):
+        raise ValueError("No replayed solution from the requested competition row")
+    print("Verified search", TYPE, row["task"], row["paths"], "cold s", row["seconds"])
+    print("Geometry", json.dumps(geometry), "peer wave", raw["peer_wave"])
+    print("Graph", json.dumps(raw["graph"]))
+    if sample["task"] != f"scramble-{requested['scramble']}-seed-{requested['seed']}":
+        raise ValueError("Unexpected saturation input")
+    steps = []
+    previous = [1] + [0] * (ranks - 1)
+    for layer in sample["layers"]:
+        if layer["input_counts"] != previous:
+            raise ValueError("Discontinuous publication")
+        previous = layer["counts"]
+        if len(previous) != ranks or sum(previous) > k or max(previous) - min(previous) > 1:
+            raise ValueError("Invalid balance")
+        print("Layer", layer["depth"], sum(layer["input_counts"]), sum(previous),
+              "ms", layer["seconds"]*1000, "events", layer["events"], "trace", layer["traced"])
+        if (sum(layer["input_counts"]) == sum(previous) == k and layer["status"] == "published"
+                and not layer["traced"] and not layer["events"].get("backend_events")):
+            steps.append(layer)
+    if not steps:
+        raise ValueError("No ready full untraced layer without a backend compilation or load")
+    out = select(raw, "requested_beam max_steps versions checkpoint scorer geometry devices "
+                      "graph peer_wave setup_seconds prepare_events seconds")
+    out.update(status="passed", variant="search", run=NAME, source=SHA, accelerator=TYPE,
+               zone=ZONE, warm_full_layer_sample_depths=[v["depth"] for v in steps],
+               warm_full_layer_median_seconds=median(v["seconds"] for v in steps),
+               environment_seconds=receipt["prepare_seconds"], llo_flag=receipt.get("llo_flag", False))
+    out["searches"] = [select(case, "task status counts depth seconds layers paths replayed events")
+                       for case in (row, sample)]
+    profile = receipt.get("profile", {})
+    out["profile"] = select(profile, "status xplane_bytes ranks llo reason timeline_error")
+    if profile:
+        print("Profile", profile.get("status"), profile.get("llo"), profile.get("timeline_error"))
+        for rank, summary in profile.get("ranks", {}).items():
+            print("Device", rank, json.dumps(summary))
+    peaks = [d["allocator"].get("peak_bytes_in_use") for d in out["devices"]]
+    print("Portable ready median seconds", out["warm_full_layer_median_seconds"],
+          "depths", out["warm_full_layer_sample_depths"], "allocator peaks", peaks)
+    write_metrics(out, destination)
+
+
 def main():
     if not RESULT.exists():
         raise RuntimeError("No measurement received from Google")
     destination = WORK / "public"
     destination.mkdir()
+    if json.loads((BASE / "request.json").read_text()).get("workload") == "portable":
+        return portable_result(json.loads(RESULT.read_text()), destination)
     arms = public_metrics(json.loads(RESULT.read_text()), destination)
     for name, arm in arms.items():
         write_metrics(arm, destination)
