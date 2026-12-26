@@ -68,13 +68,18 @@ TPUBS_PY
     subprocess.run(["bash", "-n", str(STARTUP)], check=True)
 
 
-def get(url, *, optional=False):
+def get(url, *, optional=False, permissions=None):
     # gcloud refreshes the short-lived identity when a run exceeds its lifetime.
     for delay in (0, 2, 6, 12):
         time.sleep(delay)
         token = subprocess.check_output(
             ["gcloud", "auth", "print-access-token"], text=True, timeout=50).strip()
         req = Request(url, headers={"Authorization": "Bearer " + token})
+        if permissions is not None:
+            if url != f"https://cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}:testIamPermissions":
+                raise ValueError("Expected project permission inquiry")
+            req.add_header("Content-Type", "application/json")
+            req.data = json.dumps({"permissions": permissions}).encode()
         try:
             with urlopen(req, timeout=25) as r:
                 return json.load(r)
@@ -146,6 +151,30 @@ def capacity_inventory(zones):
         print("Optional quota inventory unavailable", exc)
 
 
+def compute_inventory(zones):
+    """Check the independent Compute Engine pool without creating a VM."""
+    permissions = ["compute." + name for name in (
+        "instances.create", "instances.get", "instances.delete", "instances.setMetadata",
+        "instances.setServiceAccount", "disks.create", "disks.get", "disks.delete",
+        "subnetworks.use", "subnetworks.useExternalIp", "zoneOperations.get")]
+    check_url = f"https://cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}:testIamPermissions"
+    allowed = get(check_url, permissions=permissions).get("permissions", [])
+    print("GCE missing project permissions", sorted(set(permissions) - set(allowed)), flush=True)
+    api = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}"
+    regions = set()
+    for zone in zones:
+        if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-(?:ai[0-9]+)?[a-z]", zone):
+            raise ValueError("Expected a compute zone")
+        regions.add(zone.rsplit("-", 1)[0])
+        types = get(f"{api}/zones/{zone}/machineTypes?filter=name%20eq%20ct.*&fields=items(name)")
+        print("GCE types", zone, sorted(item["name"] for item in types.get("items", [])
+                                        if item["name"].startswith(("ct5p-", "ct6e-"))), flush=True)
+    for region in sorted(regions):
+        quotas = get(f"{api}/regions/{region}?fields=quotas").get("quotas", [])
+        print("GCE regional TPU quotas", region, [
+            (q["metric"], q["limit"], q["usage"]) for q in quotas if "TPU" in q["metric"]], flush=True)
+
+
 def creation_status(operation):
     """Read only this project's regional TPU operation. Never emit metadata."""
     if not isinstance(operation, str) or not re.fullmatch(r"operation-[a-zA-Z0-9-]+", operation):
@@ -207,6 +236,8 @@ def check():
                 print("audit_root=true", file=stream)
         return
 
+    if request.get("mode") == "check" and request.get("compute_zones"):
+        compute_inventory(request["compute_zones"])
     if request.get("mode") == "check" and request.get("zones"):
         capacity_inventory(request["zones"])
     # Objects.list is covered by storage.objectViewer. Bucket admin is unnecessary.
