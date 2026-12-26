@@ -8,6 +8,7 @@ from jax.experimental import pallas as pl
 
 from .beam_histogram_snapshot import (
     compact_periodic_threshold,
+    distributed_bank_union_threshold,
     conservative_score_prefix_histogram,
     histogram_version_width,
     pallas_conservative_union_histogram,
@@ -494,6 +495,8 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
                         and not pin_write_buffer and not explicit_hbm_output
                         and canonical_bank_tail and compact_histograms)
     drain_dirty, drain_clean = _pressure_drains(bounded_pressure)
+    use_score_cdf = (not explicit_hbm_output
+                     and os.environ.get('TPUBS_EXPERIMENTAL_PRESSURE_CDF') == '1')
     width = ((bins+127)//128)*128
     agree = make_s5_request_call(mesh,interpret=interpret)
     histogram_exchange = make_s5_histogram_call(
@@ -626,21 +629,32 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
             common_dirty_error = agree(dirty_error)
 
             def exact_update(_):
-                local_hist,exact_error = pallas_exact_bank_union_histogram(
-                    dirty_state.a,dirty_state.b,dirty_state.controls,
-                    bins=bins,interpret=interpret,strict_sorted=True)
-                common_exact_error = agree(exact_error)
-
-                def publish(_):
-                    prior = _capture_threshold_prior(
+                if use_score_cdf:
+                    previous = _capture_threshold_prior(
                         dirty_state.threshold_a,dirty_state.threshold_b,
                         dirty_state.threshold_active,interpret=interpret)
-                    if explicit_hbm_output:
-                        candidate = pallas_periodic_threshold(
-                            histogram_exchange(local_hist),beam,prior,bins=bins,interpret=interpret)
+                    score_cutoff, common_exact_error = distributed_bank_union_threshold(
+                        dirty_state.a, dirty_state.b, dirty_state.controls, beam, previous,
+                        bins=bins, ranks=ranks, agree=agree, interpret=interpret)
+                else:
+                    local_hist,exact_error = pallas_exact_bank_union_histogram(
+                        dirty_state.a,dirty_state.b,dirty_state.controls,
+                        bins=bins,interpret=interpret,strict_sorted=True)
+                    common_exact_error = agree(exact_error)
+
+                def publish(_):
+                    if use_score_cdf:
+                        candidate = score_cutoff
                     else:
-                        candidate = distributed_exact_threshold(
-                            local_hist,beam,prior,bins=bins,ranks=ranks)
+                        prior = _capture_threshold_prior(
+                            dirty_state.threshold_a,dirty_state.threshold_b,
+                            dirty_state.threshold_active,interpret=interpret)
+                        if explicit_hbm_output:
+                            candidate = pallas_periodic_threshold(
+                                histogram_exchange(local_hist),beam,prior,bins=bins,interpret=interpret)
+                        else:
+                            candidate = distributed_exact_threshold(
+                                local_hist,beam,prior,bins=bins,ranks=ranks)
                     a,b,active = pallas_publish_periodic_threshold(
                         dirty_state.threshold_a,dirty_state.threshold_b,
                         dirty_state.threshold_active,candidate,interpret=interpret)

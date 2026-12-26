@@ -91,6 +91,37 @@ def distributed_exact_threshold(histogram, beam, prior, *, bins, ranks):
     return _periodic_threshold_result(candidate.astype(jnp.uint32), candidate != missing, prior)
 
 
+def distributed_exact_score_threshold(indices, beam, prior, *, bins, ranks):
+    """Find the exact integer cutoff from one valid score per Hash128 winner.
+
+    Missing entries carry a value >= bins. For 0 <= p <= bins, the number
+    of entries < p equals the histogram prefix through p - 1. For positive
+    K the largest p whose prefix is still short is the Kth score, or bins
+    for insufficient winners. A zero beam retains the dense scan's bin 0.
+    """
+    if (type(bins) is not int or not 0 < bins < 1 << 31
+            or not 1 <= ranks <= 128 or indices.dtype != jnp.int32
+            or ranks * indices.size >= 1 << 31
+            or beam.shape != (2, 128) or prior.shape != beam.shape
+            or beam.dtype != jnp.uint32 or prior.dtype != jnp.uint32):
+        raise ValueError('invalid distributed score prefix geometry')
+
+    bits = bins.bit_length()
+
+    def refine(step, lower):
+        stride = jnp.int32(1) << jnp.int32(bits - 1 - step)
+        probe = lower + stride
+        count = jnp.sum(indices < probe, dtype=jnp.int32)
+        if ranks > 1:
+            count = lax.psum(count, 'core')
+        short = (beam[1, 0] != 0) | (count.astype(jnp.uint32) < beam[0, 0])
+        return jnp.where((probe <= bins) & short, probe, lower)
+
+    with jax.named_scope('request2_exact_score_cdf'):
+        key = lax.fori_loop(0, bits, refine, jnp.int32(0))
+    return _periodic_threshold_result(key.astype(jnp.uint32), key < bins, prior)
+
+
 def pallas_periodic_threshold(histogram,beam,prior,*,bins,interpret=False):
     """Return the first score whose exact prefix reaches ``beam``.
 

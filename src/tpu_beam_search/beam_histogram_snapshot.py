@@ -11,7 +11,9 @@ from .beam_s4_histogram import score_histogram_width
 from .beam_stream3_capacity import (
     MAX_BANK_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
 )
-from .beam_threshold import _periodic_threshold_result
+from .beam_threshold import (
+    _periodic_threshold_result, distributed_exact_score_threshold, distributed_exact_threshold,
+)
 
 
 def histogram_version_width(physical_rows):
@@ -238,6 +240,25 @@ def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False,
     arbitrary prefix order. ``strict_sorted`` checks strict Hash128 order in
     each count-selected span and fails closed instead of compiling that repair.
     """
+    return _exact_bank_union(a, b, controls, bins=bins, interpret=interpret,
+                             strict_sorted=strict_sorted, selection=None)
+
+
+def distributed_bank_union_threshold(a, b, controls, beam, prior, *, bins, ranks, agree,
+                                     interpret=False):
+    """Request 2, with a mesh-wide choice of staging or full histogram.
+
+    Return a candidate and the common error before publication. Every rank
+    completes the same merge validation and the same collective sequence.
+    """
+    if (a.ndim != 3 or not 1 <= ranks <= 128
+            or 2 * ranks * a.shape[0] * a.shape[2] > SIGNED_HISTOGRAM_LIMIT):
+        raise ValueError('distributed A/B count exceeds signed histogram limit')
+    return _exact_bank_union(a, b, controls, bins=bins, interpret=interpret,
+                             strict_sorted=True, selection=(beam, prior, ranks, agree))
+
+
+def _exact_bank_union(a, b, controls, *, bins, interpret, strict_sorted, selection):
     if (a.ndim != 3 or not 1 <= a.shape[0] <= MAX_LOGICAL_SHARDS
             or a.shape[1] != 8 or b.shape != a.shape
             or a.shape[2] < 128 or a.shape[2] > MAX_BANK_CAPACITY
@@ -301,10 +322,11 @@ def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False,
         return result
 
     span = _rank_union_span(shards, capacity, width)
-    if strict_sorted and span and os.environ.get('TPUBS_EXPERIMENTAL_R8_UNION') == '1':
-        # Only the local histogram changes. Shards still certify and merge
-        # their own Hash128 runs, then contribute their winning scores to
-        # one rank-wide scatter. Each staging row holds indices, not bins.
+    stage_scores = (strict_sorted and span > 0
+                    and os.environ.get('TPUBS_EXPERIMENTAL_R8_UNION', '1') == '1')
+    if stage_scores:
+        # Each shard validates both complete sorted prefixes before
+        # contributing one score per winning hash. Each row holds indices.
         counts = controls[:, :2, 0]
         fits = jnp.all(counts <= span) & jnp.all(counts[:, 0] + counts[:, 1] <= span)
         omitted = jnp.int32(width)
@@ -331,16 +353,47 @@ def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False,
                     assume_sorted=True, on_unsorted=lambda: (jnp.bool_(True), empty)),
                 lambda: (fatal, empty))
 
-        def rank_histogram():
+        def rank_scores():
             with jax.named_scope('request2_r8_union_scores'):
-                failed, indices = lax.scan(collect, jnp.bool_(False), (a, b, controls))
+                return lax.scan(collect, jnp.bool_(False), (a, b, controls))
+
+        def rank_histogram():
+            failed, indices = rank_scores()
             with jax.named_scope('request2_r8_union_histogram'):
                 return _scatter_union_scores(indices, width), failed
 
-        local, fatal = lax.cond(fits, rank_histogram, per_shard)
-    else:
-        local, fatal = per_shard()
-    low_high = jnp.stack((local,jnp.zeros((width,),jnp.uint32)))
-    low_high = jnp.where(fatal,jnp.zeros_like(low_high),low_high)
-    status = jnp.zeros((1,128),jnp.uint32).at[0,0].set(fatal.astype(jnp.uint32))
-    return low_high,status
+    def checked_histogram(local, fatal):
+        low_high = jnp.stack((local, jnp.zeros((width,), jnp.uint32)))
+        low_high = jnp.where(fatal, jnp.zeros_like(low_high), low_high)
+        status = jnp.zeros((1, 128), jnp.uint32).at[0, 0].set(fatal.astype(jnp.uint32))
+        return low_high, status
+
+    if selection is None:
+        result = lax.cond(fits, rank_histogram, per_shard) if stage_scores else per_shard()
+        return checked_histogram(*result)
+
+    beam, prior, ranks, agree = selection
+
+    def decide(data, status, select_key):
+        error = agree(status)
+        key = lax.cond(error[0, 0] == 0,
+                       lambda: select_key(data, beam, prior, bins=bins, ranks=ranks),
+                       lambda: prior)
+        return key, error
+
+    def dense():
+        histogram, status = checked_histogram(*per_shard())
+        return decide(histogram, status, distributed_exact_threshold)
+
+    if not stage_scores:
+        return dense()
+
+    def indexed():
+        failed, scores = rank_scores()
+        status = jnp.zeros((1, 128), jnp.uint32).at[0, 0].set(failed.astype(jnp.uint32))
+        return decide(scores, status, distributed_exact_score_threshold)
+
+    # One skewed shard on a single peer must switch the whole mesh. This
+    # vote precedes any choice between scalar reductions and reduce-scatter.
+    all_fit = fits if ranks == 1 else lax.pmin(fits.astype(jnp.int32), 'core') != 0
+    return lax.cond(all_fit, indexed, dense)

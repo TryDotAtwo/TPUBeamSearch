@@ -410,7 +410,7 @@ def test_conservative_histogram_full_width_jaxpr_has_no_empty_vector_slices():
 def test_rank_union_stages_only_complete_prefixes_and_rejects_unsorted(monkeypatch):
     from tpu_beam_search import beam_histogram_snapshot as h
 
-    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_UNION', '1')
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_UNION', raising=False)
     seen = []
     scatter = h._scatter_union_scores
 
@@ -448,3 +448,78 @@ def test_rank_union_stages_only_complete_prefixes_and_rejects_unsorted(monkeypat
     a[1, 0, :2] = [257, 256]
     hist, err = run(a, b, c)
     assert int(err[0, 0]) == 1 and not np.asarray(hist).any()
+
+
+def test_distributed_pressure_cutoff_uses_winners_and_mesh_wide_fallback(monkeypatch):
+    from jax.sharding import Mesh, PartitionSpec as P
+    from tpu_beam_search import beam_histogram_snapshot as h
+
+    devices = jax.devices('cpu')[:4]
+    if len(devices) < 4:
+        pytest.skip('requires four CPU devices for pressure collectives')
+    mesh = Mesh(np.asarray(devices), ('core',))
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_UNION', raising=False)
+    direct = h.distributed_exact_score_threshold
+    observed = []
+
+    def observe(indices, beam, prior, **kwargs):
+        jax.debug.callback(lambda n: observed.append(int(n)), indices.size)
+        return direct(indices, beam, prior, **kwargs)
+
+    monkeypatch.setattr(h, 'distributed_exact_score_threshold', observe)
+
+    @jax.jit
+    @jax.shard_map(mesh=mesh, in_specs=(P('core'), P('core'), P('core'), P(), P()),
+                   out_specs=(P('core'), P('core')), check_vma=False)
+    def run(a, b, controls, beam, prior):
+        selected, error = h.distributed_bank_union_threshold(
+            a[0], b[0], controls[0], beam, prior, bins=513, ranks=4, interpret=True,
+            agree=lambda flag: jax.lax.pmax(flag, 'core'))
+        return selected[None], error[None]
+
+    a = np.zeros((4, 2, 8, 256), np.uint32)
+    b = np.zeros_like(a)
+    controls = np.zeros((4, 2, 8, 128), np.uint32)
+    # A and B meet at hash 127. Its better score replaces 257 with 1.
+    # A second rank contributes a zero. Another has only an out-of-domain
+    # score, and the last rank is empty. All four must participate.
+    a[0, 0, 0, :128] = np.arange(128)
+    a[0, 0, 6, :128] = 257
+    b[0, 0, 0, :129] = np.arange(127, 256)
+    b[0, 0, 6, :129] = 512
+    b[0, 0, 6, 0] = 1
+    controls[0, 0, :2, 0] = [128, 128]
+    a[1, 1, 0, 0] = 290
+    b[2, 0, 0, 0], b[2, 0, 6, 0] = 310, 513
+    controls[1, 1, 0, 0] = controls[2, 0, 1, 0] = 1
+    beam = np.zeros((2, 128), np.uint32)
+    prior = np.zeros_like(beam)
+
+    def check(k, want, *, indexed=True, failed=False):
+        beam[:, 0] = (k & 0xffffffff, k >> 32)
+        observed.clear()
+        out, status = run(a, b, controls, beam, prior)
+        expected = np.zeros_like(beam)
+        expected[:, 0] = want
+        np.testing.assert_array_equal(out, np.broadcast_to(expected, (4, 2, 128)))
+        np.testing.assert_array_equal(status[:, 0, 0], [int(failed)] * 4)
+        jax.effects_barrier()
+        assert bool(observed) == indexed
+
+    # Sorted scores are 0, 1, then 127 x 257 and 127 x 512.
+    for k, value in ((0, 0), (1, 0), (2, 1), (129, 257), (130, 512), (256, 512)):
+        check(k, (value, 1))
+    check(257, (0xffffffff, 0))
+    check(1 << 32, (0xffffffff, 0))
+    prior[:, 0] = (17, 1)
+    check(130, (17, 1))
+    check(257, (17, 1))
+
+    # A single extra row on one rank must choose the dense path everywhere.
+    controls[0, 0, 1, 0] = 129
+    prior[:, 0] = (0, 0)
+    check(257, (512, 1), indexed=False)
+    controls[0, 0, 1, 0] = 128
+    a[0, 0, 0, 1] = 0
+    prior[:, 0] = (17, 1)
+    check(1, (17, 1), indexed=False, failed=True)

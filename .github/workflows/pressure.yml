@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/pressure.yml'
       - 'src/tpu_beam_search/beam_ab_union.py'
+      - 'src/tpu_beam_search/beam_threshold.py'
       - 'src/tpu_beam_search/beam_stream3_preflight.py'
       - 'tests/test_beam_r8_pressure_drain.py'
       - 'src/tpu_beam_search/beam_histogram_snapshot.py'
@@ -16,7 +17,7 @@ jobs:
     timeout-minutes: 15
     env:
       JAX_PLATFORMS: cpu
-      XLA_FLAGS: --xla_force_host_platform_device_count=1
+      XLA_FLAGS: --xla_force_host_platform_device_count=4
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,4 +30,5 @@ jobs:
           python -m pytest -q -rs
           tests/test_beam_r8_pressure_drain.py::test_request2_bounded_siblings_match_general_drain_and_reject_invalid_controls
           tests/test_beam_histogram_snapshot.py::test_rank_union_stages_only_complete_prefixes_and_rejects_unsorted
+          tests/test_beam_histogram_snapshot.py::test_distributed_pressure_cutoff_uses_winners_and_mesh_wide_fallback
           tests/test_beam_histogram_snapshot.py::test_exact_pressure_histogram_counts_duplicate_across_merge_tiles_once
