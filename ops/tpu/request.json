@@ -1,10 +1,23 @@
 {
-  "mode": "inspect",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v5e4",
-    "v5e8"
+    "v6e1asia"
   ],
-  "run_id": 52009985275
+  "case": {
+    "beam": 1048576,
+    "depth": 111,
+    "row": 40,
+    "scramble": 20,
+    "seed": 20261122,
+    "profile": false,
+    "measure_full_layer": true,
+    "budget_seconds": 41400,
+    "verify_frontier": true,
+    "estimate_capacity": true,
+    "cache_replay": true
+  },
+  "previous_commit": "7870a5a61d22a34803084173a642b8c48dae5aa2",
+  "queue_minutes": 30
 }
