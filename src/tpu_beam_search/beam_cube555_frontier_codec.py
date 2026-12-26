@@ -277,16 +277,23 @@ def _apply_packed_moves_xla(words, moves, plan):
     return (words & keep) | (prefixes - starts)
 
 
-def _apply_register_moves(words, moves, plan, *, interpret=False):
-    """Operate on 8 children at once, one source and prefix vector per child."""
+def _apply_register_moves(words, moves, plan, *, interpret=False, offsets=None):
+    """Apply packed moves to eight parents at once.
+
+    With offsets, read the original 128-lane lines from gather_paged_word_rows.
+    Gather changed and retained words independently from those same lines.
+    """
     import jax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
     n, size = words.shape
     groups = plan.operations.shape[1]
-    if n % 8 or size != _PACKED_WORDS or words.dtype != jnp.uint32 or groups > 128:
-        raise ValueError('expected 8-row tiles of 24 uint32 words and <=128 operations')
+    if (n % 8 or size != (128 if offsets is not None else _PACKED_WORDS)
+            or words.dtype != jnp.uint32 or groups > 128):
+        raise ValueError('invalid register move width or operation count')
+    if offsets is not None and (offsets.shape != (n,) or offsets.dtype != jnp.int32):
+        raise ValueError('expected an int32 offset per source line')
 
     def row_tile(x):
         return jnp.pad(x, ((0, 0), (0, 128 - x.shape[1])))
@@ -294,30 +301,52 @@ def _apply_register_moves(words, moves, plan, *, interpret=False):
     ops = jnp.take(plan.operations, moves, axis=0, mode='clip')
     ends = jnp.take(plan.word_ends, moves, axis=0, mode='clip')
     keep = jnp.take(plan.keep_masks, moves, axis=0, mode='clip')
-    inputs = tuple(map(row_tile, (words, ops[..., 0], ops[..., 1], ends, keep)))
-
-    def body(parent, op, mask, last, retained, output):
+    def update(parent, encoded, mask, last, retained, output, base=None):
         lane = jnp.arange(128, dtype=jnp.int32)[None, :]
-        encoded = op[...]
         src = (encoded & 31).astype(jnp.int32)
-        source = jnp.take_along_axis(parent[...], src, axis=1, mode='promise_in_bounds')
+        unchanged = parent
+        if base is not None:
+            src = (base + src) & 127
+            unchanged = jnp.take_along_axis(parent, (base + lane) & 127,
+                                            axis=1, mode='promise_in_bounds')
+        source = jnp.take_along_axis(parent, src, axis=1, mode='promise_in_bounds')
         shifted = (source << ((encoded >> 5) & 31)) >> ((encoded >> 10) & 31)
         # Each word occupies a contiguous range of operations. Recover its
         # sum modulo 2**32 from the two inclusive prefixes, including an
         # initial zero for unchanged words. Only the first groups lanes count.
-        prefix = shifted & mask[...]
+        prefix = shifted & mask
         for bit in range((groups - 1).bit_length()):
             stride = 1 << bit
             prior = pltpu.roll(prefix, stride, axis=1)
             prefix += jnp.where(lane >= stride, prior, jnp.uint32(0))
-        through = jnp.take_along_axis(prefix, last[...], axis=1, mode='promise_in_bounds')
+        through = jnp.take_along_axis(prefix, last, axis=1, mode='promise_in_bounds')
         before = jnp.where(lane > 0, pltpu.roll(through, 1, axis=1), jnp.uint32(0))
-        output[...] = (parent[...] & retained[...]) | (through - before)
+        output[...] = (unchanged & retained) | (through - before)
+
+    if offsets is None:
+        inputs = tuple(map(row_tile, (words, ops[..., 0], ops[..., 1], ends, keep)))
+
+        def body(parent, op, mask, last, retained, output):
+            update(parent[...], op[...], mask[...], last[...], retained[...], output)
+    else:
+        # A generated operation has three five-bit fields. Each inclusive
+        # word end is an index in at most 128 groups. The high seven bits
+        # below encode the physical offset even on lanes after word 23.
+        control = (row_tile(ops[..., 0]) | (row_tile(ends).astype(jnp.uint32) << 15)
+                   | (offsets.astype(jnp.uint32)[:, None] << 22))
+        inputs = words, control, row_tile(ops[..., 1]), row_tile(keep)
+
+        def body(parent, op, mask, retained, output):
+            encoded = op[...]
+            last = ((encoded >> 15) & 127).astype(jnp.int32)
+            base = (encoded >> 22).astype(jnp.int32)
+            update(parent[...], encoded, mask[...], last, retained[...], output, base)
 
     spec = pl.BlockSpec((8, 128), lambda block: (block, 0))
     call = pl.pallas_call(
         body, out_shape=jax.ShapeDtypeStruct((n, 128), jnp.uint32),
         in_specs=(spec,) * len(inputs), out_specs=spec, grid=(n // 8,),
         compiler_params=pltpu.CompilerParams(dimension_semantics=('parallel',)),
-        name='packed_cube555_register_moves', interpret=interpret)
-    return call(*inputs)[:, :size]
+        name='packed_cube555_register_moves' if offsets is None else 'packed_cube555_line_moves',
+        interpret=interpret)
+    return call(*inputs)[:, :_PACKED_WORDS]

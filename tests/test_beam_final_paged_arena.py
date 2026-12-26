@@ -192,7 +192,10 @@ def test_retirement_blocks_preserve_cross_block_parents_and_unwritten_pages():
     # Page 5 supplies children on both sides of a block boundary.
     n = 837
     parents = np.full(capacity, -1, np.int32)
-    parents[:n] = np.repeat(np.arange(8) * 128 + 127, [0, 5, 85, 110, 0, 382, 126, 129])
+    # Exercise every word offset including the two that wrap into the
+    # following line. Retain repeated reads across the block boundary.
+    parents[:n] = (np.repeat(np.arange(8) * 128, [0, 5, 85, 110, 0, 382, 126, 129])
+                   + (np.arange(n) + 127) % 128)
     action = rng.integers(30, size=capacity, dtype=np.int32)
     targets = rng.permutation(capacity).astype(np.int32)
 
@@ -207,8 +210,11 @@ def test_retirement_blocks_preserve_cross_block_parents_and_unwritten_pages():
     current = prepare(targets, True)
     assert not bool(current.error)
     result = run(old, current)
-    for got, wanted in zip(result, baseline, strict=True):
+    line_result = _materialize_slot_blocks(old, current, plan, block_rows=384,
+                                           line_moves=True, interpret=True)
+    for got, fused, wanted in zip(result, line_result, baseline, strict=True):
         np.testing.assert_array_equal(got, wanted)
+        np.testing.assert_array_equal(fused, wanted)
     labelled = raw[parents[:n, None], moves[action[:n]]]
     np.testing.assert_array_equal(gather_paged_frontier(result, targets[:n]),
                                   pack_cube555_frontier(labelled, codec))

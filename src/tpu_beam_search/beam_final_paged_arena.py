@@ -288,7 +288,8 @@ def _write_page(arena, page_ids, ordinal, words):
     return lax.dynamic_update_slice_in_dim(arena, row, page_ids[ordinal], axis=0)
 
 
-def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows=4096):
+def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows=4096,
+                             line_moves=False, interpret=False):
     """Read the parents of a bounded output block before retiring its pages.
 
     The validated inclusive child count through old page i is at most
@@ -297,7 +298,7 @@ def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows
     when that parent's children span multiple blocks.
     """
     from .beam_cube555_frontier_codec import _apply_register_moves, _apply_packed_moves_xla
-    from .beam_paged_word_gather import gather_paged_words
+    from .beam_paged_word_gather import gather_paged_word_rows, gather_paged_words
 
     pages, page_size = _shape(frontier)
     capacity = pages * page_size
@@ -319,10 +320,18 @@ def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows
             descriptors = jnp.where(position < live, descriptors, descriptors[0])
         else:
             descriptors = lax.dynamic_slice_in_dim(schedule.lane_moves, start, block_rows)
-        parents = gather_paged_words(arena, descriptors % capacity)
-        children = lax.platform_dependent(
-            parents, descriptors // capacity, packed_move_plan,
-            tpu=_apply_register_moves, default=_apply_packed_moves_xla)
+        slots, moves = descriptors % capacity, descriptors // capacity
+        if line_moves:
+            # A 24-word record can cross one 128-word boundary. The line
+            # loader already puts its wrapped prefix at lanes 0..15.
+            lines, offsets = gather_paged_word_rows(arena, slots)
+            children = _apply_register_moves(lines, moves, packed_move_plan,
+                                             offsets=offsets, interpret=interpret)
+        else:
+            parents = gather_paged_words(arena, slots)
+            children = lax.platform_dependent(
+                parents, moves, packed_move_plan,
+                tpu=_apply_register_moves, default=_apply_packed_moves_xla)
         children = jnp.where((start + lanes < live)[:, None], children, jnp.uint32(0))
 
         def write(index, arena):

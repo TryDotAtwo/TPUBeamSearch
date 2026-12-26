@@ -124,6 +124,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     # Freeze the switch at session creation. Both executables derive the
     # descriptor format from the very same storage and static move table.
     retire = os.environ.get('TPUBS_EXPERIMENTAL_R8_RETIRE')
+    line_moves = (os.environ.get('TPUBS_EXPERIMENTAL_LINE_MOVES') == '1'
+                  and (interpret or mesh.devices.flat[0].platform == 'tpu'))
 
     def block_rows(arena):
         if retire is not None and retire != '1':
@@ -272,7 +274,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             schedule = plan.schedule._replace(error=plan.schedule.error | ~enabled)
             rows = block_rows(value.arena)
             if rows:
-                return _materialize_slot_blocks(value, schedule, move_plan, block_rows=rows)
+                return _materialize_slot_blocks(value, schedule, move_plan, block_rows=rows,
+                                                 line_moves=line_moves, interpret=interpret)
             return materialize_paged_locals(value, schedule, generators, packed_move_plan=move_plan)
 
         # Bound staging independently of K. A second span is scratch for
@@ -443,4 +446,5 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     # Expose the same static decision used by stage and apply. This accepts
     # the rank-local abstract arena so observers never need to read HBM.
     apply_with_packed_moves.retirement_block_rows = block_rows
+    apply_with_packed_moves.line_moves = line_moves
     return stage_call, apply_with_packed_moves
