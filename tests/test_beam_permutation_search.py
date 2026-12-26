@@ -71,8 +71,12 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
     smaller = plan(1_000_000, shard_count=31, parents_per_slot=256)
     budget = smaller.estimated_device_peak_bytes_per_rank
     assert plan(1_000_000, hbm_budget_bytes=budget).estimated_device_peak_bytes_per_rank <= budget
-    # With S and P held constant, the new planner can recover memory by
-    # shortening the window. Pin W as well to test the original refusal.
+    # S=16 needs both banks and the carrier independently of W. Shrinking
+    # W cannot rescue a layout whose final routing alone exceeds the cap.
+    with pytest.raises(ValueError, match="final_route"):
+        plan(1_000_000, hbm_budget_bytes=budget, parents_per_slot=512, shard_count=16)
+    rows = (125_000 + 127) // 128 * 128
+    budget = rows * 100 + rows // 128 * 4 + 2 * 16 * 131072 * 32 + (1 << 20) * 44
     fixed = dict(hbm_budget_bytes=budget, parents_per_slot=512, shard_count=16)
     resized = plan(1_000_000, **fixed)
     _check_admission(resized, 30)
@@ -376,6 +380,18 @@ def test_window_admission_and_host_history_account_for_peak_lifetimes():
         plan_permutation_search_geometry(**options, hbm_budget_bytes=cap - 1, rings_per_consume=8)
     assert plan_permutation_search_geometry(
         **options, hbm_budget_bytes=cap - 1).rings_per_consume < 8
+    # One Q window can coexist with a previous candidate slot. The
+    # non-donating head retains labels, the hidden matrix and scores.
+    from tpu_beam_search.beam_score_layout import SplitQLayout
+    layout = SplitQLayout(12, 4, 256, 8, 2, 64, 64, 128, 128)
+    needed = banks + 256 * 16 + 8 * 128 * 10 * 4 + 128 * (12 + 2 * (256 + 8))
+    sized = plan_permutation_search_geometry(
+        **options, score_layout=layout, rings_per_consume=8, hbm_budget_bytes=needed)
+    assert dict(sized.device_memory_phases)["candidate_windows"] == needed
+    assert layout.report(sized)["readout_tiles"] == 2 * 2 * 2
+    with pytest.raises(ValueError, match="candidate_windows"):
+        plan_permutation_search_geometry(
+            **options, score_layout=layout, rings_per_consume=8, hbm_budget_bytes=needed-1)
     # K1 adds solution hash and suffix planes, retaining implicit ordinals.
     assert plan_permutation_search_geometry(
         **options, hbm_budget_bytes=cap, immediate=False).rings_per_consume < 8

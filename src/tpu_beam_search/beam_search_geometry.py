@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import gcd, isfinite
 from .beam_decision import matched_horizons
+from .beam_score_layout import SplitQLayout
 from .beam_hash import modulo_lane_work
 
 from .beam_cube555_frontier_codec import CUBE555_PACKED_BYTES
@@ -75,7 +76,7 @@ def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, r
     return frontier_bytes, frontier_bytes + publication_bytes + materialize_source_bytes
 
 
-def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate):
+def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate, score_layout=None):
     """Size the candidate planes across the producer/consumer boundary.
 
     Reserve both sets of slots in the ordinary pool. Batched Q emits
@@ -90,7 +91,16 @@ def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate):
         planes += 1  # explicit ordinal
     if not (batched and immediate):
         planes += 4 + 1  # solution hash and suffix
-    return 2 * width * pitch * planes * 4
+    slot_bytes = width * pitch * planes * 4
+    if score_layout is None:
+        return 2 * slot_bytes
+    # The producer can read the next labels while the consumer retains
+    # one window. The hidden result dies before assembling the next S2.
+    # The maximum keeps the two distinct lifetimes separate.
+    rows = width * parents
+    score = score_layout.interface_bytes(rows)
+    assembly = rows * (score_layout.state_len + actions * score_layout.element_bytes)
+    return max(slot_bytes + score, 2 * slot_bytes + assembly)
 
 
 def _device_array_phases(*, rank_count, move_count, state_width, frontier_capacity,
@@ -438,7 +448,7 @@ def plan_permutation_search_geometry(
         shard_count=None, rings_per_consume=None, final_chunk_width=None,
         hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False,
         geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None,
-        structure=None, window_scorer=True, immediate=True, score_bins=None):
+        structure=None, window_scorer=True, immediate=True, score_bins=None, score_layout=None):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -477,8 +487,14 @@ def plan_permutation_search_geometry(
     if shard_count is not None and (type(shard_count) is not int or not 1 <= shard_count <= MAX_LOGICAL_SHARDS):
         raise ValueError(f'shard_count must be in [1, {MAX_LOGICAL_SHARDS}]')
     logical_width = sum(map(len, structure.orbits)) if structure is not None else None
+    if score_layout is not None and (
+            not isinstance(score_layout, SplitQLayout) or not window_scorer
+            or score_layout.actions != move_count or score_layout.state_len > state_width
+            or logical_width not in (None, score_layout.state_len)):
+        raise ValueError("split Q layout does not match the parent scorer, state or actions")
+
     def payload(parents, window):
-        return _window_payload_bytes(parents, move_count, window,
+        return _window_payload_bytes(parents, move_count, window, score_layout=score_layout,
                                      window_scorer=window_scorer, immediate=immediate)
 
     def minimum_payload(parents):

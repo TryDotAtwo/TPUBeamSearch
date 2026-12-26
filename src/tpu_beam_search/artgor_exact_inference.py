@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import jax.numpy as jnp
 
+from .beam_score_layout import SplitQLayout
 from .sharding import make_sharded_inference
 from .stream1_architecture import (
     LayerNormStream1Weights,
@@ -94,6 +95,7 @@ class ArtgorExactInference:
 
     prefix: Callable
     head: Callable
+    score_layout: SplitQLayout | None = None
 
     def __call__(self, states, weights):
         """Score a global ``[parents, STATE_STORAGE_LEN]`` batch on the device mesh.
@@ -220,6 +222,10 @@ def prepare_artgor_exact_inference_from_weights(
         prefix=make_sharded_inference(
             prefix_local, mesh=mesh, weights_example=prepared
         ),
+        score_layout=SplitQLayout(
+            int(architecture.STATE_LEN), int(architecture.EMBED_DIM), int(architecture.HIDDEN2),
+            int(architecture.MOVE_COUNT), jnp.dtype(dtype).itemsize, config.prefix_bm,
+            config.head_bm, config.head_bk, config.head_bn),
         head=make_sharded_inference(
             head_local, mesh=mesh, weights_example=prepared
         ),

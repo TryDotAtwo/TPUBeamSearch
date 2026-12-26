@@ -460,6 +460,20 @@ def portable_result(receipt, destination):
     profile = receipt.get("profile", {})
     out["profile"] = select(profile, "status xplane_bytes ranks llo reason timeline_error")
     if profile:
+        # Count every dispatch in the measured full input. If a device
+        # timeline is truncated, retain the intervals without claiming
+        # complete coverage of the layer.
+        windows = geometry["work"]["windows"]
+        trace = profile.get("ranks", {})
+        modules = ("jit_gather_window_local", "jit_prefix_local", "jit_head_local",
+                   "jit_assemble_window_local", "jit_call_owned")
+        covered = (len(trace) == ranks and len([v for v in sample["layers"] if v["traced"] and
+                    sum(v["input_counts"]) == sum(v["counts"]) == k]) == 1 and
+                   all(all(item["modules"].get(name, {}).get("count") == windows for name in modules)
+                       and item["modules"].get("paged", {}).get("count", 0) >= 2
+                       for item in trace.values()))
+        out["profile"]["matched_window_and_paged_counts"] = covered
+        print("Matched profile dispatch counts", covered, windows)
         print("Profile", profile.get("status"), profile.get("llo"), profile.get("timeline_error"))
         for rank, summary in profile.get("ranks", {}).items():
             print("Device", rank, json.dumps(summary))

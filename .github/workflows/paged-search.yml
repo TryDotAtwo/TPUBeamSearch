@@ -6,6 +6,8 @@ on:
       - 'src/tpu_beam_search/beam_*paged*.py'
       - 'src/tpu_beam_search/beam_cube555_frontier_codec.py'
       - 'src/tpu_beam_search/beam_score.py'
+      - 'src/tpu_beam_search/beam_score_layout.py'
+      - 'src/tpu_beam_search/artgor_exact_inference.py'
       - 'src/tpu_beam_search/beam_final_depth.py'
       - 'tests/test_beam_cube555_frontier_codec.py'
       - 'src/tpu_beam_search/beam_history.py'

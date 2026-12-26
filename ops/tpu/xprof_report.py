@@ -86,10 +86,26 @@ def timeline(path, links):
                 return {k: dict(count=len(v), union_ms=xp._seconds(xp._union(v)) * 1000)
                         for k, v in by_name.items()}
 
+            # Measure the intersection on this device's clock. Host
+            # lookahead and concurrent dispatch are not evidence of overlap.
+            producer = xp._union(span for name in xp._PRODUCER for span in groups.get(name, ()))
+            consumer = xp._union(groups.get(xp._CONSUMER, ()))
+            both = xp._union(producer + consumer)
+            all_spans = xp._union(span for spans in groups.values() for span in spans)
             ranks[rank] = dict(modules=summary(groups), ops=summary(phases),
                                bitonic_by_scope_and_shape=summary(sorts),
-                               module_union_ms=xp._seconds(xp._union(
-                                   [span for spans in groups.values() for span in spans])) * 1000)
+                               module_union_ms=xp._seconds(all_spans) * 1000)
+            if producer and consumer:
+                def ticks(spans):
+                    return sum(stop - start for start, stop in spans)
+
+                overlap = ticks(producer) + ticks(consumer) - ticks(both)
+                ranks[rank]["window_intervals_ms"] = dict(
+                    producer=ticks(producer) / 1e9, consumer=ticks(consumer) / 1e9,
+                    producer_consumer_overlap=overlap / 1e9,
+                    between_first_and_last=(both[-1][1] - both[0][0]) / 1e9,
+                    outside_pair=(both[-1][1] - both[0][0] - ticks(both)) / 1e9)
+
     return ranks
 
 

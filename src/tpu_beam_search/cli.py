@@ -217,6 +217,8 @@ def _run(args, events):
     program_events = events.counters - before_program
     result["delivery_selection"] = evidence.decision
     plan, structure = session.geometry, session.structure
+    if getattr(scorer, "score_layout", None) is not None:
+        result["scorer_work"]["per_rank"] = scorer.score_layout.report(plan)
     result.update(geometry=asdict(plan), setup_seconds=perf_counter() - started,
                   prepare_events=dict(events.counters),
                   peer_wave=packed_peer_wave(mesh) if mesh.size > 1 else 0,

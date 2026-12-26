@@ -43,6 +43,18 @@ def uses_split_wide_selection_geometry(shards, bank, capacity):
             and 2 * shards * bank > _FUSED_FINAL_SELECTION_LIMIT)
 
 
+def _owner_prefix_width(width, ranks, maximum):
+    """Cheapest legal power-of-two prefix strictly above the balanced share.
+
+    An exactly full balanced share leaves no room for even one extra
+    winner. A prefix is always speculative. The complete tail participates
+    in a mesh vote before any rank uses the smaller routing program.
+    """
+    if maximum is None or ranks == 1:
+        return width
+    return min(width, max(128, 1 << (maximum // ranks).bit_length()))
+
+
 def _rank_local_array(value, mesh, rank):
     """Return a leading-axis rank shard on its original device.
 
@@ -394,12 +406,10 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
 
             rows = packed[0]
             width = rows.shape[1]
-            if (not reuse_packed and mesh.size == 8 and rows.shape[0] == 6
-                    and 512 <= width <= 1 << 20):
-                # The projected selection has a power-of-two width. Route twice
-                # the average share only if every omitted validity lane is zero.
-                # All ranks must take the same branch around the birth all-gather.
-                short = width // 4
+            short = _owner_prefix_width(width, mesh.size, max_beam_count)
+            if not reuse_packed and rows.shape[0] == 6 and short < width:
+                # The owner can hold more than the average share. Check
+                # validity on every rank before the birth all-gather.
                 wide = jnp.any(rows[-1, short:] != 0) | (error[0, 0, 0] != 0)
                 wide = lax.pmax(wide.astype(jnp.int32), 'core') != 0
 
