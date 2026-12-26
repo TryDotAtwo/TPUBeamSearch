@@ -1,7 +1,9 @@
 {
-  "mode": "check",
+  "mode": "inspect",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [],
-  "compute_families": true
+  "targets": [
+    "tpu7x4"
+  ],
+  "run_id": 52017078826
 }
