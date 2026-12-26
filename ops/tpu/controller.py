@@ -314,6 +314,37 @@ def check():
         remove_request(name)
         return
     if request.get("mode") == "inspect":
+        if request.get("project_inventory") is True:
+            # Check for leftovers even outside the zone of the last request.
+            def pages(url):
+                while url:
+                    data = get(url)
+                    yield data
+                    more = data.get("nextPageToken")
+                    url = url.split("&pageToken=")[0] + "&pageToken=" + quote(more, safe="") if more else None
+
+            base = f"https://tpu.googleapis.com/v2/projects/{PROJECT}/locations"
+            zones = [it["locationId"] for page in pages(base + "?fields=locations(locationId),nextPageToken")
+                     for it in page.get("locations", [])]
+            if not zones or ZONE not in zones:
+                raise RuntimeError("Incomplete TPU locations response")
+            for kind in ("nodes", "queuedResources"):
+                items = [item for z in zones
+                         for page in pages(f"{base}/{z}/{kind}?fields={kind}(name,state),nextPageToken")
+                         for item in page.get(kind, [])]
+                print("Inventory", len(zones), "TPU locations", kind, len(items), flush=True)
+                for item in items:
+                    leaf = item["name"].rsplit("/", 1)[-1]
+                    if leaf.startswith(("tpubs-", "tpubeamsearch-")):
+                        print("Project resource", item["name"].split("/locations/")[-1], flush=True)
+            api = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/aggregated/instances"
+            machines = [it for page in pages(api + "?fields=items,nextPageToken")
+                        for group in page.get("items", {}).values() for it in group.get("instances", [])]
+            print("Inventory Compute Engine instances", len(machines), flush=True)
+            for it in machines:
+                if it["name"].startswith(("tpubs-", "tpubeamsearch-")):
+                    print("Project instance", it["zone"].split("/")[-1], it["name"], it["status"])
+            return
         run = request.get("run_ids", {}).get(TARGET, request.get("run_id"))
         if type(run) is not int or run <= 0:
             raise ValueError("Expected a positive GitHub run ID")

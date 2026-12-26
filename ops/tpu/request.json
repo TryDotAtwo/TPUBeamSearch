@@ -1,12 +1,9 @@
 {
-  "mode": "stop",
+  "mode": "inspect",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
     "v5p8east"
   ],
-  "previous_commit": "696f3106b9bfbe3a4808b8909070c8ea55061528",
-  "stop_runs": {
-    "v5p8east": 52016174688
-  }
+  "project_inventory": true
 }
