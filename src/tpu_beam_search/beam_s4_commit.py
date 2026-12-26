@@ -11,6 +11,10 @@ from .beam_s4_histogram import compact_score_histogram, pallas_score_histogram
 from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, sort_s4_batch
 
 
+# Preserve the existing large-span packed path and its bounded passes.
+WIDE_PACKED_SORT_START = 524288
+
+
 def s4_sort_widths(capacity):
     span_base = min(capacity, 32768)
     # Keep the accepted 1M body available when a larger bank has only a
@@ -62,7 +66,7 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
                             # Ordinary 16K jobs use the same exact eight-rank
                             # encoding and wide fallback as the large spans.
                             pack_wide_provenance=pack_wide_provenance
-                            and (width == 16384 or width >= 524288))
+                            and (width == 16384 or width >= WIDE_PACKED_SORT_START))
 
     def compact_clean():
         return merge_sorted_dirty(words, clean_count, cutoff[0], interpret=interpret)

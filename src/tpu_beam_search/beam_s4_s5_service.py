@@ -7,7 +7,9 @@ from jax.experimental.pallas import tpu as pltpu
 
 from .beam_external_sort import pallas_external_stream4_dedup_batch
 from .beam_histogram_snapshot import histogram_version_width
-from .beam_s4_commit import make_s4_record_preparer, s4_batch_merge_widths, switch_s4_sort_width
+from .beam_s4_commit import (
+    WIDE_PACKED_SORT_START, make_s4_record_preparer, s4_batch_merge_widths, switch_s4_sort_width,
+)
 from .beam_s4_histogram import compact_score_histogram, score_histogram_width
 from .beam_s4_merge import (
     _compact_bands, clean_prefix_is_sorted, merge_sorted_dirty_batch, plan_s4_ordinals, sort_s4_batch,
@@ -185,7 +187,7 @@ def _prepare_single_resident_s4(a, b, shard, slot, clean, count, threshold, *, b
             words = jax.lax.select(slot == 0, shard_a, shard_b)
 
             layout = None
-            if ordinal_domain is not None:
+            if ordinal_domain is not None and width < WIDE_PACKED_SORT_START:
                 ranks, moves, parents = ordinal_domain
                 layout = plan_s4_ordinals(width, bins=bins, ranks=ranks,
                                           moves=moves, parents=parents)

@@ -293,6 +293,7 @@ def test_s4_dirty_merge_group_matches_serial_bytes_period_and_counter_limit(monk
     (16384, 4, 30, 262144, 307201),
     (32768, 8, 32, 131072, 307201),
     (16384, 3, 55, 65537, 4096),
+    (131072, 4, 30, 2097153, 307201),
 ])
 def test_s4_ordinal_domain_preserves_full_winners_and_detects_hidden_collision(
         width, ranks, moves, parents, bins):
@@ -341,5 +342,21 @@ def test_s4_ordinal_domain_preserves_full_winners_and_detects_hidden_collision(
     words[5, 5] = 0
     words[5, 6] = 1
     assert not evaluate(words, jnp.uint32(6))[2]
+    bits = layout.parent_bits + 2 * layout.rank_bits + layout.move_bits + layout.lane_bits
+    if bits + layout.score_bits > 64:
+        # The low score fragment of this candidate is cheaper, the full
+        # key is worse. Its smaller parent must not override the score.
+        split = 64 - bits
+        words[:, 6] = [42, 13, 55, 22, 0, 0, (1 << split) + 1, 0]
+        out, count, failed = evaluate(words, jnp.uint32(7))
+        assert not failed and int(count) == 3
+        np.testing.assert_array_equal(out[:, :3], words[:, [4, 5, 0]])
+        # A live all-ones middle fragment still needs inversion checking.
+        words[:, 1] = [hi, hi, hi, hi, 0, 0, 1, 0]
+        words[:, 0] = [hi-1, hi, hi, hi, (1 << layout.parent_bits)-1, 0, (1 << split)-1, 0]
+        out, count, failed = evaluate(words, jnp.uint32(2))
+        assert failed and int(count) == 2
+        np.testing.assert_array_equal(out[:, :2], words[:, :2])
+
     assert plan_s4_ordinals(width, bins=1 << 30, ranks=128, moves=256,
                             parents=1 << 30) is None

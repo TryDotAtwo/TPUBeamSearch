@@ -20,7 +20,7 @@ _BITONIC = 'beam_external_bitonic_'
 _COMPARATOR_SHAPE = re.compile(r'\bu32\[([79]),\s*(\d+)\]')
 _S3_WIRE_ORDINALS = re.compile(r'(?:^|/)s3_wire_ordinals(?:/|$)')
 _S4_NATIVE_SCOPE = re.compile(
-    r'(?:^|/)(s4_single_native_16k|s4_single_native_32k|s4_dirty_native_16k|s4_native_merge_2|s4_native_merge_4|s4_fresh_batch)(?:/|$)')
+    r'(?:^|/)(s4_single_native_[1-9][0-9]*k|s4_dirty_native_16k|s4_native_merge_2|s4_native_merge_4|s4_fresh_batch)(?:/|$)')
 _OP_PHASES = {
     'orbit_word_decode': ('beam_cube555_word_features',),
     's1_embedding': ('stream1_flat_embedding_banked',),
