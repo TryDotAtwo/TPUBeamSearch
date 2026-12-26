@@ -1249,6 +1249,12 @@ def run_scale(args, report, target, started):
     report["stage"] = "initialize_search"
     save_report(report, target)
     current = _initial_scale_depth(session, task.initial_state, args.history_directory)
+    if args.reuse_frontier and args.paired_frontier_directory is not None:
+        apply_paged = session.calls.final_depth_call.apply_paged
+        choose = getattr(apply_paged, "retirement_block_rows", None)
+        arena = current.storage.arena
+        local_shape = jax.ShapeDtypeStruct(arena.shape[1:], arena.dtype)
+        report["geometry"]["retirement_block_rows"] = choose(local_shape) if choose else 0
     state = session._initialize_round_state()
     def frontier_buffers(depth):
         return depth.storage if args.reuse_frontier else depth.frontiers
@@ -1341,8 +1347,9 @@ def run_scale(args, report, target, started):
                 traced_candidates = True
             paired_input = None
             reference_layer = (None if paired_reference is None else paired_reference.get(previous.depth + 1))
-            if (args.paired_frontier_directory is not None and input_count == args.beam
-                    and candidate_profile is None):
+            # Capture before starting any trace. The diagnostic last layer gets
+            # the same input, history and replay checks but never enters timing.
+            if args.paired_frontier_directory is not None and input_count == args.beam:
                 paired_input = _capture_paired_frontier(previous, args.paired_frontier_directory)
                 if paired_reference is not None:
                     report["stage"] = "compare_paired_input"
@@ -1565,7 +1572,7 @@ def main(argv=None):
     parser.add_argument("--history-directory", type=Path,
                         help="retain accepted history in unique file-backed storage beneath this directory")
     parser.add_argument("--paired-frontier-directory", type=Path,
-                        help="save exact untraced full-depth inputs outside the timer, before any trailing candidate profile")
+                        help="save each full-depth input before timing and before any profiler startup")
     parser.add_argument("--paired-reference", type=Path,
                         help="compare captured inputs and sampled output paths to an earlier scale JSON")
     parser.add_argument("--output", type=Path, required=True)
@@ -1661,7 +1668,7 @@ def main(argv=None):
         if args.profile_paged_phases and (args.full_layers < 2 or args.candidate_trace_windows is not None):
             parser.error("paired phase timing needs its own last layer after ordinary samples")
         # A separate last layer can use the loaded executable for XPlane.
-        # No paired sample may run during or after profiler startup.
+        # Only untraced samples before profiler startup enter the paired median.
         if args.candidate_trace_windows is not None and not (
                 0 < args.candidate_trace_after_full_layers == args.full_layers - 1):
             parser.error("paired frontier capture allows a candidate trace only on a separate last layer")

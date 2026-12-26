@@ -125,10 +125,10 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     # descriptor format from the very same storage and static move table.
     retire = os.environ.get('TPUBS_EXPERIMENTAL_R8_RETIRE') == '1'
 
-    def block_rows(frontier):
+    def block_rows(arena):
         if not retire:
             return 0
-        return _retirement_block_rows(frontier.arena, capacity, move_count, packed_move_plan,
+        return _retirement_block_rows(arena, capacity, move_count, packed_move_plan,
                                       final_chunk_width)
     ranked = P('core')
     frontier_specs = PagedFrontier(ranked, ranked, ranked)
@@ -212,7 +212,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         moves = records[2] & jnp.uint32(255)
         parents, targets = records[:2]
         plan = prepare_paged_local_schedule(frontier, old_counts[rank], parents, moves, targets,
-            count, quota, move_count=move_count, absolute_slots=bool(block_rows(frontier)))
+            count, quota, move_count=move_count, absolute_slots=bool(block_rows(frontier.arena)))
         indices = jnp.where(jnp.arange(capacity) < count, targets, jnp.uint32(capacity))
         history = (jnp.zeros((1, capacity), jnp.uint32) if compact
                    else jnp.full((3, capacity), _UNWRITTEN, jnp.uint32))
@@ -264,7 +264,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
 
         def write_local(value, enabled):
             schedule = plan.schedule._replace(error=plan.schedule.error | ~enabled)
-            rows = block_rows(value)
+            rows = block_rows(value.arena)
             if rows:
                 return _materialize_slot_blocks(value, schedule, move_plan, block_rows=rows)
             return materialize_paged_locals(value, schedule, generators, packed_move_plan=move_plan)
@@ -434,4 +434,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     def apply_with_packed_moves(frontier, plan, prepared, tile, old_counts, generators):
         return materialize_call(frontier, plan, prepared, tile, old_counts, generators, packed_move_plan)
 
+    # Expose the same static decision used by stage and apply. This accepts
+    # the rank-local abstract arena so observers never need to read HBM.
+    apply_with_packed_moves.retirement_block_rows = block_rows
     return stage_call, apply_with_packed_moves

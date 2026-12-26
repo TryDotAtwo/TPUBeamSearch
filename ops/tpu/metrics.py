@@ -12,6 +12,51 @@ def select(obj, fields):
     return {k: obj[k] for k in fields.split() if k in obj}
 
 
+def pressure_summaries(profile):
+    """Retain numeric evidence. Paths, compiler names and raw XPlane stay private."""
+    for capture in profile["captures"]:
+        for receipt in capture.get("device_summaries", []):
+            summary = receipt["summary"]
+            result = select(summary, """expected_ranks requested_window_range
+                device_coverage_verified request2_coverage_verified""")
+            result["sampled_backend_compile_seconds"] = capture["sampled_backend_compile_seconds"]
+            rows = result["ranks"] = {}
+            for rank, row in summary.get("device_ranks", {}).items():
+                item = select(row, """sampled_consumer_windows sampled_consumer_windows_with_device_ops
+                    producer_module_union_seconds consumer_module_union_seconds
+                    candidate_module_union_seconds device_ops_union_seconds""")
+                if summary.get("device_coverage_verified"):
+                    item["consumer_ops"] = {
+                        name: select(values, "event_count clipped_union_seconds")
+                        for name, values in row.get("confirmed_consumer_ops", {}).items()
+                        if re.fullmatch(r"(?:s[34]|request2)_[a-z0-9_]+", name)}
+                if summary.get("request2_coverage_verified") and summary.get("device_coverage_verified"):
+                    req = row["request2"]
+                    item["request2"] = select(req, "seconds rings")
+                    item["request2"]["stage_seconds"] = select(
+                        req["stage_seconds"], "dirty_drain exact_union publish_and_clean reserve_retry agreement")
+                rows[str(int(rank))] = item
+            yield result
+
+
+def show_pressure(name, sample):
+    for item in pressure_summaries(sample["candidate_xplane_profile"]):
+        print(name, "trace coverage", bool(item.get("device_coverage_verified")),
+              "request2", bool(item.get("request2_coverage_verified")),
+              "compile events", len(item["sampled_backend_compile_seconds"]))
+        for rank, row in item["ranks"].items():
+            if "request2" not in row:
+                continue
+            req = row["request2"]
+            print(name, "pressure rank", rank, "rings", req["rings"],
+                  "producer, consumer, union ms", [round(row[phase + "_module_union_seconds"] * 1e3, 3)
+                  for phase in ("producer", "consumer", "candidate")],
+                  "request2 ms", round(1e3 * req["seconds"], 3),
+                  {k: round(v * 1e3, 3) for k, v in req["stage_seconds"].items()})
+            print(name, "observed rank", rank, "consumer ops ms",
+                  {k: round(v["clipped_union_seconds"] * 1e3, 3) for k, v in row["consumer_ops"].items()})
+
+
 def arm_metrics(raw, name, *, launch=NAME, revision=SHA):
     out = select(raw, """status input runtime_versions first_depth_seconds_including_compilation
         observed_layer_backend_compile_seconds setup_seconds wall_seconds warm_full_layers
@@ -39,6 +84,8 @@ def arm_metrics(raw, name, *, launch=NAME, revision=SHA):
         if "paged_phase_profile" in sample:
             layer["paged_phase_profile"] = select(
                 sample["paged_phase_profile"], "seconds request_schedule")
+        if "candidate_xplane_profile" in sample:
+            layer["candidate_timelines"] = list(pressure_summaries(sample["candidate_xplane_profile"]))
         out["layers"].append(layer)
     out["source"] = revision
     out["run"] = launch
@@ -114,6 +161,8 @@ def show_timings(receipt):
             print(name, "depth", int(depth), "timed", timed,
                   "ms", round(float(layer["seconds"]) * 1e3, 3),
                   "history wait ms", round(float(layer["history_wait_seconds"]) * 1e3, 3))
+            if "candidate_xplane_profile" in layer:
+                show_pressure(name, layer)
             if profile:
                 print(name, "phase ms",
                       {key: round(float(profile[key]) * 1e3, 3) for key in phases if key in profile})
@@ -153,6 +202,13 @@ def public_metrics(receipt, destination):
         widths = [a["geometry"]["history_transport_bytes_per_state"] for a in arms.values()]
         if widths != [12, 4] or any(a["configuration"]["tune_paged_gather"] for a in arms.values()):
             raise ValueError("Expected a wide/compact pair with the same fixed reader")
+    if comparison == "retirement":
+        rows = [a["geometry"]["retirement_block_rows"] for a in arms.values()]
+        if (rows[0] != 0 or rows[1] <= 0
+                or any(a["geometry"]["history_transport_bytes_per_state"] != 4
+                       or a["configuration"]["tune_paged_gather"] for a in arms.values())):
+            raise ValueError("Expected the ordinary writer and a block writer on identical compact layouts")
+        print("Observed retirement block rows", rows)
     for arm in arms.values():
         arm["comparison"] = comparison
     if control["input"] != candidate["input"] or control["devices"] != candidate["devices"]:

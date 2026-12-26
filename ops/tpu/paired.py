@@ -12,9 +12,12 @@ REPORT = "beam_cube555_scale_physical_gate.json"
 ARMS = ("control", "candidate")
 
 
-def history_only():
+def comparison():
     request = json.loads(Path(__file__).with_name("request.json").read_text())
-    return request.get("comparison", "combined") == "history"
+    kind = request.get("comparison", "combined")
+    if kind not in ("combined", "history", "retirement"):
+        raise ValueError("Unknown physical comparison")
+    return kind
 
 
 def options(work, arm, *, output=None):
@@ -27,10 +30,17 @@ def options(work, arm, *, output=None):
         "--reuse-frontier", "--packed-frontier-moves",
         "--scramble-seed", "20261122", "--scramble-depth", "20",
         "--warmup-limit", "32", "--full-layers", "4", "--deadline-seconds", "1500",
-        "--paired-frontier-directory", str(output / "capture"), "--profile-paged-phases",
+        "--paired-frontier-directory", str(output / "capture"),
     ]
+    kind = comparison()
+    if kind == "retirement" and arm == "control":
+        # All 16 windows of the separate ninth depth. The three warm
+        # measurements and the input snapshot finish before the profiler.
+        args.extend(["--candidate-trace-after-full-layers", "3", "--candidate-trace-windows", "16"])
+    else:
+        args.append("--profile-paged-phases")
     if arm == "candidate":
-        if not history_only():
+        if kind == "combined":
             args.append("--tune-paged-gather")
         args += ["--paired-reference", str(work / "control" / REPORT)]
     return args
@@ -42,10 +52,19 @@ def environment(work, arm):
                JAX_COMPILATION_CACHE_DIR=str(work / "xla"),
                JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none",
                TPUBS_EXPERIMENTAL_WORD_FEATURES="1")
+    kind = comparison()
+    enabled = set()
+    if kind == "retirement":
+        enabled.add("HISTORY")
+    if arm == "candidate":
+        enabled.add("HISTORY")
+        if kind in ("retirement", "combined"):
+            enabled.add("RETIRE")
+        if kind == "combined":
+            enabled.add("UNION")
     for name in ("HISTORY", "RETIRE", "UNION"):
-        enabled = arm == "candidate" and (name == "HISTORY" or not history_only())
-        env["TPUBS_EXPERIMENTAL_R8_" + name] = "1" if enabled else "0"
-    if arm == "control" or history_only():
+        env["TPUBS_EXPERIMENTAL_R8_" + name] = "1" if name in enabled else "0"
+    if arm == "control" or kind != "combined":
         env["TPUBS_EXPERIMENTAL_R8_GATHER"] = "0"
     return env
 
@@ -59,11 +78,13 @@ def check(work, *, root_only=False):
 
     model = work / "payload/model"
     puzzle = load_puzzle(model / "puzzle_info.json", state_len=150, move_count=30)
-    if history_only():
-        wide, compact = (environment(work, name) for name in ARMS)
-        changed = {key for key in wide.keys() | compact.keys() if wide.get(key) != compact.get(key)}
-        if changed != {"TPUBS_EXPERIMENTAL_R8_HISTORY"}:
-            raise ValueError("More than the history writer changed")
+    kind = comparison()
+    if kind != "combined":
+        base, variant = (environment(work, name) for name in ARMS)
+        changed = {key for key in base.keys() | variant.keys() if base.get(key) != variant.get(key)}
+        axis = {"history": "HISTORY", "retirement": "RETIRE"}[kind]
+        if changed != {"TPUBS_EXPERIMENTAL_R8_" + axis}:
+            raise ValueError("Unexpected additional switch in " + kind)
     if not root_only:
         loader = _load_module_from_path("tpu_gate_pinned_artgor_jax_model", work / "jax_model.py")
         if not loader.load_params_from_pt(model / "q555_2k_BEST.pt"):
