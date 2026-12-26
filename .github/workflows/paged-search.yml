@@ -37,6 +37,7 @@ jobs:
           tests/test_beam_permutation_search.py::test_paged_capacity_counts_compact_history_until_first_wide_tile
           tests/test_beam_final_paged_arena.py::test_paged_history_word_uses_safe_geometry_by_default
           tests/test_beam_final_paged_arena.py::test_paged_delivery_validates_full_intervals_then_replays_only_balance
+          tests/test_beam_checked_history_export.py::test_compact_history_matches_wire_layout_at_all_move_and_rank_boundaries
           tests/test_beam_checked_history_export.py::test_eight_rank_compact_history_preserves_owner_source_and_max_parent
           tests/test_beam_paged_publication.py::test_paged_recovery_restores_cross_rank_moves_after_arena_deletion
           tests/test_beam_frontier_scheduler.py::test_cube555_word_features_match_paged_window_and_s2_tail

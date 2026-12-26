@@ -65,10 +65,14 @@ def _compact_history_layout(world_size):
 def pack_final_history_word(parent_lo, route, *, world_size=4):
     """Pack an already validated, live record with the original owner and source."""
     parent_bits, rank_bits = _compact_history_layout(world_size)
-    valid = parent_lo.dtype.type(COMPACT_HISTORY_VALID)
-    return (parent_lo | ((route & 255) << parent_bits)
-            | ((route & 0xff00) << (parent_bits - 3))
-            | ((route >> 16) << (31 - rank_bits)) | valid)
+    # Build a single high field before positioning it. The v5e receive
+    # path lost moves below 8 when the isolated move was shifted by 20 and
+    # ORed with the other fields. Validated fields occupy disjoint ranges,
+    # so radix concatenation cannot carry into the next field.
+    header = parent_lo.dtype.type(1 << rank_bits) + (route >> 16)
+    header = (header << rank_bits) + ((route >> 8) & 255)
+    header = (header << 5) + (route & 255)
+    return (header << parent_bits) + parent_lo
 
 
 def unpack_final_history_word(word, *, world_size=4):

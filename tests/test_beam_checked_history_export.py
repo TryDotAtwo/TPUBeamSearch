@@ -181,3 +181,19 @@ def test_eight_rank_compact_history_preserves_owner_source_and_max_parent():
     rejected, common = write_history(records, target_counts)
     assert np.asarray(common)[:, 0, 0].tolist() == [1] * 8
     assert not np.asarray(rejected).any()
+
+
+def test_compact_history_matches_wire_layout_at_all_move_and_rank_boundaries():
+    # The wire contract includes zero-valued fields and a full-width parent.
+    for ranks, bits, rank_bits in ((4, 22, 2), (8, 20, 3)):
+        source, owner, move, parent = np.indices((ranks, ranks, 32, 3), dtype=np.uint32)
+        parent = np.asarray([0, 1, (1 << bits) - 1], dtype=np.uint32)[parent]
+        route = (source << 16) | (owner << 8) | move
+        expected = (np.uint32(0x80000000) | source << (31 - rank_bits)
+                    | owner << (bits + 5) | move << bits | parent)
+        words = jax.jit(pack_final_history_word, static_argnames=("world_size",))(
+            parent, route, world_size=ranks)
+        np.testing.assert_array_equal(words, expected)
+        p, r = unpack_final_history_word(np.asarray(words), world_size=ranks)
+        np.testing.assert_array_equal(p, parent)
+        np.testing.assert_array_equal(r, route)
