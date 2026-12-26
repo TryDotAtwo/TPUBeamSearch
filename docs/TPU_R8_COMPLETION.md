@@ -11,6 +11,10 @@ layout. It cannot isolate strong scaling.
 The 2× goal remains open by **29.650 ms**. The diagnostic ninth depth
 reached 428.278 ms, outside the three paired inputs used for acceptance.
 
+## 26 December 2026 update
+
+[The complete link comparison](REMOTE_WORKFLOW.md#isolating-the-depth-5-rejection) passed on a fresh eight-chip allocation with the fixed word reader. It covers all ordered parent and route links at depths 1–9, full input bytes at depths 6–9 and sampled replay. The new compact writer reduced the paired median from 474.774 to 464.642 ms. Its comparison to the retained participant gives 1.847×. The earlier 458.854 ms record used sampled history. Keep the two records separate.
+
 ## Comparison contract
 
 Use the same initial scramble (20261122, 20 moves), checkpoint, action
