@@ -205,6 +205,25 @@ def compute_inventory(zones):
             "IRONWOOD" in q["metric"]], flush=True)
 
 
+def compute_families():
+    """Ask the whole project catalogue, independent of the zones we have used."""
+    api = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/aggregated/machineTypes"
+    # Regex matches both Google's ct versions and the newer tpu* names.
+    url = api + "?filter=" + quote("name eq (ct.*|tpu.*)", safe="") + "&maxResults=500"
+    page, families = "", {}
+    while True:
+        result = get(url + ("&pageToken=" + quote(page, safe="") if page else ""))
+        for zone, group in result.get("items", {}).items():
+            for kind in group.get("machineTypes", []):
+                series = kind["name"].partition("-")[0]
+                families.setdefault(series, set()).add(zone.rsplit("/", 1)[-1])
+        page = result.get("nextPageToken")
+        if not page:
+            break
+    for family, zones in sorted(families.items()):
+        print("Machine family", family, sorted(zones), flush=True)
+
+
 def creation_status(operation):
     """Read only this project's regional TPU operation. Never emit metadata."""
     if not isinstance(operation, str) or not re.fullmatch(r"operation-[a-zA-Z0-9-]+", operation):
@@ -284,6 +303,11 @@ def check():
         if type(run) is not int or run <= 0:
             raise ValueError("Expected a positive GitHub run ID")
         name = f"tpubs-gh-{run}-1{SUFFIX}"
+        if RUNTIME is None:
+            url = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/zones/{ZONE}"
+            vm = get(f"{url}/instances/{name}?fields=status", optional=True)
+            print(name, "instance", vm["status"] if vm else "NOT_FOUND", flush=True)
+            return
         print(name, "queue", state("queuedResources", name) or "NOT_FOUND",
               "node", state("nodes", name) or "NOT_FOUND", flush=True)
         if "operation" in request:
@@ -314,6 +338,8 @@ def check():
                 print("audit_root=true", file=stream)
         return
 
+    if request.get("mode") == "check" and request.get("compute_families"):
+        compute_families()
     if request.get("mode") == "check" and request.get("compute_zones"):
         compute_inventory(request["compute_zones"])
     if request.get("mode") == "check" and request.get("zones"):

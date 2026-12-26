@@ -1,13 +1,7 @@
 {
-  "mode": "inspect",
+  "mode": "check",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "v6e1eu",
-    "v5p8east"
-  ],
-  "run_ids": {
-    "v6e1eu": 52016168981,
-    "v5p8east": 52016174688
-  }
+  "targets": [],
+  "compute_families": true
 }
