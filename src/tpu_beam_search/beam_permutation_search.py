@@ -135,6 +135,27 @@ class PermutationSearchSession:
     _collect_limits: tuple[int, int] | None = None
     _first: bool = False
 
+    def tune_paged_gather(self, published):
+        """Choose a reader for subsequent windows of this prepared session.
+
+        Call on a live, accepted full frontier between serial searches or
+        before advancing a depth. Calibration reads one window and neither
+        donates storage nor invokes the scorer. No tuning runs at startup.
+        """
+        from .beam_timing import paired_interleaved_measure
+
+        block = self._session.calls.frontier_calls.consumer_block
+        tune = getattr(block, 'tune_gather', None)
+        if tune is None:
+            return dict(selected='configured', reason='fixed_or_ineligible')
+        storage = getattr(published, 'storage', None)
+        if (storage is None or storage.locator.shape != (
+                self.geometry.rank_count, self.geometry.frontier_capacity)):
+            raise ValueError('expected paged frontier with the prepared mesh and capacity')
+        if sum(published.counts) != self.geometry.beam_width:
+            return dict(selected='configured', reason='frontier_not_full')
+        return tune(storage, published.counts, paired_interleaved_measure)
+
     def search(self, start, *, history_directory=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
         """Return the ordinary search result and byte-verified logical paths.
 

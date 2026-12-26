@@ -89,11 +89,15 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
             slot_count=1, move_count=30, weights_example=(), rings_per_consume=2,
             frontier_codec=codec, ring_relative_payload=True, direct_word_features=enabled)
         if tune:
-            from benchmarks.diagnostic_timing import paired_interleaved_measure
+            from tpu_beam_search.beam_permutation_search import PermutationSearchSession
 
-            calibrate = calls.consumer_block.tune_gather
-            assert calibrate(frontier, (1,), paired_interleaved_measure)['reason'] == 'no_complete_window'
-            choice = calibrate(frontier, (1024,), paired_interleaved_measure)
+            # Use the actual prepared window with a scorer that exposes its S2 inputs.
+            session = PermutationSearchSession(
+                SimpleNamespace(calls=SimpleNamespace(frontier_calls=calls)), None, None, 1,
+                SimpleNamespace(rank_count=1, beam_width=1024, frontier_capacity=1024))
+            initial = SimpleNamespace(storage=frontier, counts=(1,))
+            assert session.tune_paged_gather(initial)['reason'] == 'frontier_not_full'
+            choice = session.tune_paged_gather(SimpleNamespace(storage=frontier, counts=(1024,)))
             assert choice['checked_rows'] == 2 * parents
             assert choice['timing']['execution_order'] == [['words', 'aligned'], ['aligned', 'words']]
             assert choice['selected'] in {'words', 'aligned'}

@@ -7,6 +7,8 @@ on:
       - 'src/tpu_beam_search/beam_history.py'
       - 'src/tpu_beam_search/beam_frontier_scheduler.py'
       - 'src/tpu_beam_search/beam_permutation_search.py'
+      - 'src/tpu_beam_search/beam_timing.py'
+      - 'benchmarks/diagnostic_timing.py'
       - 'tests/test_beam_frontier_scheduler.py'
       - 'benchmarks/beam_cube555_scale_physical_gate.py'
       - 'src/tpu_beam_search/beam_search_geometry.py'
@@ -42,3 +44,6 @@ jobs:
           tests/test_beam_final_paged_arena.py::test_direct_balance_and_retirement_have_independent_layout_bounds
           tests/test_beam_final_paged_arena.py::test_direct_balance_keeps_peer_order_across_chunks_and_suppresses_invalid_live
           tests/test_beam_cube555_model_search_physical_gate.py::test_scale_timing_preserves_cold_prefix_and_extrapolates_only_missing_depths
+          tests/test_beam_permutation_search.py::test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget
+          tests/test_beam_permutation_search.py::test_paged_bulk_ranker_prefers_supported_sibling_widths_and_preserves_manual_axes
+          tests/test_diagnostic_timing.py::test_paired_runs_forward_reverse_rounds_without_retracing

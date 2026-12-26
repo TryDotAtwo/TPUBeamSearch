@@ -1267,16 +1267,11 @@ def run_scale(args, report, target, started):
             input_count = sum(previous.counts)
             if (args.tune_paged_gather and input_count == args.beam
                     and "gather_tuning" not in report):
-                from benchmarks.diagnostic_timing import paired_interleaved_measure
-
                 report["stage"] = "gather_tuning"
                 save_report(report, target)
-                block = session.calls.frontier_calls.consumer_block
-                tune = getattr(block, "tune_gather", None)
                 compile_events.clear()
                 before = perf_counter()
-                choice = (tune(current.storage, current.counts, paired_interleaved_measure)
-                          if tune else dict(selected="configured", reason="fixed_or_ineligible"))
+                choice = search.tune_paged_gather(current)
                 report["gather_tuning"] = dict(choice, seconds=perf_counter() - before,
                     before_depth=current.depth + 1, backend_compile_seconds=list(compile_events))
                 if perf_counter() - started >= args.deadline_seconds:

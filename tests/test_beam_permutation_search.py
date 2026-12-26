@@ -41,6 +41,11 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
     assert auto.max_live_candidates == 15360 and auto.candidate_capacity == 16384
     assert auto.bank_capacity == auto.resident_reserve + auto.max_live_candidates + auto.receive_capacity
     assert auto.frontier_capacity == 16 * auto.rings_per_consume * auto.parents_per_slot
+    # One fewer complete window per rank still justifies the same pitch.
+    # A one-parent tail keeps the aligned batch when it pads fewer slots.
+    window = auto.rings_per_consume * auto.parents_per_slot * auto.rank_count
+    assert plan(auto.beam_width - window).parents_per_slot == 512
+    assert plan(auto.beam_width - 1).parents_per_slot == 512
     assert plan(shard_count=16, parents_per_slot=448).receive_capacity == 94080
     pinned = plan(shard_count=32)
     assert pinned == plan(parents_per_slot=256)
@@ -238,7 +243,11 @@ def test_paged_bulk_ranker_prefers_supported_sibling_widths_and_preserves_manual
     assert layout(300_000_000) == (64, 1048576, 448)
     assert layout(300_000_000, parents_per_slot=256) == (64, 1048576, 256)
     assert layout(300_000_000, shard_count=64, parents_per_slot=448) == (64, 1048576, 448)
-    assert layout(300_001_024) == (64, 1048576, 256)
+    assert layout(300_001_024) == (64, 1048576, 448)
+    two_waves = 8 * 64 * (1048576 - 2 * 8 * 30 * 448)
+    assert layout(two_waves) == (64, 1048576, 448)
+    assert layout(two_waves + 1) == (64, 1048576, 256)
+    assert layout(two_waves + 1, parents_per_slot=448) == (64, 1048576, 448)
     assert layout(470_253_568) == (64, 1048576, 256)
     assert layout(limit(64, 1048576)) == (64, 1048576, 256)
     assert layout(limit(64, 1048576) + 1) == (32, 2097152, 256)

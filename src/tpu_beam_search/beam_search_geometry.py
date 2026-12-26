@@ -362,7 +362,7 @@ def plan_permutation_search_geometry(
             # one lane tile free after reserving an unpruned eight-rank wave.
             # Compare one directory tile at the same ring size before
             # accepting that small-bank shortcut. Keep manual axes intact.
-            if (reuse_frontier and rank_count == 8 and not maximum_requested
+            if (reuse_frontier and 128 % rank_count == 0 and not maximum_requested
                     and shard_count is None and parents_per_slot is None
                     and 128 < rank_count * shards <= 256
                     and bank - resident - wave_per_parent * parents < 128):
@@ -373,22 +373,29 @@ def plan_permutation_search_geometry(
                 # The compact directory is already power-of-two. Require
                 # its lane work to fit even without a slow-route penalty.
                 if (needed + 128 <= deeper <= _record_bank_limit(rank_count, compact)
-                        and phase_fits(compact, deeper)
-                        and work(compact, deeper, parents, rows)[1]
-                        <= work(shards, bank, parents, resident)[1]):
-                    # The measured R8/S16 family trades more padded lanes
-                    # for fewer synchronized windows. Only widen in this
-                    # bank tier and keep a full tile of unreserved space.
-                    if (parents == 256 and deeper == 131072 and target_parents == 448
-                            and rings_per_consume in (None, 16) and final_chunk_width in (None, 4096)
-                            and rows + wave_per_parent * target_parents + 128 <= deeper):
-                        parents = target_parents
-                        # At exactly K1M per mesh, P512 fills 16 complete
-                        # windows at the same pitch. This measured shape uses
-                        # the full bank, with request 2 still checking skew.
-                        if (beam_width == 1 << 20 and rows + wave_per_parent * 512 <= deeper):
-                            parents = 512
-                    best = compact, rows, parents, deeper
+                        and phase_fits(compact, deeper)):
+                    # The measured deeper-bank tradeoff exchanges padded work
+                    # for fewer launches. At the same S2 pitch, widen only if
+                    # both window count and the number of scored slots improve
+                    # or stay flat. Do not key the choice to a benchmark K.
+                    window = rings_per_consume or (16 if large else 1)
+                    candidate = parents
+                    if rows + wave_per_parent * target_parents + 128 <= deeper:
+                        candidate = target_parents
+                    pitch = next_power_of_two(candidate * move_count)
+                    upper = min(pitch // move_count, (deeper - rows) // wave_per_parent)
+                    windows = _ceil_div(frontier_capacity, window * candidate)
+                    for wider in range(upper // alignment * alignment, candidate, -alignment):
+                        batches = _ceil_div(frontier_capacity, window * wider)
+                        if batches < windows and batches * wider <= windows * candidate:
+                            candidate = wider
+                            break
+                    baseline = work(shards, bank, parents, resident)[1]
+                    # Compare the equal-ring directory change as well as the
+                    # actual wider candidate. Either can justify a deeper bank.
+                    if min(work(compact, deeper, p, rows)[1]
+                           for p in (parents, candidate)) <= baseline:
+                        best = compact, rows, candidate, deeper
             break
         largest = min(target_parents, (physical_limit - resident) // wave_per_parent)
         for parents in range(minimum_parents, largest + 1, alignment):
@@ -430,16 +437,16 @@ def plan_permutation_search_geometry(
                            f'(pinned axes: {pinned}; automatic axes: {automatic}; '
                            'excludes XLA scratch and execution peaks)')
         raise ValueError(reason)
-    # On eight v5e at K=300M the S64/B1M full layer took 358.28 s
-    # at P448 and 412.39 s at P256. First choose the bank family, then
-    # widen within it only in the measured resident tier. This keeps
-    # P448 from forcing a larger bank or displacing a cheaper S32 plan.
     shard_count, resident_reserve, planned_parents, bank_capacity = best
+    # The large-bank measurements favor fewer launches when the resident
+    # prefix dominates the bank. Use space for a second unpruned wave as a
+    # preference for widening, never as a requirement for a legal search.
+    # Request 2 remains responsible for actual live skew in either layout.
     if (paged_bulk and not maximum_requested and parents_per_slot is None
-            and shard_count == 64 and bank_capacity == 1 << 20
-            and bank_capacity // 2 < resident_reserve <= _ceil_div(300_000_000, rank_count * shard_count)
-            and resident_reserve + wave_per_parent * 448 <= bank_capacity):
-        planned_parents = 448
+            and bank_capacity // 2 < resident_reserve
+            and planned_parents < target_parents
+            and resident_reserve + 2 * wave_per_parent * target_parents <= bank_capacity):
+        planned_parents = target_parents
     parents_per_slot = planned_parents
     max_live = parents_per_slot * move_count
     candidate_capacity = next_power_of_two(max_live)
