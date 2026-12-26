@@ -19,6 +19,7 @@ class Cube555OrbitArithmetic(NamedTuple):
     offset_words: np.ndarray
     face_shifts: np.ndarray
     ordinal_limits: np.ndarray
+    strides: np.ndarray
 
 
 class Cube555FrontierCodec(NamedTuple):
@@ -58,28 +59,33 @@ def _logical_host_state(state):
 
 
 def _prepare_orbit_arithmetic(label_table, bases, orbit_sizes):
-    """Derive a face-stride formula only when it matches the full table."""
+    """Prove a grouped affine inverse for every orbit, or keep the table.
+
+    Four byte offsets fit one uint32. Try each group width addressable by
+    a shift and a two-bit offset lookup, including one- and two-byte cycles.
+    The first two groups determine the only possible stride.
+    """
     sizes = np.asarray(orbit_sizes, dtype=np.uint32)
-    if not np.all((sizes == 6) | (sizes == 24)):
-        return None
-
     codes = np.arange(_ORDINAL_COUNT, dtype=np.uint32)
-    labels = label_table.reshape(-1, _ORDINAL_COUNT).astype(np.uint32)
-    center = sizes == 6
-    face_shifts = np.where(center, 0, 2).astype(np.uint32)
-    offsets = np.where(center[:, None], labels[:, :1], labels[:, :4])
-    offset_words = np.sum(offsets << (8 * np.arange(4, dtype=np.uint32)),
-                          axis=1, dtype=np.uint32)
-    offset = (offset_words[:, None] >> ((codes & 3) * 8)) & 255
-    decoded = np.where(codes < sizes[:, None],
-                       25 * (codes >> face_shifts[:, None]) + offset, 0)
-    if not np.array_equal(decoded, labels):
-        return None
-
-    # Position-specific constants replace the indirect lookup in the TPU gather.
-    orbit_ids = bases // _ORDINAL_COUNT
-    plan = Cube555OrbitArithmetic(offset_words[orbit_ids], face_shifts[orbit_ids],
-                                 sizes[orbit_ids])
+    offsets, shifts, strides = [], [], []
+    for labels, count in zip(label_table.reshape(-1, _ORDINAL_COUNT), sizes, strict=True):
+        for shift in range(3):
+            width = 1 << shift
+            base = labels[np.arange(4) % width].astype(np.uint32)
+            word = np.sum(base << (8 * np.arange(4, dtype=np.uint32)), dtype=np.uint32)
+            stride = int(labels[width]) - int(labels[0]) if count > width else 0
+            offset = (word >> ((codes & 3) * 8)) & 255
+            decoded = np.where(codes < count, stride * (codes >> shift) + offset, 0)
+            if np.array_equal(decoded, labels):
+                offsets.append(word)
+                shifts.append(shift)
+                strides.append(stride)
+                break
+        else:
+            return None
+    indices = bases // _ORDINAL_COUNT
+    plan = Cube555OrbitArithmetic(*(np.asarray(values, np.uint32)[indices]
+                                    for values in (offsets, shifts, sizes, strides)))
     for array in plan:
         array.flags.writeable = False
     return plan
@@ -107,32 +113,68 @@ def prepare_cube555_frontier_codec(generators, initial_state):
     orbits = {}
     for position in range(width):
         orbits.setdefault(find(position), []).append(position)
-    if any(len(orbit) > _ORDINAL_COUNT for orbit in orbits.values()):
-        raise ValueError('Cube555 position orbit exceeds the five-bit label capacity')
+    return _orbit_codec(labels, tuple(orbits.values()))
 
-    ordinal_by_label = np.full(256, 255, dtype=np.uint8)
+
+def prepare_orbit_frontier_codec(goal, structure):
+    """Use validated graph orbits. The suffix is fixed and always decodes to zero."""
+    width = CUBE555_LOGICAL_BYTES
+    if len(goal) > width:
+        raise ValueError(f'packed frontier supports at most {width} logical positions')
+    orbits = structure.orbits
+    if len(goal) < width:
+        # Fixed zero positions can share one alphabet without changing any move.
+        orbits = (*orbits, tuple(range(len(goal), width)))
+    return _orbit_codec(np.pad(goal, (0, width - len(goal))), orbits)
+
+
+def _orbit_codec(labels, orbits):
+    unique = np.unique(labels).size == labels.size
+    shape = (256,) if unique else (len(orbits), 256)
+    ordinal_by_label = np.full(shape, 255, dtype=np.uint8)
     label_by_orbit_ordinal = np.zeros(len(orbits) * _ORDINAL_COUNT, dtype=np.uint8)
-    orbit_base_by_position = np.empty(width, dtype=np.int32)
-    for orbit_index, orbit in enumerate(orbits.values()):
-        orbit_labels = np.sort(labels[orbit])
+    orbit_base_by_position = np.empty(labels.size, dtype=np.int32)
+    sizes = []
+    for orbit_index, orbit in enumerate(orbits):
+        index = np.asarray(orbit)
+        alphabet = np.unique(labels[index])
+        if alphabet.size > _ORDINAL_COUNT:
+            raise ValueError('position orbit exceeds the five-bit label capacity')
         base = orbit_index * _ORDINAL_COUNT
-        orbit_base_by_position[orbit] = base
-        ordinal_by_label[orbit_labels] = np.arange(len(orbit), dtype=np.uint8)
-        label_by_orbit_ordinal[base:base + len(orbit)] = orbit_labels
-
+        orbit_base_by_position[index] = base
+        lookup = ordinal_by_label if unique else ordinal_by_label[orbit_index]
+        lookup[alphabet] = np.arange(alphabet.size, dtype=np.uint8)
+        label_by_orbit_ordinal[base:base + alphabet.size] = alphabet
+        sizes.append(alphabet.size)
     for lookup in (ordinal_by_label, label_by_orbit_ordinal, orbit_base_by_position):
         lookup.flags.writeable = False
-    arithmetic = _prepare_orbit_arithmetic(label_by_orbit_ordinal, orbit_base_by_position,
-                                           tuple(map(len, orbits.values())))
+    arithmetic = _prepare_orbit_arithmetic(label_by_orbit_ordinal, orbit_base_by_position, sizes)
     return Cube555FrontierCodec(ordinal_by_label, label_by_orbit_ordinal,
                                orbit_base_by_position, arithmetic)
+
+
+def padded_orbit_state(rows):
+    rows = np.asarray(rows)
+    if rows.ndim == 0 or rows.shape[-1] == 0:
+        raise ValueError('expected at least one logical parent position')
+    if rows.shape[-1] >= CUBE555_LOGICAL_BYTES:
+        return rows
+    return np.pad(rows, [(0, 0)] * (rows.ndim - 1)
+                  + [(0, CUBE555_LOGICAL_BYTES - rows.shape[-1])])
+
+
+def host_orbit_ordinals(labels, codec):
+    table = np.asarray(codec.ordinal_by_label)
+    if table.ndim == 1:
+        return table[labels]
+    return table[np.asarray(codec.orbit_base_by_position) // _ORDINAL_COUNT, labels]
 
 
 def validate_cube555_frontier_state(state, codec):
     """Reject a host starting state outside the orbit-valid labelled domain."""
     labels = _logical_host_state(state)
-    ordinals = np.asarray(codec.ordinal_by_label)[labels]
-    if (np.unique(labels).size != CUBE555_LOGICAL_BYTES
+    ordinals = host_orbit_ordinals(labels, codec)
+    if ((codec.ordinal_by_label.ndim == 1 and np.unique(labels).size != CUBE555_LOGICAL_BYTES)
             or np.any(ordinals >= _ORDINAL_COUNT)
             or not np.array_equal(
                 np.asarray(codec.label_by_orbit_ordinal)[codec.orbit_base_by_position + ordinals],
@@ -173,7 +215,12 @@ def pack_cube555_frontier(rows, codec):
     """Pack orbit-valid uint8 rows using 750 little-endian bits and zero tail bits."""
     rows = _require_byte_rows(rows, CUBE555_LOGICAL_BYTES, exact=False)
     labels = rows[..., :CUBE555_LOGICAL_BYTES].astype(jnp.int32)
-    ordinals = jnp.take(jnp.asarray(codec.ordinal_by_label), labels, mode='clip')
+    lookup = jnp.asarray(codec.ordinal_by_label)
+    if lookup.ndim == 1:
+        ordinals = jnp.take(lookup, labels, mode='clip')
+    else:
+        orbit = jnp.asarray(codec.orbit_base_by_position) // _ORDINAL_COUNT
+        ordinals = lookup[orbit, labels]
     return _pack_ordinals(ordinals)
 
 
@@ -187,11 +234,11 @@ def unpack_cube555_frontier(rows, codec, *, state_width=160):
         indices = jnp.asarray(codec.orbit_base_by_position) + ordinals.astype(jnp.int32)
         labels = jnp.take(jnp.asarray(codec.label_by_orbit_ordinal), indices, mode='clip')
     else:
-        offset_words, face_shifts, limits = codec.arithmetic
+        offset_words, face_shifts, limits, strides = codec.arithmetic
         ordinals = ordinals.astype(jnp.uint32)
         face = ordinals >> jnp.asarray(face_shifts)
         offset = (jnp.asarray(offset_words) >> ((ordinals & 3) * 8)) & 255
-        labels = jnp.where(ordinals < jnp.asarray(limits), 25 * face + offset, 0).astype(jnp.uint8)
+        labels = jnp.where(ordinals < jnp.asarray(limits), jnp.asarray(strides) * face + offset, 0).astype(jnp.uint8)
     if state_width == CUBE555_LOGICAL_BYTES:
         return labels
     return jnp.pad(labels, [(0, 0)] * (labels.ndim - 1)

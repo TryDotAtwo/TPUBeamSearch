@@ -364,8 +364,11 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
     if paged_capacity is not None:
         from .beam_final_paged_delivery import make_paged_final_delivery
 
-        if not final_birth_placement or freeze is None or state_len != 150 or move_count != 30:
-            raise ValueError('paged finalization requires the exact Cube555 birth-placement path')
+        from .beam_cube555_frontier_codec import CUBE555_LOGICAL_BYTES
+
+        if (not final_birth_placement or freeze is None
+                or not 1 <= state_len <= CUBE555_LOGICAL_BYTES or not 1 <= move_count <= 256):
+            raise ValueError('paged finalization requires orbit-packed birth placement')
 
         def select_paged_local(streams, prior, beam):
             local_streams = jax.tree.map(lambda value: value[0], streams)

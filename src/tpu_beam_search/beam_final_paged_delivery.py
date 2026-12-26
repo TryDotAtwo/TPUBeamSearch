@@ -119,6 +119,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     until all DMA acknowledgements arrive and retire their pages in parallel
     with surplus ranks. Larger deficits retire early and append on receipt.
     """
+    if packed_move_plan is not None and any(leaf.shape[0] != move_count for leaf in packed_move_plan):
+        raise ValueError('packed move plan must have one row per generator')
     ranks = mesh.size
     compact = compact_paged_history_enabled(ranks, move_count, capacity)
     # Freeze the switch at session creation. Both executables derive the

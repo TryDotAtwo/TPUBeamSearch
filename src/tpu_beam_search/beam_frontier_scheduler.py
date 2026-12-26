@@ -22,7 +22,7 @@ _consumer_window_observer = ContextVar('consumer_window_observer', default=None)
 
 
 def _gather_cube555_features(frontier, live_count, indices, arithmetic, *,
-                             parents_per_slot, ring_relative_payload, interpret, aligned=False):
+                             parents_per_slot, move_count, ring_relative_payload, interpret, aligned=False):
     """Gather one rank's single-slot window in the exact prefix's input shape."""
     from .beam_final_paged_arena import _gather_words
     from .beam_frontier_ring import _ring_controls
@@ -30,7 +30,7 @@ def _gather_cube555_features(frontier, live_count, indices, arithmetic, *,
 
     starts, failed, controls = _ring_controls(
         indices, live_count[0], frontier.locator.size, parents_per_slot, 1,
-        parents_per_slot, parents_per_slot * 30, ring_relative_payload=ring_relative_payload)
+        parents_per_slot, parents_per_slot * move_count, ring_relative_payload=ring_relative_payload)
     rows = starts[:, None] + jnp.arange(parents_per_slot, dtype=jnp.int32)
     live = (~failed[:, None]) & (rows < live_count[0].astype(jnp.int32))
     logical = jnp.where(live, rows, 0)
@@ -472,7 +472,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
             use_words = direct_word_features if feature_override is None else feature_override == '1'
             word_features = (use_words
                              and getattr(frontier_codec, 'arithmetic', None) is not None
-                             and slot_count == 1 and move_count == 30
+                             and slot_count == 1
                              and decoded_state_width == 160 and parents_per_slot % 8 == 0)
             window_specs = (input_specs._replace(parent_slots=P('core', None))
                             if word_features else input_specs)
@@ -492,7 +492,8 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     if word_features:
                         inputs = _gather_cube555_features(
                             jax.tree.map(lambda x: x[0], frontier), live, first[0] + offsets,
-                            frontier_codec.arithmetic, parents_per_slot=parents_per_slot, aligned=aligned,
+                            frontier_codec.arithmetic, parents_per_slot=parents_per_slot,
+                            move_count=move_count, aligned=aligned,
                             ring_relative_payload=ring_relative_payload,
                             interpret=(isinstance(mesh, jax.sharding.Mesh)
                                        and mesh.devices.flat[0].platform == 'cpu'))

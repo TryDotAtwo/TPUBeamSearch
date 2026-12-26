@@ -28,11 +28,11 @@ def _cube555_word_features(words, arithmetic, *, bases=None, interpret=False):
     bit = position * jnp.uint32(5)
     word = bit >> 5
     shift = bit & 31
-    offsets, faces, limits = (
+    offsets, faces, limits, strides = (
         jnp.pad(jnp.asarray(x, dtype=jnp.uint32), (0, 106)) for x in arithmetic)
     plan = jnp.stack((word, jnp.minimum(word + 1, jnp.uint32(23)), shift,
                       (32 - shift) & 31, (shift > 27).astype(jnp.uint32),
-                      offsets, faces, limits))
+                      offsets, faces, limits | (strides << 8)))
 
     def decode(parent, meta, *args):
         out = args[-1]
@@ -51,8 +51,8 @@ def _cube555_word_features(words, arithmetic, *, bases=None, interpret=False):
         hi = lookup(lanes(1)) << lanes(3)
         ordinal = (lo | jnp.where(lanes(4) != 0, hi, jnp.uint32(0))) & 31
         offset = (lanes(5) >> ((ordinal & 3) * 8)) & 255
-        label = (ordinal >> lanes(6)) * 25 + offset
-        out[...] = jnp.where(ordinal < lanes(7), label, jnp.uint32(0))
+        label = (ordinal >> lanes(6)) * (lanes(7) >> 8) + offset
+        out[...] = jnp.where(ordinal < (lanes(7) & 255), label, jnp.uint32(0))
 
     parent_spec = pl.BlockSpec((8, 128), lambda i, j: (i, 0))
     specs = (parent_spec, pl.BlockSpec((8, 128), lambda i, j: (0, j)))

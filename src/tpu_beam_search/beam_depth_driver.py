@@ -682,7 +682,8 @@ def _finish_paged_beam_depth(current, state, jobs, calls, final_call, generators
             jax.tree.map(lambda value: value.delete(), (storage, history))
             recovered = recover_paged_depth(current, generators, calls.mesh)
             return stop_on_error(recovered, error_tile(failed))
-        published = publish_paged_depth(current, storage, counts, history)
+        published = publish_paged_depth(current, storage, counts, history,
+                                        move_count=generators.shape[0])
     except BaseException as error:
         if current.storage.arena.is_deleted():
             from functools import partial

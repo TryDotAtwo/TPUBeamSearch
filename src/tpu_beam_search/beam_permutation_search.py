@@ -24,6 +24,7 @@ from .beam_depth_driver import (
 from .beam_k1_neighborhood import prepare_k1_neighborhood
 from .beam_graph_structure import GraphStructure, analyse_permutations
 from .beam_search_geometry import (
+    GeometryCapacityError,
     PermutationSearchGeometry,
     next_power_of_two as _next_power_of_two,
     plan_permutation_search_geometry,
@@ -299,9 +300,9 @@ class PermutationSearchSession:
         if self.structure is not None:
             self.structure.check_start(start, self._goal)
         if self._session.frontier_codec is not None:
-            from .beam_cube555_frontier_codec import validate_cube555_frontier_state
+            from .beam_cube555_frontier_codec import padded_orbit_state, validate_cube555_frontier_state
 
-            validate_cube555_frontier_state(start, self._session.frontier_codec)
+            validate_cube555_frontier_state(padded_orbit_state(start), self._session.frontier_codec)
         def replay(result):
             solutions = replay_sharded_search_result(
                 result, start, self._generators, self._goal,
@@ -349,8 +350,8 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                                parents_per_slot=None, shard_count=None, rings_per_consume=None,
                                final_chunk_width=None, zobrist_seed=0x555E4,
                                hbm_budget_bytes=None, stop_on_found=True,
-                               sparse_s2=None, interpret=False, reuse_frontier=False,
-                               s3_peer_batch_size=None, packed_frontier_moves=False,
+                               sparse_s2=None, interpret=False, reuse_frontier=None,
+                               s3_peer_batch_size=None, packed_frontier_moves=None,
                                solution_mode=None, collect_extra_depths=1,
                                max_collected_solutions=2000, solved_capacity=None,
                                score_mode='parent_q', geometry_timings=(), expected_full_layers=None,
@@ -390,7 +391,9 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     the next search. Without it, pricing covers zero through the growth limit.
     An optional per-device HBM budget checks the known buffers before allocation.
     ``s3_peer_batch_size`` optionally sets the number of remote peers per S3 wave.
-    ``reuse_frontier`` enables one owned packed Cube555 arena. Gather rows from
+    ``reuse_frontier=None`` admits a single orbit-packed arena when it saves
+    peak storage without growing S2 work, or the wide plan cannot fit. Pin
+    True or False to require a particular representation. Gather paged rows from
     the current published depth with ``read_rank``. Advancing the session
     consumes its storage; the committed history remains available for recovery.
     ``packed_frontier_moves`` applies moves directly to packed words in this arena.
@@ -413,19 +416,14 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         raise ValueError('generators must be nonempty integer permutations of the logical positions')
     generators = generators.astype(np.int32)
     move_count = generators.shape[0]
-    if type(reuse_frontier) is not bool:
-        raise ValueError('reuse_frontier must be a boolean')
-    if type(packed_frontier_moves) is not bool:
-        raise ValueError('packed_frontier_moves must be a boolean')
-    if packed_frontier_moves and not reuse_frontier:
-        raise ValueError('packed_frontier_moves requires reuse_frontier')
-    codec = None
-    if reuse_frontier:
-        from .beam_cube555_frontier_codec import prepare_cube555_frontier_codec
-
-        if state_len != 150 or move_count != 30:
-            raise ValueError('reuse_frontier requires the labelled Cube555 graph')
-        codec = prepare_cube555_frontier_codec(generators, goal)
+    if reuse_frontier is not None and type(reuse_frontier) is not bool:
+        raise ValueError('reuse_frontier must be True, False or None')
+    if packed_frontier_moves is not None and type(packed_frontier_moves) is not bool:
+        raise ValueError('packed_frontier_moves must be True, False or None')
+    if packed_frontier_moves:
+        if reuse_frontier is False:
+            raise ValueError('packed_frontier_moves requires reuse_frontier')
+        reuse_frontier = True
     if not callable(score_ring):
         raise TypeError('score_ring must be callable')
     if not isinstance(score_mode, str) or score_mode not in ('parent_q', 'scalar_children'):
@@ -465,7 +463,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         raise ValueError('the rounded score range exceeds the signed32 histogram size')
     bins = max_key + 1
 
-    state_width = (state_len + 4 + 15) // 16 * 16
+    base_width = (state_len + 4 + 15) // 16 * 16
     if hbm_budget_bytes is not None and (type(hbm_budget_bytes) is not int or hbm_budget_bytes < 1):
         raise ValueError('hbm_budget_bytes must be a positive integer')
     if all(device.platform == 'tpu' for device in mesh.devices.flat):
@@ -479,7 +477,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     forward_depth, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
     if sparse_s2 is not None and type(sparse_s2) is not bool:
         raise ValueError('sparse_s2 must be True, False or None for automatic selection')
-    structure = analyse_permutations(generators, goal, state_width=state_width)
+    graph = analyse_permutations(generators, goal, state_width=base_width)
     # The solved arena is ten uint32 planes per rank, independent of K.
     solved_bytes = 10 * np.dtype(np.uint32).itemsize * solved_capacity
     if hbm_budget_bytes is not None and solved_bytes > hbm_budget_bytes:
@@ -489,60 +487,116 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         raise ValueError('touch_bfs_max_entries must be a positive uint64 integer')
     if sparse_s2 and radius:
         raise ValueError('sparse S2 requires immediate-child goal checking')
-    device_generators = np.tile(np.arange(state_width, dtype=np.int32), (move_count, 1))
-    device_generators[:, :state_len] = generators
-    device_goal = np.pad(goal, (0, state_width - state_len))
+    # The RNG stride belongs to the hash ABI. Changing the physical row
+    # width must not change any of the four keys for a logical position.
     class_count = int(goal.max()) + 1
-    zobrist = np.random.default_rng(zobrist_seed).integers(
-        0, 1 << 32, size=(4, state_width, class_count), dtype=np.uint32)
-    zobrist[:, state_len:] = 0
-    zobrist = zobrist.reshape(4, -1)
-
+    hash_rows = np.random.default_rng(zobrist_seed).integers(
+        0, 1 << 32, size=(4, base_width, class_count), dtype=np.uint32)
+    hash_rows[:, state_len:] = 0
     neighborhood = None
     if radius:
         entries = sum(move_count ** depth for depth in range(radius + 1))
         if move_count > 32 or entries > touch_bfs_max_entries:
             raise ValueError('effective K1 radius exceeds the touch-BFS generator or entry limit')
         neighborhood = prepare_k1_neighborhood(
-            device_goal, device_generators, zobrist, state_len=state_len, radius=radius,
-            max_entries=touch_bfs_max_entries, bucket_count=max(32, _next_power_of_two(entries)))
+            goal, generators, hash_rows[:, :state_len].reshape(4, -1),
+            state_len=state_len, radius=radius, max_entries=touch_bfs_max_entries,
+            bucket_count=max(32, _next_power_of_two(entries)))
 
-    timing_target = _geometry_target(
-        mesh, generators, goal, score_ring, weights,
-        (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
-         stop_on_found, solution_mode, solved_capacity, s3_peer_batch_size, reuse_frontier,
-         packed_frontier_moves, interpret))
-    # Existing arrays that live alongside the banks on every rank. Do not
-    # charge transient host staging or all phases of XLA scratch as resident.
-    fixed = (solved_bytes + device_generators.nbytes + device_goal.nbytes
-             + sum(int(getattr(leaf, 'nbytes', 0)) for leaf in jax.tree.leaves(weights)))
+    from .beam_cube555_frontier_codec import (
+        CUBE555_LOGICAL_BYTES, prepare_cube555_packed_move_plan, prepare_orbit_frontier_codec)
+    paged_width = (CUBE555_LOGICAL_BYTES + 4 + 15) // 16 * 16
+    eligible = (state_len <= CUBE555_LOGICAL_BYTES and all(
+        np.unique(goal[list(orbit)]).size <= 1 << 5 for orbit in graph.orbits))
+    shared = solved_bytes + sum(int(getattr(x, 'nbytes', 0)) for x in jax.tree.leaves(weights))
     if neighborhood is not None:
-        fixed += neighborhood.table.words.nbytes
+        shared += neighborhood.table.words.nbytes
 
-    options = dict(
-        geometry_timings=geometry_timings, timing_target=timing_target,
-        forward_depth=forward_depth, expected_full_layers=expected_full_layers,
-        rank_count=mesh.size, beam_width=beam_width, move_count=move_count,
-        state_width=state_width, parents_per_slot=parents_per_slot, shard_count=shard_count,
-        rings_per_consume=rings_per_consume, final_chunk_width=final_chunk_width,
-        hbm_budget_bytes=hbm_budget_bytes,
-        structure=structure, reuse_frontier=reuse_frontier,
-        window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins)
-    plan = plan_permutation_search_geometry(
-        **options, weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
-    if sparse_s2 is None:
-        dense, delta = structure.s2_positions(state_width, plan.parents_per_slot, plan.rings_per_consume)
-        extra = structure.delta_bytes - zobrist.nbytes
-        sparse_s2 = (radius == 0 and delta < dense and
-                     (hbm_budget_bytes is None or
-                      plan.estimated_device_peak_bytes_per_rank + extra <= hbm_budget_bytes))
-        if sparse_s2:
-            # A fixed table has the same size in every phase. Its addition
-            # cannot change the winning order among the admitted shapes.
-            plan = replace(plan,
-                known_device_bytes_per_rank=plan.known_device_bytes_per_rank + extra,
-                estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
-                device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
+    def layout(reuse_frontier, sparse_s2=sparse_s2):
+        state_width = paged_width if reuse_frontier else base_width
+        structure = (graph if state_width == base_width else
+                     analyse_permutations(generators, goal, state_width=state_width))
+        codec = prepare_orbit_frontier_codec(goal, structure) if reuse_frontier else None
+        device_generators = np.tile(np.arange(state_width, dtype=np.int32), (move_count, 1))
+        device_generators[:, :state_len] = generators
+        device_goal = np.pad(goal, (0, state_width - state_len))
+        zobrist = (hash_rows if state_width == base_width else
+                   np.pad(hash_rows, ((0, 0), (0, state_width - base_width), (0, 0))))
+        zobrist = zobrist.reshape(4, -1)
+        move_plan = None
+        if reuse_frontier and packed_frontier_moves is not False:
+            candidate = prepare_cube555_packed_move_plan(device_generators)
+            # One 128-word line can hold this register implementation.
+            # Irregular permutations may use the generic bit mover instead.
+            if packed_frontier_moves or candidate.operations.shape[1] <= 128:
+                move_plan = candidate
+        fixed = (shared + device_generators.nbytes + device_goal.nbytes +
+                 sum(x.nbytes for x in jax.tree.leaves((codec, move_plan))))
+        timing_target = _geometry_target(
+            mesh, generators, goal, score_ring, weights,
+            (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
+             stop_on_found, solution_mode, solved_capacity, s3_peer_batch_size, reuse_frontier,
+             move_plan is not None, interpret))
+        options = dict(
+            geometry_timings=geometry_timings, timing_target=timing_target,
+            forward_depth=forward_depth, expected_full_layers=expected_full_layers,
+            rank_count=mesh.size, beam_width=beam_width, move_count=move_count,
+            state_width=state_width, parents_per_slot=parents_per_slot, shard_count=shard_count,
+            rings_per_consume=rings_per_consume, final_chunk_width=final_chunk_width,
+            hbm_budget_bytes=hbm_budget_bytes,
+            structure=structure, reuse_frontier=reuse_frontier,
+            window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins)
+        plan = plan_permutation_search_geometry(
+            **options, weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+        if sparse_s2 is None:
+            dense, delta = structure.s2_positions(state_width, plan.parents_per_slot, plan.rings_per_consume)
+            extra = structure.delta_bytes - zobrist.nbytes
+            sparse_s2 = (radius == 0 and delta < dense and
+                         (hbm_budget_bytes is None or
+                          plan.estimated_device_peak_bytes_per_rank + extra <= hbm_budget_bytes))
+            if sparse_s2:
+                # A fixed table has the same size in every phase. Its addition
+                # cannot change the winning order among the admitted shapes.
+                plan = replace(plan,
+                    known_device_bytes_per_rank=plan.known_device_bytes_per_rank + extra,
+                    estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
+                    device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
+        return plan, options, fixed, codec, move_plan, device_generators, device_goal, zobrist, sparse_s2
+
+    def choose_layout():
+        if reuse_frontier is not None:
+            return layout(reuse_frontier)
+        try:
+            ordinary = layout(False)
+        except GeometryCapacityError as refusal:
+            if not eligible or hbm_budget_bytes is None:
+                raise
+            try:
+                return layout(True)
+            except GeometryCapacityError as packed_refusal:
+                raise GeometryCapacityError(f'{refusal}. Packed layout: {packed_refusal}') from refusal
+        # Without matched timing, do not buy extra padded S2 work to save
+        # already available space. Preserve scorer shape and S3 tie traversal.
+        if not eligible or paged_width != base_width or geometry_timings:
+            return ordinary
+        try:
+            candidate = layout(True)
+        except GeometryCapacityError:
+            return ordinary
+        def axes(plan):
+            return (plan.shard_count, plan.bank_capacity, plan.rings_per_consume, plan.parents_per_slot)
+        wide, paged = ordinary[0], candidate[0]
+        if (axes(wide) == axes(paged) and candidate[-1] == ordinary[-1]
+                and paged.estimated_device_peak_bytes_per_rank < wide.estimated_device_peak_bytes_per_rank):
+            return candidate
+        return ordinary
+
+    (plan, options, fixed, codec, host_move_plan, device_generators, device_goal,
+     zobrist, sparse_s2) = choose_layout()
+    structure = options['structure']
+    state_width = options['state_width']
+    timing_target = options['timing_target']
+    reuse_frontier = options['reuse_frontier']
     collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
     if _delivery_evidence is not None and not geometry_timings:
         chunk = _delivery_evidence.select(
@@ -568,11 +622,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
 
     replicated = NamedSharding(mesh, P())
     weights = jax.device_put(weights, replicated)
-    packed_move_plan = None
-    if packed_frontier_moves:
-        from .beam_cube555_frontier_codec import prepare_cube555_packed_move_plan
-
-        packed_move_plan = jax.device_put(prepare_cube555_packed_move_plan(device_generators), replicated)
+    packed_move_plan = (None if host_move_plan is None else jax.device_put(host_move_plan, replicated))
 
     def score_logical_states(states, runtime_weights):
         return score_ring(states[:, :state_len], runtime_weights)

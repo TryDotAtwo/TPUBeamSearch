@@ -12,6 +12,8 @@ from .beam_cube555_frontier_codec import (
     CUBE555_LOGICAL_BYTES,
     CUBE555_PACKED_BYTES,
     Cube555FrontierCodec,
+    host_orbit_ordinals,
+    padded_orbit_state,
     pack_cube555_frontier,
     unpack_cube555_frontier,
     validate_cube555_frontier_state,
@@ -86,7 +88,8 @@ def make_initial_paged_depth(start, codec, mesh, capacity, *, root_rank=0, page_
     if (not isinstance(mesh, Mesh) or mesh.axis_names != ('core',) or mesh.is_multi_process
             or type(root_rank) is not int or not 0 <= root_rank < mesh.size):
         raise ValueError('paged frontier requires one local core mesh and a valid root rank')
-    validate_cube555_frontier_state(start, codec)
+    initial = padded_orbit_state(start)
+    validate_cube555_frontier_state(initial, codec)
     if history is None:
         history = RankHistoryStore(world_size=mesh.size)
     elif (not isinstance(history, RankHistoryStore) or len(history._layers) != mesh.size
@@ -94,6 +97,7 @@ def make_initial_paged_depth(start, codec, mesh, capacity, *, root_rank=0, page_
         raise ValueError('initial paged history must be empty and match the mesh')
     root = np.array(np.asarray(start)[:CUBE555_LOGICAL_BYTES], dtype=np.uint8, copy=True)
     root.flags.writeable = False
+    physical = padded_orbit_state(root)
     on_tpu = all(device.platform == 'tpu' for device in mesh.devices.flat)
 
     def initialize(row, rank, runtime_codec):
@@ -111,7 +115,7 @@ def make_initial_paged_depth(start, codec, mesh, capacity, *, root_rank=0, page_
     init = jax.jit(jax.shard_map(initialize, mesh=mesh, in_specs=(P(), P(), P()),
                                 out_specs=_RANK_SHARDING, check_vma=False))
     try:
-        storage = jax.block_until_ready(init(root, np.int32(root_rank), codec))
+        storage = jax.block_until_ready(init(physical, np.int32(root_rank), codec))
     except jax.errors.JaxRuntimeError as error:
         if 'RESOURCE_EXHAUSTED' not in str(error):
             raise
@@ -123,12 +127,12 @@ def make_initial_paged_depth(start, codec, mesh, capacity, *, root_rank=0, page_
                                    root, root_rank, codec)
 
 
-def publish_paged_depth(current, storage, counts, packed_history):
+def publish_paged_depth(current, storage, counts, packed_history, *, move_count=30):
     """Advance exactly one depth after the caller's collective validation gate."""
     ranks, capacity = current.storage.locator.shape
     counts = np.asarray(counts)
     history_shapes = [(ranks, 3, capacity)]
-    if compact_final_history_allowed(ranks, 30, capacity):
+    if compact_final_history_allowed(ranks, move_count, capacity):
         history_shapes.append((ranks, 1, capacity))
     if (counts.shape != (ranks,) or not np.issubdtype(counts.dtype, np.integer)
             or np.any(counts < 0) or np.any(counts > capacity)
@@ -145,7 +149,7 @@ def publish_paged_depth(current, storage, counts, packed_history):
     by_rank = tuple(_rank_shard(packed_history, rank)[0] for rank in range(ranks))
     history = current.history._stage_checked_device_layer(
         by_rank, target_counts=counts, depth=current.depth,
-        previous_counts=current.counts, move_count=30)
+        previous_counts=current.counts, move_count=move_count)
     return replace(current, depth=current.depth + 1, storage=storage, counts=counts, history=history)
 
 
@@ -167,7 +171,7 @@ def _recover_labels(published, history, generators, rank, first, stop):
 
 
 def _write_host_packed(rows, codec, output):
-    ordinals = codec.ordinal_by_label[rows]
+    ordinals = host_orbit_ordinals(padded_orbit_state(rows), codec)
     bits = ((ordinals[..., None] >> np.arange(5, dtype=np.uint8)) & 1)
     data = np.packbits(bits.reshape(rows.shape[0], -1), axis=-1, bitorder='little')
     output[:, :data.shape[1]] = data
@@ -207,10 +211,10 @@ def recover_paged_depth(current, generators, mesh):
         raise ValueError('paged recovery mesh does not match the accepted frontier')
     generators = np.asarray(jax.device_get(generators))
     if (generators.ndim != 2 or not 1 <= generators.shape[0] <= 256
-            or generators.shape[1] < CUBE555_LOGICAL_BYTES
+            or generators.shape[1] < current.root.size
             or not np.issubdtype(generators.dtype, np.integer)):
         raise ValueError('paged recovery requires the accepted byte permutation table')
-    generators = generators[:, :CUBE555_LOGICAL_BYTES]
+    generators = generators[:, :current.root.size]
     history = _recovery_history(current)
     arena_shape = current.storage.arena.shape[1:]
     pages = arena_shape[0]

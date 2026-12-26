@@ -860,6 +860,75 @@ def test_public_scalar_child_search_rejects_q_shaped_model_output():
         session.search([2, 0, 1])
 
 
+def test_orbit_storage_selection_uses_width_and_alphabet_and_preserves_hashes(monkeypatch):
+    from tpu_beam_search import beam_permutation_search as api
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    monkeypatch.setattr(api, 'make_sharded_search_calls', lambda *a, **kw: kw)
+    monkeypatch.setattr(api, 'prepare_sharded_search_session', lambda calls, **kw: kw)
+    def prepare(width, alphabet, **options):
+        # One long orbit, more positions than available ordinals, repeated labels.
+        goal = (129 + np.arange(width) % alphabet).astype(np.uint8)
+        generators = np.roll(np.arange(width), 1)[None]
+        return prepare_permutation_search(
+            generators, goal, lambda x, _: x[:, :1], (), mesh=mesh,
+            beam_width=4096, max_steps=2, parents_per_slot=128, shard_count=1,
+            score_scale=1, score_max_q=255, sparse_s2=False, **options)
+
+    assert prepare(145, 32).geometry.frontier_arena_count == 1
+    assert prepare(145, 33).geometry.frontier_arena_count == 2
+    assert prepare(151, 32).geometry.frontier_arena_count == 2
+    with pytest.raises(ValueError, match='five-bit'):
+        prepare(145, 33, reuse_frontier=True)
+    wide = prepare(140, 32, touch_bfs_radius=1)
+    packed = prepare(140, 32, reuse_frontier=True, touch_bfs_radius=1)
+    assert wide.geometry.frontier_arena_count == 2
+    w = np.asarray(wide._session['zobrist']).reshape(4, 144, -1)
+    p = np.asarray(packed._session['zobrist']).reshape(4, 160, -1)
+    np.testing.assert_array_equal(w, p[:, :144])
+    np.testing.assert_array_equal(p[:, 140:], 0)
+    np.testing.assert_array_equal(packed._session['k1_neighborhood'].table.words,
+                                  wide._session['k1_neighborhood'].table.words)
+    # Only the packed plan can be admitted with this amount of memory.
+    bound = packed.geometry.estimated_device_peak_bytes_per_rank
+    assert bound < wide.geometry.estimated_device_peak_bytes_per_rank
+    assert prepare(140, 32, hbm_budget_bytes=bound, touch_bfs_radius=1).geometry.frontier_arena_count == 1
+
+
+def test_paged_permutation_uses_real_action_ids_and_recovers_short_roots(tmp_path):
+    from tpu_beam_search.beam_paged_publication import recover_paged_depth
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    # 129 has ordinal 0 in one orbit and 1 in the other. The physical
+    # suffix is zero even though neither alphabet contains that label.
+    goal = np.array([129, 130, 131, 132, 133, 128, 129], np.uint8)
+    gen = np.tile(np.arange(len(goal), dtype=np.int32), (32, 1))
+    gen[0, 5:] = [6, 5]
+    gen[31, :5] = np.roll(gen[31, :5], 1)
+    start = goal[gen[31]][gen[31]]
+
+    def scorer(rows, weights):
+        assert rows.shape[1] == len(goal)
+        return jnp.zeros((rows.shape[0], len(gen)), dtype=jnp.uint32)
+
+    session = prepare_permutation_search(
+        gen, goal, scorer, (), mesh=mesh, beam_width=8, max_steps=3,
+        parents_per_slot=8, score_scale=1, score_max_q=1, sparse_s2=True,
+        reuse_frontier=True, interpret=True)
+    result, solutions = session.search(start, history_directory=tmp_path)
+    assert result.status == 'stop' and result.published.depth == 2
+    assert solutions and tuple(solutions[0].path.moves) == (31, 31, 31)
+    assert solutions[0].replay.reached_goal
+    accepted = result.published
+    assert accepted.counts == (5,)
+    assert session.verify_frontier(start, accepted)['checked_links'] == 8
+    rows = np.asarray(accepted.read_rank(0, np.arange(5)))
+    assert np.all(rows[:, len(goal):] == 0)
+    accepted.storage.arena.delete()
+    rebuilt = recover_paged_depth(accepted, session._session.generators, mesh)
+    np.testing.assert_array_equal(rebuilt.read_rank(0, np.arange(5)), rows)
+
+
 def test_orbits_bound_growth_without_dropping_labelled_actions():
     from tpu_beam_search.beam_graph_structure import analyse_permutations
     from tpu_beam_search.beam_search_geometry import _full_layer_limit

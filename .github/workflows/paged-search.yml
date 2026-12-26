@@ -4,6 +4,10 @@ on:
     paths:
       - '.github/workflows/paged-search.yml'
       - 'src/tpu_beam_search/beam_*paged*.py'
+      - 'src/tpu_beam_search/beam_cube555_frontier_codec.py'
+      - 'src/tpu_beam_search/beam_score.py'
+      - 'src/tpu_beam_search/beam_final_depth.py'
+      - 'tests/test_beam_cube555_frontier_codec.py'
       - 'src/tpu_beam_search/beam_history.py'
       - 'src/tpu_beam_search/beam_history_budget.py'
       - 'src/tpu_beam_search/beam_frontier_scheduler.py'
@@ -57,6 +61,9 @@ jobs:
           tests/test_beam_permutation_search.py::test_search_automatically_prices_only_matching_ready_requests
           tests/test_beam_permutation_search.py::test_verified_delivery_cost_survives_process_and_requires_equal_evidence
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
+          tests/test_beam_permutation_search.py::test_orbit_storage_selection_uses_width_and_alphabet_and_preserves_hashes
+          tests/test_beam_permutation_search.py::test_paged_permutation_uses_real_action_ids_and_recovers_short_roots
+          tests/test_beam_cube555_frontier_codec.py::test_cube555_orbit_arithmetic_matches_all_ordinal_codes_and_relabeled_fallback
           tests/test_beam_permutation_search.py::test_paired_cost_accounts_for_covariance_and_rules_out_expensive_pilots
           tests/test_beam_permutation_search.py::test_public_maximum_beam_requires_full_step_verification_before_preparation
           tests/test_beam_permutation_search.py::test_large_beam_is_checked_against_device_memory_before_ring_sizing

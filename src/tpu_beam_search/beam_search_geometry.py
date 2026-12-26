@@ -42,6 +42,10 @@ def _record_bank_limit(rank_count, shards):
     return min(MAX_BANK_CAPACITY, SIGNED_HISTOGRAM_LIMIT // (2 * rank_count * shards))
 
 
+class GeometryCapacityError(ValueError):
+    """A valid request does not fit the chosen representation."""
+
+
 def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, reuse_frontier):
     """Return frontier bytes and the total excluding weights and resident banks."""
     if reuse_frontier:
@@ -415,8 +419,8 @@ def plan_permutation_search_geometry(
         raise ValueError("beam_width='max' requires hbm_budget_bytes")
     if type(weights_bytes) is not int or weights_bytes < 0:
         raise ValueError('weights_bytes must be a nonnegative integer')
-    if type(reuse_frontier) is not bool or (reuse_frontier and (state_width != 160 or move_count != 30)):
-        raise ValueError('frontier reuse requires the 160-byte Cube555 permutation ABI')
+    if type(reuse_frontier) is not bool or (reuse_frontier and state_width != 160):
+        raise ValueError('frontier reuse requires the 160-byte decoded permutation ABI')
 
     alignment = 128 // gcd(128, move_count)
     if parents_per_slot is not None and (type(parents_per_slot) is not int
@@ -447,7 +451,7 @@ def plan_permutation_search_geometry(
     fixed_bytes = fixed_array_bytes + weights_bytes
     if hbm_budget_bytes is not None and frontier_bytes + weights_bytes > hbm_budget_bytes:
         layout = 'the packed frontier' if reuse_frontier else 'the two padded frontiers'
-        raise ValueError(
+        raise GeometryCapacityError(
             f'beam {beam_width} needs at least {frontier_bytes + weights_bytes:,} bytes per '
             f'rank for {layout} and weights, budget {hbm_budget_bytes:,}')
 
@@ -591,7 +595,7 @@ def plan_permutation_search_geometry(
                 reason += (f'; largest named-array estimate beam_width={estimate:,} '
                            f'(pinned axes: {pinned}; automatic axes: {automatic}; '
                            'excludes XLA scratch and execution peaks)')
-        raise ValueError(reason)
+        raise GeometryCapacityError(reason)
     (shard_count, resident_reserve, parents_per_slot, bank_capacity,
      rings_per_consume, final_chunk_width) = best
     max_live = parents_per_slot * move_count

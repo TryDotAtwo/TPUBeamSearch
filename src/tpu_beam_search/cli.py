@@ -218,7 +218,7 @@ def _run(args, events):
                              s2_corrections=structure.effective_actions if session.sparse_s2 else None,
                              fixed_orbit_positions=len(structure.fixed_positions),
                              s2_position_work=structure.s2_positions(
-                                 (len(goal) + 4 + 15) // 16 * 16,
+                                 160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
                                  plan.parents_per_slot, plan.rings_per_consume),
                              state_upper_bound=str(structure.state_upper_bound),
                              s2="delta" if session.sparse_s2 else "dense"))
