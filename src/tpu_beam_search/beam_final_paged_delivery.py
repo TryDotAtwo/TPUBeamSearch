@@ -27,7 +27,10 @@ from .beam_final_receive import partition_final_requests, pallas_compact_final_r
 from .beam_final_response_chunk import make_final_response_chunk_call
 from .beam_final_response_routing import pallas_prepare_final_response_exchange
 from .beam_final_transport import pallas_wire_to_planes
-from .beam_history import COMPACT_HISTORY_VALID, compact_paged_history_enabled, pack_final_history_word
+from .beam_history import (
+    COMPACT_HISTORY_VALID, compact_paged_history_enabled, pack_final_history_word,
+    unpack_final_history_word,
+)
 
 
 _UNWRITTEN = jnp.uint32(0xffffffff)
@@ -306,12 +309,21 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                     return _bytes_to_words(packed).T
                 return jnp.pad(packed, ((0, 0), (0, 32)))
 
+            # Form the compact word where the parent, move and both ranks
+            # are still ordinary request fields. Use word 28 of the private
+            # 128-byte balance packet. Keep target and the three independent
+            # provenance words intact for receiver validation.
+            links = _history_words(outgoing, rank)
+            if compact:
+                packed_link = pack_final_history_word(links[0], links[2], world_size=ranks)
             if direct:
                 states = lax.cond((remote != 0) & ~bad, prepare,
                                   lambda: jnp.zeros((24, nrows), jnp.uint32))
                 # Preserve target and provenance at words 24..27 in the 128-byte row.
-                words = jnp.concatenate((states, outgoing[2:3], _history_words(outgoing, rank),
-                                         jnp.zeros((4, nrows), jnp.uint32)), axis=0)
+                tail = jnp.zeros((4, nrows), jnp.uint32)
+                if compact:
+                    tail = tail.at[0].set(packed_link)
+                words = jnp.concatenate((states, outgoing[2:3], links, tail), axis=0)
                 rounds = agree((jnp.max(lengths) + chunk - 1) // chunk)
                 bad = agree(bad)
             else:
@@ -322,9 +334,11 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                                 lambda: jnp.zeros((nrows, 128), jnp.uint8))
                 target = lax.bitcast_convert_type(outgoing[2], jnp.uint8)
                 wire = wire.at[:, 96:100].set(target)
+                if compact:
+                    wire = wire.at[:, 112:116].set(lax.bitcast_convert_type(packed_link, jnp.uint8))
                 grouped, intervals, response_error = pallas_prepare_final_response_exchange(
                     wire, outgoing[:4], control, jnp.pad(flag, ((0, 1), (0, 0))),
-                    world_size=ranks, history=_history_words(outgoing, rank), state_len=96,
+                    world_size=ranks, history=links, state_len=96,
                     interpret=interpret)
                 rounds = (jnp.max(intervals[1, :ranks]).astype(jnp.int32) + chunk - 1) // chunk
                 rounds = agree(rounds)
@@ -356,7 +370,9 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                            | ((route & jnp.uint32(255)) >= move_count)
                            | history_written(history[-1, jnp.minimum(targets, capacity - 1)]))
                 if compact:
-                    invalid |= provenance[0] >= capacity
+                    parent, decoded = unpack_final_history_word(planes[28], world_size=ranks)
+                    invalid |= ((provenance[0] >= capacity) | ~history_written(planes[28])
+                                | (parent != provenance[0]) | (decoded != route))
                 bad |= ((status[1, 0] != 0) | (delivered > quota - cursor)
                         | jnp.any(live & invalid))
                 bad = agree(bad)
@@ -375,7 +391,10 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                             buf, staged, cursor - plan.local_count, axis=1 if direct else 0),
                         lambda buf: buf, pending)
                 indices = jnp.where(lanes < delivered, targets, jnp.uint32(capacity))
-                history = write_history(history, indices, *provenance)
+                if compact:
+                    history = history.at[0, indices].set(planes[28], mode='drop')
+                else:
+                    history = write_history(history, indices, *provenance)
                 return arena, history, cursor + delivered, bad, pending
 
             return lax.fori_loop(0, rounds, receive_balance, (arena, history, cursor, bad, pending))

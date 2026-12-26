@@ -331,7 +331,7 @@ def test_direct_balance_keeps_peer_order_across_chunks_and_suppresses_invalid_li
 
 @pytest.mark.parametrize(('packed_moves', 'compact'), [
     pytest.param(False, False, id='False'), pytest.param(True, False, id='True'),
-    pytest.param(True, True, id='compact'),
+    pytest.param(True, True, id='compact'), pytest.param(False, True, id='compact-wire'),
 ])
 def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packed_moves, compact, monkeypatch):
     from jax.experimental.pallas import tpu as pltpu
