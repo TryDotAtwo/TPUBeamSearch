@@ -1,17 +1,11 @@
 {
   "mode": "compare",
   "project_number": "",
-  "reference": "0c6996e1b016081b87a69785be024576a984967f:historical/physical-metrics.jsonl.gz",
-  "measurement": "500d2d1939274cc4c80ed938213bad78eebc5540:cube555/r8-github/51976165362/candidate.json",
+  "reference": "500d2d1939274cc4c80ed938213bad78eebc5540:cube555/r8-github/51976165362/candidate.json",
+  "measurement": "a03745a3fd8fb09f7038eb43989d5fb2d7c7a00b:cube555/r8-github/51978475654/candidate.json",
   "depths": [
     6,
     7,
     8
-  ],
-  "find": [
-    "0.858408",
-    "paged-k1m-paired",
-    "1.53442920"
-  ],
-  "other_reports": "655c77680beb96bc25087e24eff560f3032797cd:cube555/r8-20261226/"
+  ]
 }
