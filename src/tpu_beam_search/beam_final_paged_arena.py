@@ -151,7 +151,11 @@ def _line_children(arena, slots, moves, plan, *, interpret=False):
     from .beam_paged_word_gather import gather_paged_word_rows
 
     lines, offsets = gather_paged_word_rows(arena, slots)
-    return _apply_register_moves(lines, moves, plan, offsets=offsets, interpret=interpret)
+    # The register program has no ICI, DMA or cross-core semaphores.
+    # Mosaic's distributed interpreter adds a mesh barrier at each call,
+    # but surplus ranks can execute different numbers of local blocks.
+    # Use the regular Pallas interpreter inside this rank-local loop.
+    return _apply_register_moves(lines, moves, plan, offsets=offsets, interpret=bool(interpret))
 
 
 def materialize_paged_rows(frontier, parents, moves, generators, *, packed_move_plan=None,
