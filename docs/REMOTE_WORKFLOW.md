@@ -2,6 +2,8 @@
 
 Use [GitHub](https://github.com/TryDotAtwo/TPUBeamSearch/tree/codex/tpu-remote-20261226) for code, tests, notebooks and documentation. Run builds, tests and measurements in remote environments. Publish shareable measurement data from those environments directly to [Hugging Face](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results). Do not use a personal computer to store, process or relay project files. Keep credentials, personal data, restricted inputs and raw administration logs private.
 
+The [historical measurements](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/0c6996e1b016081b87a69785be024576a984967f/historical) include public metrics from 304 earlier reports. The [previous archive](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/992b647cc8ba0c8072df69742ec0291fe5419397) contains profiles and numerical captures. The records include interrupted runs and repeated inputs.
+
 ## 26 December 2026 migration
 
 [Measured source](https://github.com/TryDotAtwo/TPUBeamSearch/commit/e411a14533af999fb104a301ecb5f81749bcc098) derives from the December 15 pressure checkpoint. The [four result records](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/655c77680beb96bc25087e24eff560f3032797cd/cube555/r8-20261226) cover three finished arms and one interrupted control. Use the ordinary comparison command in [the eight-chip plan](TPU_R8_COMPLETION.md). Set `TPUBS_EXPERIMENTAL_WORD_FEATURES=1` for the measured producer. Set the two flags below before constructing the session.
