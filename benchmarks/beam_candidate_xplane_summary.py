@@ -139,6 +139,7 @@ def _op_metadata(data, metadata, stat_names):
         return display, 'bitonic', (scope, planes, width)
     for scope in ("orbit_aligned_read", "orbit_scalar_read",
                   "s3_sorted_route_ends", "s3_checked_rank11", "s3_checked_hash_prefix",
+                  "s3_checked_projection",
                   "bounded_winner_ordinals", "s4_packed_provenance", "s4_wide_provenance",
                   "request2_r8_union_scores", "request2_r8_union_histogram",
                   "request2_exact_score_cdf"):

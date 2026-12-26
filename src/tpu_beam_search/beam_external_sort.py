@@ -10,7 +10,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from .beam_hash import hash128_owner, hash128_shard, pallas_route_hashes
-from .beam_stream3_capacity import MAX_BANK_CAPACITY, fits_score_ordinal
+from .beam_stream3_capacity import MAX_BANK_CAPACITY, MAX_CANDIDATE_CAPACITY, fits_score_ordinal
 
 _STREAM3_HASH_ORDER = (3, 2, 1, 0, 4, 5, 6)
 NATIVE_WINNER_SORT_LIMIT = 8192
@@ -714,6 +714,51 @@ def _pack_stream3_winners(words, payload, live, *, local_rank, world_size, inter
     return wire[:, :capacity], wire, local_count, peer_counts, controls
 
 
+def _projected_stream3_order(words, keys, key_planes, *, bins, buckets):
+    """Sort route, a leading Hash128 prefix and all score/ordinal bits.
+
+    Coordinates are derived from the input ABI. All records sharing a
+    route and prefix are contiguous. If any run contains different full
+    hashes, resolve the entire job with the original comparator before
+    removing any candidate. Neither a score rank nor a float is needed.
+    """
+    lane_bits = (words.shape[1] - 1).bit_length()
+    route_bits = (buckets - 1).bit_length()
+    # bins.bit_length() reserves one unused score code for all-ones padding.
+    spill = max(0, int(bins).bit_length() + lane_bits - 32)
+    if not 0 < route_bits < 32 or spill + route_bits > 32:
+        raise ValueError("S3 projection must retain all of the leading hash word")
+    sentinel = jnp.uint32(0xffffffff)
+    h2, h3, route, score, lane = keys[2], keys[3], keys[4], keys[5], keys[6]
+    live = lane != sentinel
+    prefix_mask = jnp.uint32(0xffffffff ^ ((1 << spill) - 1))
+    hi = (route << (32 - route_bits)) | (h3 >> route_bits)
+    middle = ((h3 << (32 - route_bits)) | ((h2 >> route_bits) & prefix_mask)
+              | (score >> (32 - lane_bits)))
+    lo = (score << lane_bits) | lane
+    hi, middle, lo = jax.lax.sort(
+        tuple(jnp.where(live, part, sentinel) for part in (hi, middle, lo)),
+        num_keys=3, is_stable=False)
+    # Either split word can be 0xffffffff on its own for a legal record.
+    present = (middle != sentinel) | (lo != sentinel)
+    ordinal = lo & jnp.uint32(words.shape[1] - 1)
+    prefix = middle & prefix_mask
+    same = (hi[1:] == hi[:-1]) & (prefix[1:] == prefix[:-1])
+    low = jnp.take(words[:3], ordinal.astype(jnp.int32), axis=1, mode="clip")
+    alias = jnp.any(same & present[1:] & jnp.any(low[:, 1:] != low[:, :-1], axis=0))
+    invalid = jnp.any(live & (score >= jnp.uint32(bins)))
+
+    def exact():
+        ordered = _native_sort_keys(keys, key_planes)
+        return jnp.stack((ordered[4], ordered[6])), _first_sorted_group(ordered[:4])
+
+    def verified():
+        rows = jnp.stack((hi >> (32 - route_bits), ordinal))
+        return jnp.where(present[None], rows, sentinel), jnp.pad(~same, (1, 0), constant_values=True)
+
+    return jax.lax.cond(alias | invalid, exact, verified)
+
+
 def _rank11_stream3_order(words, keys, key_planes):
     """Compare route7/hash32/rank11/lane14, with a full local fallback.
 
@@ -875,7 +920,7 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
         peer = jnp.zeros((world_size - 1, 128), jnp.uint32)
         return _neutral_records(wire_width), local, peer, peer
 
-    def generic(*, rank11=False):
+    def generic(*, rank11=False, projected=False):
         key_parts = (words[:4], words[6:7])
         key_order = (4, 3, 2, 1, 0, 5, 6)
         if not implicit:
@@ -887,11 +932,16 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
             with jax.named_scope('s3_checked_rank11'):
                 return _rank11_stream3_order(words, compact, planes)
 
+        def projected_order(compact, planes):
+            with jax.named_scope('s3_checked_projection'):
+                return _projected_stream3_order(words, compact, planes, bins=bins, buckets=buckets)
+
+        native = projected_order if projected else (rank11_order if rank11 else None)
         return _select_hash_winners(
             keys, live, key_order, widths,
-            lambda keys, survivor: pack(keys[0 if rank11 else 4], keys[-1], survivor), empty,
+            lambda keys, survivor: pack(keys[0 if native else 4], keys[-1], survivor), empty,
             interpret=interpret, prepare_sort=add_route, native_sort_limit=16384,
-            compact_by_sort=native_pack, native_order=rank11_order if rank11 else None)
+            compact_by_sort=native_pack, native_order=native)
 
     if ordinal_key_bounds is None:
         return generic()
@@ -899,6 +949,10 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
     if (native_pack and buckets <= 1 << 7 and 0 < pitch <= capacity <= 1 << 14
             and os.environ.get('TPUBS_EXPERIMENTAL_S3_RANK11') == '1'):
         return generic(rank11=True)
+    if (native_pack and hash_prefix_min_width is None and 0 < bins <= 0xffffffff
+            and 0 < pitch <= capacity <= MAX_CANDIDATE_CAPACITY
+            and (buckets - 1).bit_length() + max(0, int(bins).bit_length() + ordinal_bits - 32) <= 32):
+        return generic(projected=True)
     if not fits_score_ordinal(bins, pitch, capacity):
         return generic()
 

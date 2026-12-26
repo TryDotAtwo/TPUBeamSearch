@@ -190,7 +190,8 @@ def test_directory_ordinal_key_matches_payload_order_and_falls_back(monkeypatch)
     checked_prefix = jax.jit(lambda w, m: sender(
         w, None, m, bounds=(bins, pitch), prefix_min_width=8192))
     implicit_wide = jax.jit(lambda w, m: sender(w, None, m, bounds=(bins, capacity)))
-    for compute, args, planes in ((run, (words, None, mask), 6),
+    # The implicit sender retains the full hash, score and ordinal for its exact retry.
+    for compute, args, planes in ((run, (words, None, mask), 7),
                                   (checked_prefix, (words, mask), 6),
                                   (implicit_wide, (words, mask), 7)):
         for got, want in zip(compute(*args), expected, strict=True):
@@ -227,7 +228,8 @@ def test_directory_ordinal_key_matches_payload_order_and_falls_back(monkeypatch)
         assert np.any(wire[4] == pitch - 1)
 
 
-def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypatch):
+@pytest.mark.parametrize("variant", ["rank11", "projected"])
+def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypatch, variant):
     # Fill all 14 lane bits. The largest exact BF16 code that still
     # fits the 11-bit rank can collide with the *low* padding sentinel.
     top_score = int(np.uint32(0x4a7f0000).view(np.float32))
@@ -259,11 +261,11 @@ def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypa
     words[6, 200] = maximum
     words[6, pitch:] = maximum
 
-    def sender(w, valid, limit):
+    def sender(w, valid, limit, *, bounds=None):
         return module.pack_stream3_shard_directory(
             w, None, jnp.array([capacity], jnp.uint32), limit,
             local_rank=2, world_size=8, shard_count=16, valid_mask=valid,
-            ordinal_key_bounds=(bins, pitch))
+            ordinal_key_bounds=bounds)
 
     monkeypatch.delenv('TPUBS_EXPERIMENTAL_S3_RANK11', raising=False)
     mask = np.zeros((1, capacity), np.uint32)
@@ -272,15 +274,17 @@ def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypa
     # Distinguish a real short sort from an implementation always taking
     # the exact branch. The callbacks observe the executed XLA branches.
     seen = []
-    for name in ('_rank11_stream3_order', '_native_sort_keys'):
+    verifier = f'_{variant}_stream3_order'
+    for name in (verifier, '_native_sort_keys'):
         def observe(*args, fn=getattr(module, name), tag=name):
             jax.debug.callback(lambda: seen.append(tag), ordered=True)
             return fn(*args)
         monkeypatch.setattr(module, name, observe)
-    monkeypatch.setenv('TPUBS_EXPERIMENTAL_S3_RANK11', '1')
+    if variant == 'rank11':
+        monkeypatch.setenv('TPUBS_EXPERIMENTAL_S3_RANK11', '1')
     # The switch is read when tracing. A fresh function avoids reusing
     # the already traced baseline in this process.
-    candidate = jax.jit(lambda w, m, upper: sender(w, m, upper))
+    candidate = jax.jit(lambda w, m, upper: sender(w, m, upper, bounds=(bins, pitch)))
 
     def check(records, maximum_score=maximum, *, fallback=False, empty=False):
         upper = jnp.array([maximum_score], jnp.uint32)
@@ -288,7 +292,7 @@ def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypa
         for got, want in zip(actual, baseline(records, mask, upper), strict=True):
             np.testing.assert_array_equal(got, want)
         jax.effects_barrier()
-        expected = [] if empty else ['_rank11_stream3_order']
+        expected = [] if empty else [verifier]
         if fallback:
             expected.append('_native_sort_keys')
         assert seen == expected
@@ -305,14 +309,21 @@ def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypa
         np.testing.assert_array_equal(wire[4, wire[3] == 8], [98])
 
     words[6, pitch - 1] = top_score
-    check(words, fallback=True)  # hi, rank and lane all end in ones
+    check(words, fallback=variant == 'rank11')  # the full integer comparator keeps all scores
+    if variant == 'projected':
+        # Low sorted word becomes all ones without the row being padding.
+        words[6, pitch - 1] = (1 << 18) - 1
+        wire = check(words)
+        np.testing.assert_array_equal(wire[4, wire[3] == maximum], [pitch - 1])
+        words[6, pitch - 1] = bins  # never allow overflow into the hash prefix
+        check(words, fallback=True)
     words[6, pitch - 1] = 307200
     mask[0, 3] = 1
     wire = check(words, fallback=True)
     np.testing.assert_array_equal(wire[4, wire[3] == maximum], [5, 3])
     mask[0, 3] = 0
     words[6, 8] = 257  # Unchecked rank would tie 256 and incorrectly prefer lane 8.
-    wire = check(words, fallback=True)
+    wire = check(words, fallback=variant == 'rank11')
     np.testing.assert_array_equal(wire[4, wire[3] == 8], [98])
     check(words, 256)  # The threshold removed the incompatible score.
 

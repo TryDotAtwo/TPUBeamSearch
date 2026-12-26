@@ -87,6 +87,7 @@ jobs:
           tests/test_beam_permutation_search.py::test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon
           tests/test_beam_external_stream3.py::test_directory_wire_fills_aligned_span_of_narrow_sort[implicit-prime-routing]
           tests/test_beam_external_stream3.py::test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup
+          tests/test_beam_external_stream3.py::test_directory_ordinal_key_matches_payload_order_and_falls_back
           tests/test_beam_permutation_search.py::test_maximum_named_beam_fits_exactly_at_layout_limits
           tests/test_beam_permutation_search.py::test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary
           tests/test_beam_permutation_search.py::test_bulk_geometry_compares_larger_banks_with_more_shards
