@@ -49,11 +49,13 @@ The [archived participant run](../TPU_PORT_LEDGER.md#2026-12-14--ordinary-paged9
 
 The [uneven four-chip run](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/fa904371c79e834e532ed7169db5461f0b7f1096/cube555/portable/52000933366/v5e4) reached 8,388,609 inputs and outputs on depths 6–9, with a median of 11.152 s. It checked 42,390,214 links and all final rows. The cold row-40 task took 370.961 s, including compilation. The static phase maximum was 902,103,280 bytes per chip. The largest observed allocator high-water mark was 2,195,072,512 bytes. On eight chips at K=1,048,576 the corresponding values were 264,675,052 and 1,838,152,192 bytes. These differences include runtime and compilation effects. A constant multiplier would not transfer reliably.
 
-In a checkout containing the [capacity API](https://github.com/TryDotAtwo/TPUBeamSearch/commit/39ac7d81bffa1626dc47e269b798795182d02a88), run
+Use the [newer launcher](https://github.com/TryDotAtwo/TPUBeamSearch/blob/3e3a671d3b5818d9a4cee7d641f7e01f0515cf1f/tpubeam.py) for sizing. In a checkout containing the [capacity API](https://github.com/TryDotAtwo/TPUBeamSearch/commit/39ac7d81bffa1626dc47e269b798795182d02a88), run
 
 ```sh
-tpubeam cube555 --row 40 --beam max --max-steps 111 --plan
+uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/3e3a671d3b5818d9a4cee7d641f7e01f0515cf1f/tpubeam.py cube555 --row 40 --beam max --max-steps 111 --plan
 ```
+
+The [Linux launcher check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52004873602) illustrates the distinction. Under an explicit hypothetical 1 GiB budget it found room for 4,276,224 entries on a tiny permutation graph. The orbit bound was four states and the full-input upper bound was zero layers. No search was attempted by this query.
 
 This optional sizing query uses live per-rank limits after loading the weights. Pass `--hbm-budget-bytes` for a tighter cap or an explicit host-side estimate. `estimate_permutation_capacity` shares the actual preparation path up to geometry selection. It returns before creating search calls or allocating a frontier. The report includes `status=estimated`, `hardware_verified=false`, an upper bound on full input layers and the host history budget. It optimizes the represented device-array bound. Neither the host disk capacity nor the time budget is baked into this number.
 

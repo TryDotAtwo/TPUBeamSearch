@@ -15,21 +15,24 @@ on row 40 with all local TPU devices. This command installs an isolated Python
 environment and retrieves the pinned checkpoint and graph automatically.
 
 ```sh
-uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/8e42f77717201f1dfe621cd1ac0bd08edf90db19/tpubeam.py cube555 --row 40 --beam 1048576 --max-steps 4
+uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/3e3a671d3b5818d9a4cee7d641f7e01f0515cf1f/tpubeam.py cube555 --row 40 --beam 1048576 --max-steps 4
 ```
 
-The [Linux installation check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52003391517)
+The [Linux installation check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52004873602)
 runs this URL outside the checkout. It loads the checkpoint with
 `--check-inputs`, solves a small graph on CPU, checks replay and reads
-the measured choice in a fresh process. The [physical run](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/d956a6199d096ac295e1933708892db75dce91ce/cube555/portable/52000927378/v5e8)
-used the same installed search implementation on eight Google Cloud v5e
-chips. The first search includes XLA compilation.
+the measured choice in a fresh process. The [earlier physical run](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/d956a6199d096ac295e1933708892db75dce91ce/cube555/portable/52000927378/v5e8)
+used the [preceding release](https://github.com/TryDotAtwo/TPUBeamSearch/blob/8e42f77717201f1dfe621cd1ac0bd08edf90db19/tpubeam.py) on eight Google Cloud v5e chips. The first search includes XLA compilation.
 Keep the private cache directory between runs. A cached program is specific
 to the executable, device topology, versions and compiler flags.
 
 * Repeat `--row` to reuse the same session. `--output result.json` saves
   geometry, devices, paths and independent solution replay results.
-* `--plan` prepares on the target without running a search. `--timings`
+* Replace the numeric beam with `--beam max --plan` to estimate the largest
+  device-array layout after loading the model. The JSON reports the width,
+  history space and whether the graph can rule out filling the beam. The
+  estimate cannot establish physical capacity or memory for XLA temporaries.
+* `--plan` with a numeric width prepares on the target without running a search. `--timings`
   includes publication and pending history transfers in each depth.
   `--verify-frontier` additionally audits every accepted link, checks surplus
   balancing and replays all final rows. It reads data back and can cost
