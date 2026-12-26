@@ -8,12 +8,20 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = ["jax>=0.10", "numpy>=1.26"]
 
+[project.scripts]
+tpubeam = "tpu_beam_search.cli:main"
+
 [project.optional-dependencies]
+tpu = ["jax==0.10.2", "jaxlib==0.10.2", "libtpu==0.0.42.1", "zstandard==0.25.0"]
+cube555 = ["torch>=2.8"]
 test = ["pytest>=8"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+tpu_beam_search = ["_data/*.tar.gz"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

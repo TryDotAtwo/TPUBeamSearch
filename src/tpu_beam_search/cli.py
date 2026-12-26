@@ -1,0 +1,218 @@
+"""Installed public search. No checkout or benchmark imports required."""
+import argparse
+from collections import Counter
+from dataclasses import asdict
+from importlib.metadata import PackageNotFoundError, version
+import json
+import os
+from pathlib import Path
+import sys
+from time import perf_counter
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .beam_permutation_search import local_tpu_mesh, prepare_permutation_search
+from .beam_remote_exchange import packed_peer_wave
+
+
+def _release(name):
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
+class Events:
+    """JAX elapsed events include cache loads. They need not be disjoint."""
+    def __init__(self):
+        self.counters = Counter()
+
+    def duration(self, name, seconds, **kw):
+        if name.startswith("/jax/core/compile/"):
+            self.counters[name.rsplit("/", 1)[1]] += seconds
+            if name.endswith("/backend_compile_duration"):
+                self.counters["backend_events"] += 1
+
+    def event(self, name, **kw):
+        if name in ("/jax/compilation_cache/cache_hits",
+                    "/jax/compilation_cache/compile_requests_use_cache"):
+            self.counters[name.rsplit("/", 1)[1]] += 1
+
+    def __enter__(self):
+        jax.monitoring.register_event_duration_secs_listener(self.duration)
+        jax.monitoring.register_event_listener(self.event)
+        return self
+
+    def __exit__(self, *args):
+        jax.monitoring.unregister_event_duration_listener(self.duration)
+        jax.monitoring.unregister_event_listener(self.event)
+
+
+def _devices(mesh):
+    result = []
+    for d in mesh.devices.flat:
+        stats = d.memory_stats() or {}
+        result.append(dict(id=d.id, kind=d.device_kind, platform=d.platform,
+                           coords=list(getattr(d, "coords", ())),
+                           allocator={k: int(stats[k]) for k in (
+                               "peak_bytes_in_use", "bytes_in_use", "bytes_limit") if k in stats}))
+    return result
+
+
+def _hamming_q(states, inverse_goals):
+    # H(x[g], goal) = H(x, goal[g^-1]). Share the parent across actions.
+    return jnp.sum(states[:, None, :] != inverse_goals[None, :, :], axis=-1, dtype=jnp.uint32)
+
+
+def _graph(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    moves = data["generators"]
+    if not isinstance(moves, dict) or not moves or not all(moves):
+        raise ValueError("generators must map nonempty action names to permutations")
+    goal = np.asarray(data["goal"])
+    generators = np.asarray(list(moves.values()))
+    if (goal.ndim != 1 or generators.shape != (len(moves), goal.size)
+            or not np.issubdtype(generators.dtype, np.integer)
+            or not np.all(np.sort(generators, axis=1) == np.arange(goal.size))):
+        raise ValueError("each generator must permute all goal positions")
+    return tuple(moves), generators, goal, [("start", data["start"])]
+
+
+def _parser():
+    parser = argparse.ArgumentParser(prog="tpubeam",
+        description="Search one single-host TPU mesh with exact solution replay.")
+    sub = parser.add_subparsers(dest="task", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--beam", required=True, type=int, help="global beam width")
+    common.add_argument("--max-steps", required=True, type=int, help="total depth limit")
+    common.add_argument("--cache-dir", type=Path, help="private persistent inputs and JAX cache")
+    common.add_argument("--history-dir", type=Path, help="write accepted history to disk")
+    common.add_argument("--timings", action="store_true", help="time each depth through history readiness")
+    common.add_argument("--output", type=Path, help="also save the JSON result")
+    common.add_argument("--plan", action="store_true", help="prepare on this target without searching")
+    solve = sub.add_parser("solve", parents=[common], help="labelled permutation graph with Hamming Q")
+    solve.add_argument("graph", type=Path, help="JSON with goal, start and ordered generators")
+    solve.add_argument("--cpu", action="store_true", help="single CPU Pallas interpreter for small tasks")
+    cube = sub.add_parser("cube555", parents=[common], help="released ResMLPQ and competition inputs")
+    cube.add_argument("--row", action="append", type=int, default=[], help="initial_state_id, repeatable")
+    cube.add_argument("--scramble", type=int, help="also solve a reproducible generated scramble")
+    cube.add_argument("--seed", type=int)
+    cube.add_argument("--release", type=Path, help="offline copy of the pinned cube555-inputs.zip")
+    cube.add_argument("--check-inputs", action="store_true", help="load and verify the model and rows on CPU")
+    return parser
+
+
+def _run(args, events):
+    started = perf_counter()
+    root = args.cache_dir or (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tpubeam")
+    cache = os.environ.get("JAX_COMPILATION_CACHE_DIR") or str(root / "xla")
+    jax.config.update("jax_compilation_cache_dir", cache)
+    cpu = getattr(args, "cpu", False)
+    checking = getattr(args, "check_inputs", False)
+    if checking or cpu:
+        jax.config.update("jax_platforms", "cpu")
+        mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    else:
+        mesh = local_tpu_mesh()
+    result = dict(task=args.task, requested_beam=args.beam, max_steps=args.max_steps,
+                  versions={p: _release(p) for p in ("tpu-beam-search", "jax", "jaxlib", "libtpu")},
+                  devices=_devices(mesh), searches=[])
+    if args.task == "cube555":
+        from .cube555_inputs import CHECKPOINT_SHA, cube_problem, load_model, prepare_inputs
+        from .artgor_exact_inference import ArtgorExactConfig, prepare_artgor_exact_inference
+        payload = prepare_inputs(root / "cube555", release=args.release)
+        names, moves, goal, tasks = cube_problem(payload, args.row, scramble=args.scramble, seed=args.seed)
+        params = load_model(payload)
+        result.update(checkpoint=CHECKPOINT_SHA, scorer="resmlpq_bf16", tasks=[t[0] for t in tasks])
+        # Use the same validated row tile for prefix and head. The two
+        # dispatches preserve the rounding boundary of this checkpoint.
+        config = ArtgorExactConfig(precision="bf16", prefix_bm=ArtgorExactConfig().head_bm)
+        scorer, weights, arch = prepare_artgor_exact_inference(
+            params, mesh=mesh, config=config, state_storage_len=len(goal), interpret=checking)
+        if (arch.STATE_LEN, arch.MOVE_COUNT) != (len(goal), len(names)):
+            raise ValueError("released model disagrees with the puzzle")
+        del params
+        if checking:
+            jax.block_until_ready(weights)
+            result.update(status="inputs_verified", seconds=perf_counter() - started)
+            return result
+        options = dict(reuse_frontier=True, packed_frontier_moves=True)
+    else:
+        names, moves, goal, tasks = _graph(args.graph)
+        scorer, weights = _hamming_q, goal[np.argsort(moves, axis=1)].astype(np.uint8)
+        options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
+        result.update(scorer="hamming_q")
+    session = prepare_permutation_search(
+        moves, goal, scorer, weights, mesh=mesh, beam_width=args.beam,
+        max_steps=args.max_steps, solution_mode="first", **options)
+    plan, structure = session.geometry, session.structure
+    result.update(geometry=asdict(plan), setup_seconds=perf_counter() - started,
+                  prepare_events=dict(events.counters),
+                  peer_wave=packed_peer_wave(mesh) if mesh.size > 1 else 0,
+                  graph=dict(orbit_sizes=list(map(len, structure.orbits)),
+                             support=list(structure.supports), actions=len(names),
+                             distinct_action_bound=structure.effective_actions,
+                             state_upper_bound=str(structure.state_upper_bound),
+                             s2="delta" if session.sparse_s2 else "dense"))
+    if args.plan:
+        result.update(status="prepared")
+        return result
+    for name, start in tasks:
+        layers = []
+        before = events.counters.copy()
+        last = before
+
+        def observe(row):
+            nonlocal last
+            row["events"] = dict(events.counters - last)
+            last = events.counters.copy()
+            # Only emit scalar progress. Do not retain a JAX buffer.
+            print(json.dumps(dict(task=name, layer=row)), file=sys.stderr, flush=True)
+            layers.append(row)
+
+        began = perf_counter()
+        outcome, solutions = session.search(
+            start, history_directory=args.history_dir, on_depth=observe if args.timings else None)
+        outcome.published.history.wait_for_transfers()
+        elapsed = perf_counter() - began
+        paths = [[names[int(i)] for i in s.path.moves] for s in solutions]
+        if outcome.status == "already_at_goal":
+            paths = [[]]
+        result["searches"].append(dict(
+            task=name, status=outcome.status, counts=list(map(int, outcome.published.counts)),
+            depth=int(outcome.published.depth), seconds=elapsed, layers=layers, paths=paths,
+            replayed=len(paths), events=dict(events.counters - before)))
+        result["devices"] = _devices(mesh)
+        # Never hold the previous arena during another independent start.
+        del outcome, solutions
+        if result["searches"][-1]["status"] in ("error", "solved_overflow"):
+            result.update(status="failed", seconds=perf_counter() - started)
+            return result
+    result.update(status="complete", seconds=perf_counter() - started)
+    return result
+
+
+def main():
+    parser = _parser()
+    args = parser.parse_args()
+    if args.beam <= 0 or args.max_steps < 0:
+        parser.error("--beam must be positive and --max-steps nonnegative")
+    if args.task == "cube555":
+        if not args.row and args.scramble is None:
+            parser.error("supply --row or --scramble")
+        if len(set(args.row)) != len(args.row):
+            parser.error("--row values must be distinct")
+        if args.scramble is not None and (args.scramble < 1 or args.seed is None or args.seed < 0):
+            parser.error("--scramble requires a positive length and a nonnegative --seed")
+        if args.check_inputs and args.plan:
+            parser.error("--check-inputs and --plan are separate modes")
+    with Events() as events:
+        result = _run(args, events)
+    text = json.dumps(result, allow_nan=False)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return int(result["status"] == "failed")

@@ -55,7 +55,7 @@ jobs:
       - name: Check recovery on lost creation response and incomplete pair
         if: steps.settings.outputs.mode == 'prepare'
         run: python3 -B ops/tpu/test_flow.py
-      - name: Load the pinned model and parse both scale commands on hosted Linux
+      - name: Verify requested entry on hosted Linux
         if: steps.settings.outputs.mode == 'prepare' || steps.settings.outputs.mode == 'search'
         env:
           JAX_PLATFORMS: cpu
@@ -63,7 +63,11 @@ jobs:
         run: |
           bash ops/tpu/runtime.sh "$RUNNER_TEMP/runtime"
           python="$RUNNER_TEMP/runtime/venv/bin/python"
-          "$python" -B ops/tpu/paired.py check "$RUNNER_TEMP/cube"
+          if [[ $(jq -r .workload ops/tpu/request.json) == portable ]]; then
+            bash ops/tpu/check_cli.sh "$RUNNER_TEMP/runtime"
+          else
+            "$python" -B ops/tpu/paired.py check "$RUNNER_TEMP/cube"
+          fi
   hub:
     needs: inputs
     if: needs.inputs.outputs.mode == 'check'

@@ -191,14 +191,19 @@ class PermutationSearchSession:
             self._first_request.take()  # A live calibration changes the prepared reader.
         return tune(storage, published.counts, paired_interleaved_measure)
 
-    def search(self, start, *, history_directory=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
+    def search(self, start, *, history_directory=None, on_depth=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
         """Return the ordinary search result and byte-verified logical paths.
 
         ``history_directory`` optionally retains accepted history in unique
         file-backed storage beneath that directory, instead of accumulating
         the preceding generations in anonymous host RAM. It is a runtime
         storage choice and does not change compiled search shapes.
+        A callback in ``on_depth`` requests synchronized per-depth timings,
+        including the pending history copy. Such runs are not training
+        observations for untouched searches.
         """
+        if on_depth is not None and not callable(on_depth):
+            raise TypeError("on_depth must be callable")
         start = _byte_state(start, 'start')
         if start.shape != self._goal.shape:
             raise ValueError('start must match the logical goal width')
@@ -226,9 +231,13 @@ class PermutationSearchSession:
                 extra_depths=extra_depths, max_solutions=max_solutions, rank_count=self.geometry.rank_count,
                 move_count=self._generators.shape[0], replay=replay)
         clock = self._first_request.take() if self._first_request is not None else None
+        extra = {} if on_depth is None else {'on_depth': on_depth}
+        if on_depth is not None:
+            clock = None
         result = self._session._search_from_root(
             start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
-            solution_collection=collection, stop_on_depth_hit=self._first and self.geometry.rank_count > 1)
+            solution_collection=collection, stop_on_depth_hit=self._first and self.geometry.rank_count > 1,
+            **extra)
         if self._first:
             result = _select_first_hit(result, self._session.k1_neighborhood)
         solutions = (replay(result) if collection is None or result.status == 'already_at_goal'
@@ -237,7 +246,17 @@ class PermutationSearchSession:
         return result, solutions
 
 
-def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, beam_width,
+def local_tpu_mesh():
+    """Use all TPU chips of a single host. Publication requires addressable ranks."""
+    devices = tuple(jax.devices())
+    if not devices or any(device.platform != 'tpu' for device in devices):
+        raise RuntimeError('No TPU backend. Use a TPU runtime or pass an explicit interpreter mesh.')
+    if jax.process_count() != 1 or len(devices) != jax.local_device_count():
+        raise ValueError('This search requires a single host with all TPU ranks addressable.')
+    return Mesh(np.asarray(devices), ('core',))
+
+
+def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=None, beam_width,
                                max_steps, score_scale=1024, score_max_q=300.0,
                                touch_bfs_radius=0, touch_bfs_max_entries=1_048_576,
                                parents_per_slot=None, shard_count=None, rings_per_consume=None,
@@ -323,6 +342,8 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         raise TypeError('score_ring must be callable')
     if not isinstance(score_mode, str) or score_mode not in ('parent_q', 'scalar_children'):
         raise ValueError("score_mode must be 'parent_q' or 'scalar_children'")
+    if mesh is None:
+        mesh = local_tpu_mesh()
     if not isinstance(mesh, Mesh) or mesh.axis_names != ('core',) or mesh.is_multi_process:
         raise ValueError('mesh must be a single-host JAX Mesh with the single axis core')
     if type(stop_on_found) is not bool:
