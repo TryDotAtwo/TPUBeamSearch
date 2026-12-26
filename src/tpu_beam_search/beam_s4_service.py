@@ -37,14 +37,14 @@ def claim_s4_job(controls, epoch, *, capacity, clean_ready_threshold,
 
 def commit_s4_job(resident, ha, hb, claimed, version, epoch, slot, threshold, *,
                   bins, canonical_bank_tail=False, compact_histograms=False,
-                  interpret=False):
+                  interpret=False, ordinal_domain=None):
     """Run the reserved S4 sibling and publish its updated control words."""
     physical = jnp.zeros((4, 128), jnp.uint32).at[:, 0].set(jnp.stack((
         claimed[slot, 0], claimed[slot + 2, 0], claimed[slot + 4, 0], version)))
     resident, ha, hb, done = pallas_run_reserved_s4(
         resident, ha, hb, physical, threshold, bins=bins,
         canonical_bank_tail=canonical_bank_tail, compact_histograms=compact_histograms,
-        interpret=interpret)
+        interpret=interpret, ordinal_domain=ordinal_domain)
 
     # These values depend on the completed records and histogram publication.
     control = (claimed.at[slot, 0].set(done[0, 0])
@@ -57,7 +57,8 @@ def commit_s4_job(resident, ha, hb, claimed, version, epoch, slot, threshold, *,
 def pallas_service_s4_pair(a,b,controls,hist_a,hist_b,active,epoch,threshold,*,
                            bins,clean_ready_threshold,dirty_trigger,receive_reserve=0,
                            force_dirty=False,force_clean=False,force_buffer=None,
-                           compact_histograms=False,canonical_bank_tail=False,interpret=False):
+                           compact_histograms=False,canonical_bank_tail=False,interpret=False,
+                           ordinal_domain=None):
     """Run at most one S4 job without extracting runtime counts on the host.
 
     Hist A/B are tuples of two [1,padded_bins] arrays, one per physical sibling.
@@ -92,7 +93,7 @@ def pallas_service_s4_pair(a,b,controls,hist_a,hist_b,active,epoch,threshold,*,
             resident,ha,hb,control,version,next_epoch = commit_s4_job(
                 (a,b)[slot],hist_a[slot],hist_b[slot],claimed,active[0,slot],epoch,slot,threshold,
                 bins=bins,compact_histograms=compact_histograms,
-                canonical_bank_tail=canonical_bank_tail,interpret=interpret)
+                canonical_bank_tail=canonical_bank_tail,interpret=interpret,ordinal_domain=ordinal_domain)
             new_active = active.at[0,slot].set(version)
             residents = (resident,b) if slot == 0 else (a,resident)
             new_ha = (ha,hist_a[1]) if slot == 0 else (hist_a[0],ha)

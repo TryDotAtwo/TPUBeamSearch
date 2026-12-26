@@ -103,14 +103,14 @@ def make_stream_round_call(mesh, *, bins,period,clean_ready_threshold,dirty_trig
         bank_capacity=bank_capacity,resident_reserve=resident_reserve,shard_count=shard_count,
         compact_histograms=compact_histograms,canonical_bank_tail=canonical_bank_tail,
         pin_write_buffer=not staged_s4,
-        interpret=interpret)
+        ordinal_domain=ordinal_domain, interpret=interpret)
     final_preflight = make_stream3_preflight_call(mesh,bins=bins,
         candidate_capacity=candidate_capacity,receive_capacity=receive_capacity,
         clean_ready_threshold=clean_ready_threshold,dirty_trigger=dirty_trigger,
         period=period,interpret=interpret,required_capacity=0,
         max_live_candidates=max_live_candidates,bank_capacity=bank_capacity,
         resident_reserve=resident_reserve,shard_count=shard_count,
-        force_request2=True,reserve_after_update=False,
+        force_request2=True,reserve_after_update=False,ordinal_domain=ordinal_domain,
         compact_histograms=compact_histograms,canonical_bank_tail=canonical_bank_tail)
     service = make_s4_s5_service_call(mesh,bins=bins,period=period,
         clean_ready_threshold=clean_ready_threshold,dirty_trigger=dirty_trigger,

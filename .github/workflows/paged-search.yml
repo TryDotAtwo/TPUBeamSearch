@@ -22,6 +22,9 @@ on:
       - 'src/tpu_beam_search/beam_remote_exchange.py'
       - 'src/tpu_beam_search/beam_search_geometry.py'
       - 'src/tpu_beam_search/beam_s4_merge.py'
+      - 'src/tpu_beam_search/beam_s4_commit.py'
+      - 'src/tpu_beam_search/beam_s4_service.py'
+      - 'src/tpu_beam_search/beam_stream3_preflight.py'
       - 'src/tpu_beam_search/beam_s4_s5_service.py'
       - 'tests/test_beam_s4_s5_service.py'
       - 'src/tpu_beam_search/beam_search_observations.py'
@@ -59,6 +62,7 @@ jobs:
       - run: >-
           python -m pytest -q -rs
           tests/test_beam_s4_s5_service.py::test_s4_ordinal_domain_preserves_full_winners_and_detects_hidden_collision
+          tests/test_beam_s4_s5_service.py::test_pressure_sort_keeps_the_best_origin_across_the_clean_boundary
           tests/test_beam_s4_s5_service.py::test_eight_rank_service_traces_expected_abi
           tests/test_beam_permutation_search.py::test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve
           tests/test_beam_permutation_search.py::test_structural_work_counts_every_shard_and_exact_key_word_limit

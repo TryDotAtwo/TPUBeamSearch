@@ -8,7 +8,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from .beam_s4_histogram import compact_score_histogram, pallas_score_histogram
-from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, sort_s4_batch
+from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, plan_s4_ordinals, sort_s4_batch
 
 
 # Preserve the existing large-span packed path and its bounded passes.
@@ -42,7 +42,7 @@ def switch_s4_sort_width(capacity, count, branch_for_width, *args):
 
 
 def make_s4_winner_selector(*, interpret, packed_sort_tile_candidates=128,
-                            direct_packed_reconstruction=False):
+                            direct_packed_reconstruction=False, ordinal_domain=None, bins=None):
     from .beam_external_sort import pallas_external_stream4_dedup
 
     # Share the traced sort across full and dirty-only jobs of the same width.
@@ -51,6 +51,28 @@ def make_s4_winner_selector(*, interpret, packed_sort_tile_candidates=128,
         packed_sort_tile_candidates=packed_sort_tile_candidates,
         direct_packed_reconstruction=direct_packed_reconstruction),
         static_argnames=('interpret', 'pack_wide_provenance'))
+    if ordinal_domain is not None:
+        ranks, moves, parents = ordinal_domain
+        wide = sort_records
+
+        # A pressure drain can sort only a dirty run before merging with
+        # certified clean rows. Use the ordinal bits of that run, not the
+        # physical bank. Out-of-domain rows and hash inversions still retry
+        # the complete comparator in sort_s4_batch.
+        @partial(jax.jit, static_argnames=('interpret', 'pack_wide_provenance'))
+        def sort_records(words, count, cutoff, *, interpret, pack_wide_provenance=False):
+            span = words.shape[1]
+            layout = (plan_s4_ordinals(span, bins=bins, ranks=ranks, moves=moves, parents=parents)
+                      if span < WIDE_PACKED_SORT_START else None)
+            if layout is None:
+                return wide(words, count, cutoff, interpret=interpret,
+                            pack_wide_provenance=pack_wide_provenance)
+            with jax.named_scope(f's4_drain_native_{span // 1024}k'):
+                rows, sizes = sort_s4_batch(
+                    words[None], jnp.zeros_like(count), count, cutoff,
+                    eight_rank_routes=layout.rank_bits > 2, ordinal_layout=layout)
+                return rows[0], sizes[0]
+
     return partial(_select_s4_winners, sort_records=sort_records, interpret=interpret)
 
 
@@ -103,10 +125,11 @@ def _select_s4_winners(words, count, clean_count, cutoff, *, dirty_width,
 
 def make_s4_record_preparer(*, bins, compact_histograms, interpret, pack_wide_provenance=False,
                             packed_sort_tile_candidates=128, direct_packed_reconstruction=False,
-                            native_merge_32k=False):
+                            native_merge_32k=False, ordinal_domain=None):
     select = make_s4_winner_selector(interpret=interpret,
         packed_sort_tile_candidates=packed_sort_tile_candidates,
-        direct_packed_reconstruction=direct_packed_reconstruction)
+        direct_packed_reconstruction=direct_packed_reconstruction,
+        ordinal_domain=ordinal_domain, bins=bins)
 
     def prepare(words, count, clean_count, cutoff, *, dirty_width):
         records, unique = select(words, count, clean_count, cutoff, dirty_width=dirty_width,
@@ -124,7 +147,7 @@ def make_s4_record_preparer(*, bins, compact_histograms, interpret, pack_wide_pr
 
 def pallas_run_reserved_s4(resident,a,b,control,threshold,*,bins,
                            canonical_bank_tail=False,compact_histograms=False,
-                           interpret=False):
+                           interpret=False,ordinal_domain=None):
     """Execute one exclusively reserved physical buffer; no host count read.
 
     Caller sets processing before entry, excludes sibling S4 jobs and passes a
@@ -135,7 +158,8 @@ def pallas_run_reserved_s4(resident,a,b,control,threshold,*,bins,
     capacity = resident.shape[1]
     live = (control[0,0] + control[1,0])[None]
     prepare_records = make_s4_record_preparer(
-        bins=bins, compact_histograms=compact_histograms, interpret=interpret)
+        bins=bins, compact_histograms=compact_histograms, interpret=interpret,
+        ordinal_domain=ordinal_domain)
 
     def for_width(width, dirty_width):
         def run(words, count, clean_count, cutoff):

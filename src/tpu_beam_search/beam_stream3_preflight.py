@@ -226,7 +226,7 @@ def _pressure_drains(bounded_pressure):
 
 def _drain_pair_buffers(state,threshold,*,bins,clean_ready_threshold,
                         dirty_trigger,mode,interpret,compact_histograms=False,
-                        canonical_bank_tail=False):
+                        canonical_bank_tail=False,ordinal_domain=None):
     """Drain both A/B siblings per shard in one staged device loop."""
     shards = state.controls.shape[0]
     if not 1 <= shards <= MAX_LOGICAL_SHARDS:
@@ -256,7 +256,7 @@ def _drain_pair_buffers(state,threshold,*,bins,clean_ready_threshold,
                 dirty_trigger=dirty_trigger,
                 force_dirty=(mode in ('dirty','final')),force_clean=(mode in ('clean','final')),
                 force_buffer=physical_buffer,compact_histograms=compact_histograms,
-                canonical_bank_tail=canonical_bank_tail,
+                canonical_bank_tail=canonical_bank_tail,ordinal_domain=ordinal_domain,
                 interpret=interpret)
             pair,epoch = result[:6],result[6]
             jobs.append(result[7][0, 0])
@@ -450,7 +450,7 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
                                 resident_reserve=0,
                                 force_request2=False,reserve_after_update=True,
                                 compact_histograms=False,canonical_bank_tail=False,
-                                pin_write_buffer=True,shard_count=64):
+                                pin_write_buffer=True,shard_count=64,ordinal_domain=None):
     """Reserve local plus incoming capacity, flushing and retrying on request2.
 
     Request 0/1/2 is reduced by the existing peer-offset MAX schedule. A
@@ -628,7 +628,7 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
                 state,old_threshold,bins=bins,
                 clean_ready_threshold=clean_ready_threshold,
                 dirty_trigger=dirty_trigger,mode='dirty',compact_histograms=compact_histograms,
-                canonical_bank_tail=canonical_bank_tail,
+                canonical_bank_tail=canonical_bank_tail,ordinal_domain=ordinal_domain,
                 interpret=interpret)
             dirty_state = restore_selector(dirty_state,state)
             common_dirty_error = agree(dirty_error)

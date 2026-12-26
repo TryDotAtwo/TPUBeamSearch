@@ -6,6 +6,35 @@ import pytest
 from test_beam_s4_service import fixture
 
 
+def test_pressure_sort_keeps_the_best_origin_across_the_clean_boundary():
+    from tpu_beam_search.beam_s4_commit import make_s4_record_preparer
+
+    # The input needs more than a 32K sort, the dirty suffix fits 32K.
+    # The last dirty row collides with the last clean row at the same score.
+    clean = dirty = 16385
+    width = 65536
+    total = clean + dirty
+    rows = np.zeros((8, width), np.uint32)
+    rows[3, :clean] = np.arange(1, clean + 1)
+    rows[3, clean:total] = np.arange(total - 1, clean - 1, -1)
+    rows[4, :total] = 99
+    rows[6, :total] = 7
+    rows[4, total - 1] = 5
+    rows[7, total - 1] = 0x3021d
+    rows[6, clean] = 8  # cutoff is inclusive at seven
+    # Zero padding would win if any row escaped the dirty count.
+    prepare = make_s4_record_preparer(
+        bins=9, compact_histograms=True, interpret=False, ordinal_domain=(4, 30, 1 << 22))
+    records, histogram, count = map(np.asarray, prepare(
+        jnp.asarray(rows), jnp.uint32([total]), jnp.uint32(clean),
+        jnp.uint32([7]), dirty_width=32768))
+    expected = np.concatenate((rows[:, :clean-1], rows[:, total-1:clean:-1]), axis=1)
+    assert int(count[0, 0]) == expected.shape[1] == total - 2
+    np.testing.assert_array_equal(records[:, :total-2], expected)
+    np.testing.assert_array_equal(histogram[0, :total-2], 7)
+    assert histogram[0, total-2] == 0xffffffff and histogram[0, width] == total - 2
+
+
 def inputs():
     abc,ha,hb,active,epoch = fixture()
     pair = (*abc,ha,hb,active)
