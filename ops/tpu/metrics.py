@@ -398,6 +398,7 @@ def portable_result(receipt, destination):
     print("Verified search", TYPE, row["task"], row["paths"], "cold s", row["seconds"])
     print("Geometry", json.dumps(geometry), "peer wave", raw["peer_wave"])
     print("Graph", json.dumps(raw["graph"]))
+    print("TensorCores", json.dumps(raw.get("tensorcores")), "work", json.dumps(raw.get("scorer_work")))
     if sample["task"] != f"scramble-{requested['scramble']}-seed-{requested['seed']}":
         raise ValueError("Unexpected saturation input")
     steps = []
@@ -416,11 +417,22 @@ def portable_result(receipt, destination):
     if not steps:
         raise ValueError("No ready full untraced layer without a backend compilation or load")
     out = select(raw, "requested_beam max_steps versions checkpoint scorer geometry devices "
-                      "graph peer_wave setup_seconds prepare_events seconds delivery_selection")
+                      "graph peer_wave setup_seconds prepare_events seconds delivery_selection "
+                      "tensorcores scorer_work")
     out.update(status="passed", variant="search", run=NAME, source=SHA, accelerator=TYPE, chips=len(coords),
                zone=ZONE, warm_full_layer_sample_depths=[v["depth"] for v in steps],
                warm_full_layer_median_seconds=median(v["seconds"] for v in steps),
                environment_seconds=receipt["prepare_seconds"], llo_flag=receipt.get("llo_flag", False))
+    if out.get("scorer_work"):
+        # Normalize by the complete synchronized layer, never by a kernel
+        # union. This is useful logical work, not a hardware counter.
+        useful = k * out["scorer_work"]["dense_flop_per_parent"] / out["warm_full_layer_median_seconds"]
+        out["useful_dense_flop_per_layer_second"] = useful
+        spec = out.get("tensorcores")
+        if spec:
+            peak = ranks * spec["cores_per_device"] * spec["per_tensorcore"]["bf16_ops_per_second"]
+            if peak > 0:
+                out["useful_dense_fraction_of_peak"] = useful / peak
     out["searches"] = [select(case, "task status counts depth seconds layers paths replayed events")
                        for case in (row, sample)]
     if requested.get("verify_frontier"):

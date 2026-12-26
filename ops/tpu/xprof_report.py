@@ -51,6 +51,7 @@ def timeline(path, links):
                 raise ValueError("missing XLA timeline")
             groups = defaultdict(list)
             phases = defaultdict(list)
+            sorts = defaultdict(list)
             for _, name, start, end in xp._events(data, lines["XLA Modules"][0], names):
                 key = name.split("(", 1)[0]
                 if key in (*xp._PRODUCER, xp._CONSUMER):
@@ -77,12 +78,16 @@ def timeline(path, links):
                                 links[ident].add(phase)
                     if phase:
                         phases[phase].append((start, end))
+                        if phase == "bitonic" and metadata[key][2] is not None:
+                            scope, planes, width = metadata[key][2]
+                            sorts[f"{scope}/{planes}x{width}"].append((start, end))
 
             def summary(by_name):
                 return {k: dict(count=len(v), union_ms=xp._seconds(xp._union(v)) * 1000)
                         for k, v in by_name.items()}
 
             ranks[rank] = dict(modules=summary(groups), ops=summary(phases),
+                               bitonic_by_scope_and_shape=summary(sorts),
                                module_union_ms=xp._seconds(xp._union(
                                    [span for spans in groups.values() for span in spans])) * 1000)
     return ranks
@@ -110,6 +115,7 @@ def registers(tool, path, links):
                 measures[name].append(value)
 
     by_phase = defaultdict(list)
+    static = defaultdict(lambda: defaultdict(int))
     for mod in modules:
         walk(mod)
         phases = set()
@@ -120,11 +126,20 @@ def registers(tool, path, links):
         phase = next(iter(phases)) if len(phases) == 1 else None
         if phase and type(mod.get("unique_registers")) is int:
             by_phase[phase].append(mod["unique_registers"])
+            if type(mod.get("total_instructions")) is int:
+                static[phase]["instructions"] += mod["total_instructions"]
+            for name, count in (mod.get("opcode_histogram") or {}).items():
+                if (type(count) is int and re.fullmatch("OPCODE_(DMA_[A-Z_]+|[A-Z_]*SPILL[A-Z_]*)", name)):
+                    static[phase][name] += count
+            for unit, count in (mod.get("execution_unit_summary") or {}).items():
+                if type(count) is int and unit in ("MXU", "VPU", "SCALAR", "VECTOR", "DMA"):
+                    static[phase][unit] += count
     # Static counts of distinct register names per program. They are
     # neither simultaneous liveness nor runtime spill counters.
     grouped = {k: dict(modules=len(v), min_unique=min(v), max_unique=max(v))
                for k, v in by_phase.items()}
     return dict(status="analyzed", modules=len(modules), unique_registers_by_phase=grouped,
+                static_instruction_counts_by_phase=dict(static),
                 fields={k: dict(observations=len(v), maximum=max(v), total=sum(v))
                         for k, v in measures.items()})
 

@@ -65,6 +65,22 @@ def _devices(mesh):
     return result
 
 
+def _tensorcore_info(mesh):
+    """JAX per-TensorCore specifications, distinct from measured counters."""
+    if any(d.platform != "tpu" for d in mesh.devices.flat):
+        return None
+    from jax.experimental.pallas import tpu as pltpu
+    try:
+        info = pltpu.get_tpu_info()
+        return dict(cores_per_device=int(info.num_cores), per_tensorcore={
+            key: int(getattr(info, key)) for key in (
+                "num_lanes", "num_sublanes", "mxu_column_size", "num_mxus",
+                "num_accumulators", "vmem_capacity_bytes", "smem_capacity_bytes",
+                "hbm_capacity_bytes", "mem_bw_bytes_per_second", "bf16_ops_per_second")})
+    except (AttributeError, ValueError, TypeError, RuntimeError):
+        return None
+
+
 def _hamming_targets(moves, goal):
     # Equal inverse goals imply the same Hamming cost for *every* parent,
     # including when the permutations give different physical children.
@@ -140,7 +156,7 @@ def _run(args, events):
         mesh = local_tpu_mesh()
     result = dict(task=args.task, requested_beam=args.beam, max_steps=args.max_steps,
                   versions={p: _release(p) for p in ("tpu-beam-search", "jax", "jaxlib", "libtpu")},
-                  devices=_devices(mesh), searches=[])
+                  devices=_devices(mesh), tensorcores=_tensorcore_info(mesh), searches=[])
     if args.task == "cube555":
         from .cube555_inputs import CHECKPOINT_SHA, cube_problem, load_model, prepare_inputs
         from .artgor_exact_inference import ArtgorExactConfig, prepare_artgor_exact_inference
@@ -155,6 +171,15 @@ def _run(args, events):
             params, mesh=mesh, config=config, state_storage_len=len(goal), interpret=checking)
         if (arch.STATE_LEN, arch.MOVE_COUNT) != (len(goal), len(names)):
             raise ValueError("released model disagrees with the puzzle")
+        # Count the logical embedding projection, both dense layers of
+        # each residual block and the action head (one MAC = two FLOP).
+        # Lookup, normalization, activation, padding and S2-S5 are excluded.
+        macs = (arch.STATE_LEN * arch.EMBED_DIM * arch.HIDDEN1
+                + 2 * arch.RESIDUAL_COUNT * arch.HIDDEN2 ** 2
+                + arch.HIDDEN2 * arch.MOVE_COUNT)
+        result["scorer_work"] = dict(dense_flop_per_parent=2 * macs,
+                                     prefix_rows=config.prefix_bm, head_rows=config.head_bm,
+                                     head_k=config.head_bk, head_columns=config.head_bn)
         del params
         if checking:
             jax.block_until_ready(weights)
