@@ -3,16 +3,16 @@
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v5e8"
+    "v5e4"
   ],
   "case": {
-    "beam": 1048576,
+    "beam": 8388609,
     "depth": 9,
     "row": 40,
     "scramble": 20,
     "seed": 20261122,
-    "profile": true,
+    "profile": false,
     "verify_frontier": true
   },
-  "previous_commit": "e42aac0892ca041d6389f0ed55ad240fdfd56e67"
+  "previous_commit": "8c9603925f818150ded59dea1e43b8d1201503fa"
 }
