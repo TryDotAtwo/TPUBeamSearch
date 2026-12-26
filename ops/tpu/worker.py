@@ -115,6 +115,18 @@ def run(sha, bucket, launch):
                         receipt["profile"] = json.loads((root / "profile.json").read_text())
                     else:
                         receipt["profile"] = {"status": "unavailable", "reason": type(exc).__name__}
+            if spec.get("estimate_capacity"):
+                # The model is already cached. Size a fresh process only after
+                # recording the measured search, without another search or trace.
+                capacity = root / "capacity.json"
+                try:
+                    step("capacity", [args[0], "cube555", "--row", str(spec["row"]),
+                                      "--cache-dir", str(work), "--plan", "--beam", "max",
+                                      "--max-steps", str(spec["depth"]), "--output", str(capacity)],
+                         180, env=env, cwd=root)
+                    receipt["capacity"] = json.loads(capacity.read_text())
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    receipt["capacity"] = {"status": "unavailable", "reason": type(exc).__name__}
             receipt.update(ok=True, stage="complete")
             return
         step("inputs", [*command, "prepare", str(work)], 240)

@@ -447,6 +447,18 @@ def portable_result(receipt, destination):
         out["verification"]["layers"] = [
             select(layer, "depth count moved history_sha256") for layer in verified["layers"]]
         print("Verified frontier", json.dumps(out["verification"]))
+    if requested.get("estimate_capacity"):
+        capacity = receipt.get("capacity", {})
+        if (capacity.get("status") == "estimated" and capacity.get("requested_beam") == "max"
+                and capacity.get("hardware_verified") is False and capacity.get("searches") == []
+                and capacity.get("geometry", {}).get("rank_count") == ranks
+                and capacity.get("max_steps") == requested["depth"]
+                and capacity.get("checkpoint") == raw.get("checkpoint")):
+            out["capacity"] = select(capacity, "status requested_beam hardware_verified capacity_scope "
+                                    "geometry full_input_layers_upper_bound history_budget")
+        else:
+            out["capacity"] = {"status": "unavailable", "reason": capacity.get("reason", "shape")}
+        print("Capacity estimate", json.dumps(out["capacity"]))
     if requested.get("tune_gather"):
         data = raw.get("gather_choice", {})
         reader = select(data, "selected baseline reason input_depth checked_rows tuning_seconds build_seconds "

@@ -22,6 +22,13 @@ JSON
     --cache-dir "$root/data" --output result.json
 "${cli[@]}" solve graph.json --beam 4 --max-steps 2 --cpu --timings --plan \
     --cache-dir "$root/data" --output plan.json
+if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
+    # Size only. The tiny permutation cannot saturate the device budget.
+    "${cli[@]}" solve graph.json --beam max --max-steps 2 --cpu --plan \
+        --hbm-budget-bytes 1073741824 --cache-dir "$root/data" --output capacity.json
+    jq -e '(.status == "estimated") and (.searches == []) and (.hardware_verified == false)
+      and (.geometry.beam_width > 4) and (.full_input_layers_upper_bound == 0)' capacity.json >/dev/null
+fi
 "$root/venv/bin/python" - <<'PY'
 import json
 result = json.load(open("result.json"))
