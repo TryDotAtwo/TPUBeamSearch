@@ -22,7 +22,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from benchmarks.beam_candidate_xplane_summary import summarize_candidate_xplane
+from benchmarks.beam_candidate_xplane_summary import (
+    summarize_candidate_xplane, summarize_paged_apply_xplane,
+)
 from benchmarks.beam_cube555_model_search_physical_gate import (
     _device_memory_stats,
     _prepare_cube555_scorer,
@@ -1441,6 +1443,19 @@ def run_scale(args, report, target, started):
                 phase_profile["seconds"]["history_wait"] = sample["history_wait_seconds"]
                 # The driver is already synchronized and the layer timer has stopped.
                 phase_profile["request_schedule"] = _request_profile(request_tables, args.final_chunk)
+                # Process native data after readiness, outside the depth timer.
+                # The final trace can only run after all ordinary paired samples.
+                final_trace = phase_profile.get("final_xplane_profile")
+                if final_trace and final_trace["complete"]:
+                    summaries = []
+                    for path in final_trace["native_xplanes"]:
+                        try:
+                            summaries.append(summarize_paged_apply_xplane(
+                                path, expected_ranks=final_trace["expected_device_ranks"]))
+                        except (OSError, ValueError, TypeError) as exc:
+                            summaries.append({"materialize_module_coverage_verified": False,
+                                              "failure_kind": type(exc).__name__})
+                    final_trace["device_summaries"] = summaries
                 sample["paged_phase_profile"] = phase_profile
             report["layers"].append(sample)
             if full:
@@ -1663,7 +1678,7 @@ def main(argv=None):
         if args.paired_reference.resolve() == (args.output / _SCALE_REPORT).resolve():
             parser.error("paired reference must be separate from the new output")
     if args.paired_frontier_directory is not None:
-        if (args.beam == "max" or args.verify_paged_rollback or args.paged_final_trace):
+        if args.beam == "max" or args.verify_paged_rollback:
             parser.error("paired frontier capture requires ordinary numeric layers")
         if args.profile_paged_phases and (args.full_layers < 2 or args.candidate_trace_windows is not None):
             parser.error("paired phase timing needs its own last layer after ordinary samples")

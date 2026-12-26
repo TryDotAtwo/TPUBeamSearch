@@ -15,7 +15,7 @@ ARMS = ("control", "candidate")
 def comparison():
     request = json.loads(Path(__file__).with_name("request.json").read_text())
     kind = request.get("comparison", "combined")
-    if kind not in ("combined", "history", "retirement"):
+    if kind not in ("combined", "history", "retirement", "pressure"):
         raise ValueError("Unknown physical comparison")
     return kind
 
@@ -33,12 +33,15 @@ def options(work, arm, *, output=None):
         "--paired-frontier-directory", str(output / "capture"),
     ]
     kind = comparison()
-    if kind == "retirement" and arm == "control":
+    if ((kind == "retirement" and arm == "control")
+            or (kind == "pressure" and arm == "candidate")):
         # All 16 windows of the separate ninth depth. The three warm
         # measurements and the input snapshot finish before the profiler.
         args.extend(["--candidate-trace-after-full-layers", "3", "--candidate-trace-windows", "16"])
     else:
         args.append("--profile-paged-phases")
+        if kind == "pressure":
+            args.append("--paged-final-trace")
     if arm == "candidate":
         if kind == "combined":
             args.append("--tune-paged-gather")
@@ -54,13 +57,15 @@ def environment(work, arm):
                TPUBS_EXPERIMENTAL_WORD_FEATURES="1")
     kind = comparison()
     enabled = set()
-    if kind == "retirement":
+    if kind == "pressure":
+        enabled.update(("HISTORY", "RETIRE"))
+    elif kind == "retirement":
         enabled.add("HISTORY")
     if arm == "candidate":
         enabled.add("HISTORY")
         if kind in ("retirement", "combined"):
             enabled.add("RETIRE")
-        if kind == "combined":
+        if kind in ("combined", "pressure"):
             enabled.add("UNION")
     for name in ("HISTORY", "RETIRE", "UNION"):
         env["TPUBS_EXPERIMENTAL_R8_" + name] = "1" if name in enabled else "0"
@@ -82,7 +87,7 @@ def check(work, *, root_only=False):
     if kind != "combined":
         base, variant = (environment(work, name) for name in ARMS)
         changed = {key for key in base.keys() | variant.keys() if base.get(key) != variant.get(key)}
-        axis = {"history": "HISTORY", "retirement": "RETIRE"}[kind]
+        axis = {"history": "HISTORY", "retirement": "RETIRE", "pressure": "UNION"}[kind]
         if changed != {"TPUBS_EXPERIMENTAL_R8_" + axis}:
             raise ValueError("Unexpected additional switch in " + kind)
     if not root_only:

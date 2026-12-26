@@ -57,6 +57,38 @@ def show_pressure(name, sample):
                   {k: round(v["clipped_union_seconds"] * 1e3, 3) for k, v in row["consumer_ops"].items()})
 
 
+def materialize_summaries(profile):
+    """Select numeric module evidence only. Inner operations may overlap."""
+    trace = profile.get("final_xplane_profile", {})
+    for summary in trace.get("device_summaries", []):
+        record = select(summary, """expected_ranks native_rank_coverage_verified
+            materialize_module_coverage_verified inner_event_coverage_verified""")
+        record["sampled_backend_compile_seconds"] = trace["sampled_backend_compile_seconds"]
+        rows = record["ranks"] = {}
+        for rank, data in summary.get("device_ranks", {}).items():
+            fields = "event_count clipped_union_seconds"
+            item = {"module": select(data["materialize"], "event_count union_seconds span_seconds"),
+                    "observed_ops": select(data["observed_materialize_ops"], fields)}
+            item["scopes"] = {
+                name: select(stats, fields) for name, stats in data["recognized_scopes"].items()
+                if name in ("paged_final_deficit_locals", "paged_final_balance_exchange",
+                            "paged_final_surplus_locals", "paged_final_deferred_append")}
+            rows[str(int(rank))] = item
+        yield record
+
+
+def show_materialize(name, profile):
+    for item in materialize_summaries(profile):
+        print(name, "apply module coverage", bool(item.get("materialize_module_coverage_verified")),
+              "compile events", len(item["sampled_backend_compile_seconds"]))
+        for rank, row in item["ranks"].items():
+            def ms(seconds):
+                return None if seconds is None else round(seconds * 1e3, 3)
+            print(name, "apply rank", rank, "module ms", ms(row["module"]["union_seconds"]),
+                  "observed ops ms", ms(row["observed_ops"]["clipped_union_seconds"]),
+                  {k: ms(v["clipped_union_seconds"]) for k, v in row["scopes"].items()})
+
+
 def arm_metrics(raw, name, *, launch=NAME, revision=SHA):
     out = select(raw, """status input runtime_versions first_depth_seconds_including_compilation
         observed_layer_backend_compile_seconds setup_seconds wall_seconds warm_full_layers
@@ -84,6 +116,8 @@ def arm_metrics(raw, name, *, launch=NAME, revision=SHA):
         if "paged_phase_profile" in sample:
             layer["paged_phase_profile"] = select(
                 sample["paged_phase_profile"], "seconds request_schedule")
+            if "final_xplane_profile" in sample["paged_phase_profile"]:
+                layer["apply_timelines"] = list(materialize_summaries(sample["paged_phase_profile"]))
         if "candidate_xplane_profile" in sample:
             layer["candidate_timelines"] = list(pressure_summaries(sample["candidate_xplane_profile"]))
         out["layers"].append(layer)
@@ -164,6 +198,7 @@ def show_timings(receipt):
             if "candidate_xplane_profile" in layer:
                 show_pressure(name, layer)
             if profile:
+                show_materialize(name, layer["paged_phase_profile"])
                 print(name, "phase ms",
                       {key: round(float(profile[key]) * 1e3, 3) for key in phases if key in profile})
 
@@ -202,12 +237,12 @@ def public_metrics(receipt, destination):
         widths = [a["geometry"]["history_transport_bytes_per_state"] for a in arms.values()]
         if widths != [12, 4] or any(a["configuration"]["tune_paged_gather"] for a in arms.values()):
             raise ValueError("Expected a wide/compact pair with the same fixed reader")
-    if comparison == "retirement":
+    if comparison in ("retirement", "pressure"):
         rows = [a["geometry"]["retirement_block_rows"] for a in arms.values()]
-        if (rows[0] != 0 or rows[1] <= 0
+        if (rows[0] != (0 if comparison == "retirement" else rows[1]) or rows[1] <= 0
                 or any(a["geometry"]["history_transport_bytes_per_state"] != 4
                        or a["configuration"]["tune_paged_gather"] for a in arms.values())):
-            raise ValueError("Expected the ordinary writer and a block writer on identical compact layouts")
+            raise ValueError("Wrong retirement blocks, history layout or gather policy for " + comparison)
         print("Observed retirement block rows", rows)
     for arm in arms.values():
         arm["comparison"] = comparison

@@ -30,7 +30,7 @@ _OP_PHASES = {
 }
 _OP_STATS = frozenset(('tf_op', 'source', 'source_stack', 'hlo_category', 'shape_with_layout'))
 _PAGED_APPLY_SCOPES = ('paged_final_deficit_locals', 'paged_final_balance_exchange',
-                       'paged_final_surplus_locals')
+                       'paged_final_surplus_locals', 'paged_final_deferred_append')
 _RESULT_SHAPE = re.compile(r'\b[a-z][a-z0-9]*\[[^\]]*\](?:\{[^}]*\})?')
 
 
@@ -130,6 +130,9 @@ def _op_metadata(data, metadata, stat_names):
         else:
             scope = 'unattributed'
         return display, 'bitonic', (scope, planes, width)
+    for scope in ("request2_r8_union_scores", "request2_r8_union_histogram"):
+        if scope in call.split('/'):
+            return display, scope, None
     if _S3_WIRE_ORDINALS.search(call):
         return display, 's3_wire_ordinals', None
     # The native S4 path has no external bitonic marker. Use its exact
