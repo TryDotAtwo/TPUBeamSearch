@@ -1,4 +1,4 @@
-"""Host preparation of a fixed K1 bucket arena; no implicit growth or spill."""
+"""First-free K1 packing. Only the automatic builder may retry a larger arena."""
 from dataclasses import dataclass
 import numpy as np
 from .beam_types import _integer
@@ -20,6 +20,34 @@ def _distribution(lo,hi,salt):
     return mix(lo^(((hi<<32)|(hi>>32))&mask)^salt^mix((hi+0x9e3779b97f4a7c15)&mask))
 
 
+# Four columns per bucket. The largest power of two whose last column
+# is addressable by the signed int32 DMA implementation has 2**28 buckets.
+_MAX_BUCKETS = 1 << ((((1 << 31) - 1) // 4).bit_length() - 1)
+
+
+class K1PackingOverflow(ValueError):
+    """The two candidate buckets are full, or the fixed arena is too small."""
+
+
+def prepare_automatic_k1_table(hashes, *, budget_bytes=None):
+    """Size only after inverse BFS, without changing traversal or suffix ownership."""
+    hashes = np.asarray(hashes)
+    if hashes.ndim != 2 or hashes.shape[0] != 4 or hashes.dtype != np.uint32:
+        raise ValueError('K1 entries must be uint32 Hash128 columns')
+    buckets = 1 << (max(1, hashes.shape[1]) - 1).bit_length()
+    while buckets <= _MAX_BUCKETS:
+        size = 5 * max(128, 4 * buckets) * np.dtype(np.uint32).itemsize
+        if budget_bytes is not None and size > budget_bytes:
+            raise ValueError(f'K1 table needs {size} bytes, budget {budget_bytes}')
+        try:
+            return prepare_k1_table(hashes, bucket_count=buckets)
+        except K1PackingOverflow:
+            # Only a placement failure can justify another pass. The ABI
+            # masks by (bucket_count - 1), so doubling is the next legal size.
+            buckets *= 2
+    raise K1PackingOverflow('K1 entries do not fit the signed column address space')
+
+
 def prepare_k1_table(hashes,*,bucket_count):
     """Ordered neighborhood Hash128 columns, packed using source first-free order.
 
@@ -28,7 +56,7 @@ def prepare_k1_table(hashes,*,bucket_count):
     failure raises, never grows the arena or drops a hash. Rows are fingerprint
     then Hash128 words0..3; unused slots and allocation padding remain zero.
     """
-    bucket_count = _integer(bucket_count,1,2**28)
+    bucket_count = _integer(bucket_count,1,_MAX_BUCKETS)
     if bucket_count&(bucket_count-1):
         raise ValueError('K1 bucket count must be a power of two')
     hashes = np.asarray(hashes)
@@ -36,7 +64,7 @@ def prepare_k1_table(hashes,*,bucket_count):
         raise ValueError('K1 entries must be uint32 Hash128 columns')
     slots = bucket_count*4
     if hashes.shape[1] > slots:
-        raise ValueError('K1 entries do not fit fixed bucket arena')
+        raise K1PackingOverflow('K1 entries do not fit fixed bucket arena')
     words = np.zeros((5,max(128,slots)),np.uint32)
     for column in range(hashes.shape[1]):
         lo = int(hashes[0,column])|(int(hashes[1,column])<<32)
@@ -55,6 +83,6 @@ def prepare_k1_table(hashes,*,bucket_count):
             if placed:
                 break
         if not placed:
-            raise ValueError('K1 entries do not fit fixed bucket arena')
+            raise K1PackingOverflow('K1 entries do not fit fixed bucket arena')
     words.flags.writeable = False
     return K1Table(words,bucket_count,hashes.shape[1])

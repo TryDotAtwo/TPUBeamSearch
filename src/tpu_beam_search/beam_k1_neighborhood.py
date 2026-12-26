@@ -1,7 +1,7 @@
 """Host inverse-neighborhood preparation, preserving source BFS/hash semantics."""
 from dataclasses import dataclass
 from types import MappingProxyType
-from .beam_k1_table import K1Table, prepare_k1_table
+from .beam_k1_table import K1Table, prepare_automatic_k1_table, prepare_k1_table
 from .beam_types import _integer
 import numpy as np
 
@@ -13,12 +13,22 @@ class K1Neighborhood:
     radius: int | None = None
 
 
-def prepare_k1_neighborhood(central,generators,zobrist,*,state_len,radius,max_entries,bucket_count):
+def check_touch_budget(moves, radius, max_entries):
+    """The public donor contract bounds words before dedup, including the root."""
+    if type(max_entries) is not int or not 0 < max_entries < 1 << 64:
+        raise ValueError('touch_bfs_max_entries must be a positive uint64 integer')
+    if radius and (moves > 32 or sum(moves**d for d in range(radius + 1)) > max_entries):
+        raise ValueError('effective K1 radius exceeds the touch-BFS generator or entry limit')
+
+
+def prepare_k1_neighborhood(central,generators,zobrist,*,state_len,radius,max_entries,
+                            bucket_count=None, budget_bytes=None):
     """Inverse BFS; first Hash128 visit owns its suffix, as in the GPU builder.
 
     Suffix moves return a predecessor to the central state. Hash collisions are
     deduplicated by hash, not by full state, matching the source contract.
-    max_entries=0 disables that cap; fixed bucket capacity still must fit.
+    max_entries=0 disables the low-level entry cap. An explicit bucket
+    count stays fixed. Otherwise pack the unique keys in first-visit order.
     This is initialization, not device search or a CPU replacement for it.
     """
     central,generators,zobrist = map(np.asarray,(central,generators,zobrist))
@@ -66,5 +76,6 @@ def prepare_k1_neighborhood(central,generators,zobrist,*,state_len,radius,max_en
         if not frontier:
             break
     hashes = np.asarray(list(suffixes),np.uint32).reshape(-1,4).T
-    table = prepare_k1_table(hashes,bucket_count=bucket_count)
+    table = (prepare_automatic_k1_table(hashes, budget_bytes=budget_bytes)
+             if bucket_count is None else prepare_k1_table(hashes,bucket_count=bucket_count))
     return K1Neighborhood(table,MappingProxyType(suffixes),radius)

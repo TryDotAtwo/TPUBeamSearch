@@ -21,13 +21,12 @@ from .beam_depth_driver import (
     prepare_sharded_search_session,
     replay_sharded_search_result,
 )
-from .beam_k1_neighborhood import prepare_k1_neighborhood
+from .beam_k1_neighborhood import check_touch_budget, prepare_k1_neighborhood
 from .beam_graph_structure import GraphStructure, analyse_permutations
 from .beam_search_geometry import (
     GeometryCapacityError,
     PermutationSearchGeometry,
     _full_layer_limit,
-    next_power_of_two as _next_power_of_two,
     plan_permutation_search_geometry,
 )
 from .beam_s4_histogram import score_histogram_width
@@ -551,8 +550,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     if hbm_budget_bytes is not None and solved_bytes > hbm_budget_bytes:
         raise ValueError(f'solved arena alone needs {solved_bytes:,} bytes per rank, '
                          f'budget {hbm_budget_bytes:,}')
-    if type(touch_bfs_max_entries) is not int or not 0 < touch_bfs_max_entries < 1 << 64:
-        raise ValueError('touch_bfs_max_entries must be a positive uint64 integer')
+    check_touch_budget(move_count, radius, touch_bfs_max_entries)
     if sparse_s2 and radius:
         raise ValueError('sparse S2 requires immediate-child goal checking')
     # The RNG stride belongs to the hash ABI. Changing the physical row
@@ -562,21 +560,18 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         0, 1 << 32, size=(4, base_width, class_count), dtype=np.uint32)
     hash_rows[:, state_len:] = 0
     neighborhood = None
+    shared = solved_bytes + sum(int(getattr(x, 'nbytes', 0)) for x in jax.tree.leaves(weights))
     if radius:
-        entries = sum(move_count ** depth for depth in range(radius + 1))
-        if move_count > 32 or entries > touch_bfs_max_entries:
-            raise ValueError('effective K1 radius exceeds the touch-BFS generator or entry limit')
         neighborhood = prepare_k1_neighborhood(
             goal, generators, hash_rows[:, :state_len].reshape(4, -1),
             state_len=state_len, radius=radius, max_entries=touch_bfs_max_entries,
-            bucket_count=max(32, _next_power_of_two(entries)))
+            budget_bytes=None if hbm_budget_bytes is None else hbm_budget_bytes - shared)
 
     from .beam_cube555_frontier_codec import (
         CUBE555_LOGICAL_BYTES, prepare_cube555_packed_move_plan, prepare_orbit_frontier_codec)
     paged_width = (CUBE555_LOGICAL_BYTES + 4 + 15) // 16 * 16
     eligible = (state_len <= CUBE555_LOGICAL_BYTES and all(
         np.unique(goal[list(orbit)]).size <= 1 << 5 for orbit in graph.orbits))
-    shared = solved_bytes + sum(int(getattr(x, 'nbytes', 0)) for x in jax.tree.leaves(weights))
     if neighborhood is not None:
         shared += neighborhood.table.words.nbytes
 

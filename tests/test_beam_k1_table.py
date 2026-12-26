@@ -3,6 +3,40 @@ import numpy as np
 import pytest
 
 
+def test_automatic_k1_sizes_reachable_keys_and_preserves_public_word_limit(monkeypatch):
+    from tpu_beam_search import beam_k1_table as table
+    from tpu_beam_search.beam_k1_neighborhood import check_touch_budget, prepare_k1_neighborhood
+
+    # Two labels for one involution. There are 127 labelled walks, two
+    # predecessors, and the earliest move owns the nonempty suffix.
+    goal = np.array([0, 1], np.uint8)
+    moves = np.array([[1, 0], [1, 0]], np.int32)
+    hashes = np.zeros((4, 4), np.uint32)
+    hashes[0, 0] = 1
+    with pytest.raises(ValueError, match="entry limit"):
+        check_touch_budget(2, 6, 126)
+    check_touch_budget(2, 6, 127)
+    neighborhood = prepare_k1_neighborhood(
+        goal, moves, hashes, state_len=2, radius=6, max_entries=127)
+    assert list(neighborhood.suffix_by_hash.values()) == [(), (0,)]
+    assert neighborhood.table.count == neighborhood.table.bucket_count == 2
+    assert neighborhood.table.words.shape == (5, 128)
+
+    # Both choices coincide for the first five entries in 32 buckets.
+    # Bit five separates them after one doubling. No BFS rebuild.
+    keys = np.zeros((4, 17), dtype=np.uint32)
+    keys[0] = [0, 32, 64, 96, 128, *range(1, 13)]
+    monkeypatch.setattr(table, "_distribution", lambda lo, hi, salt: lo)
+    with pytest.raises(table.K1PackingOverflow):
+        table.prepare_k1_table(keys, bucket_count=32)
+    with pytest.raises(ValueError, match="budget"):
+        table.prepare_automatic_k1_table(keys, budget_bytes=5 * 256 * 4 - 1)
+    larger = table.prepare_automatic_k1_table(keys, budget_bytes=5 * 256 * 4)
+    assert (larger.bucket_count, larger.count) == (64, 17)
+    np.testing.assert_array_equal(larger.words[1, :3], [0, 64, 128])
+    np.testing.assert_array_equal(larger.words[1, 128:130], [32, 96])
+
+
 def test_fixed_k1_table_packs_four_slots_in_input_order_and_rejects_overflow():
     assert importlib.util.find_spec('tpu_beam_search.beam_k1_table') is not None
     from tpu_beam_search.beam_k1_table import prepare_k1_table

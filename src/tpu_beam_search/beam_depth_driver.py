@@ -1203,21 +1203,20 @@ def prepare_sharded_search_session(calls, *, ring_count,
 
     step_budget = None
     if max_steps is not None:
-        from .beam_k1_neighborhood import K1Neighborhood
+        from .beam_k1_neighborhood import K1Neighborhood, check_touch_budget
 
         forward_depth, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
         step_budget = (max_steps, forward_depth)
         if k1_table is not None or suffix_words is not None or frontier_calls.has_suffix_words:
             raise ValueError('max_steps search accepts only the prepared K1 neighborhood')
-        if type(touch_bfs_max_entries) is not int or not 0 < touch_bfs_max_entries < 2**64:
-            raise ValueError('touch_bfs_max_entries must be a positive uint64')
+        check_touch_budget(frontier_calls.move_count if radius else 0, radius, touch_bfs_max_entries)
         if radius:
-            moves = frontier_calls.move_count
-            if moves > 32 or sum(moves**depth for depth in range(radius + 1)) > touch_bfs_max_entries:
-                raise ValueError('effective K1 radius exceeds the touch-BFS generator or entry limit')
             if (not isinstance(k1_neighborhood, K1Neighborhood)
                     or k1_neighborhood.radius != radius):
                 raise ValueError('K1 neighborhood must match the effective touch-BFS radius')
+            if (k1_neighborhood.table.count != len(k1_neighborhood.suffix_by_hash)
+                    or k1_neighborhood.table.count > touch_bfs_max_entries):
+                raise ValueError('K1 membership count differs from the accepted suffix set')
             if k1_neighborhood.table.bucket_count != frontier_calls.bucket_count:
                 raise ValueError('K1 neighborhood buckets must match the compiled sharded calls')
             k1_table = jax.device_put(k1_neighborhood.table.words, NamedSharding(mesh, P()))

@@ -7,6 +7,10 @@ on:
       - 'src/tpu_beam_search/beam_cube555_frontier_codec.py'
       - 'src/tpu_beam_search/beam_score.py'
       - 'src/tpu_beam_search/beam_score_layout.py'
+      - 'src/tpu_beam_search/beam_hardware.py'
+      - 'src/tpu_beam_search/beam_k1_neighborhood.py'
+      - 'src/tpu_beam_search/beam_k1_table.py'
+      - 'tests/test_beam_k1_table.py'
       - 'src/tpu_beam_search/artgor_exact_inference.py'
       - 'src/tpu_beam_search/beam_final_depth.py'
       - 'tests/test_beam_cube555_frontier_codec.py'
@@ -69,6 +73,8 @@ jobs:
           tests/test_beam_permutation_search.py::test_search_automatically_prices_only_matching_ready_requests
           tests/test_beam_permutation_search.py::test_verified_delivery_cost_survives_process_and_requires_equal_evidence
           tests/test_beam_permutation_search.py::test_live_capacity_evidence_distinguishes_fill_replay_and_machine
+          tests/test_beam_permutation_search.py::test_registered_tensorcore_planning_without_a_physical_allocation
+          tests/test_beam_k1_table.py::test_automatic_k1_sizes_reachable_keys_and_preserves_public_word_limit
           tests/test_beam_permutation_search.py::test_mesh_capabilities_distinguish_chiplets_and_unknown_word_tiles
           tests/test_beam_permutation_search.py::test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets
           tests/test_beam_hash.py::test_word_arithmetic_matches_unsigned64_modulo

@@ -293,6 +293,35 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     assert "failure" not in latest
 
 
+def test_registered_tensorcore_planning_without_a_physical_allocation(capsys):
+    """Exercise the pinned JAX hardware registry, with no simulated run time."""
+    from types import SimpleNamespace as NS
+    from tpu_beam_search.beam_hardware import tensorcore_info, word_tiles_supported
+
+    # One logical TensorCore, no replication. Nominal HBM is a hypothetical
+    # input to sizing. It cannot substitute for a live allocator or a K -> K run.
+    def target(kind):
+        device = jax.sharding.AbstractDevice(device_kind=kind, num_cores=1, platform='tpu')
+        abstract = jax.sharding.AbstractMesh((1,), ('core',), abstract_device=device)
+        return tensorcore_info(NS(devices=np.asarray([device], dtype=object), abstract_mesh=abstract))
+
+    plans = []
+    for kind in ('TPU7x', 'TPU8i'):
+        info = target(kind)
+        assert word_tiles_supported(info)
+        core = info["per_tensorcore"]
+        plan = plan_permutation_search_geometry(
+            rank_count=1, beam_width='max', move_count=30, state_width=160,
+            reuse_frontier=True, hbm_budget_bytes=core["hbm_capacity_bytes"])
+        _check_admission(plan, 30)
+        plans.append(plan)
+        with capsys.disabled():
+            print('JAX abstract placement only', kind, core, 'K', plan.beam_width,
+                  'shards', plan.shard_count, 'bank', plan.bank_capacity, 'parents', plan.parents_per_slot)
+    assert plans[1].beam_width > plans[0].beam_width
+    assert target("unregistered accelerator") is None
+
+
 def test_mesh_capabilities_distinguish_chiplets_and_unknown_word_tiles(monkeypatch):
     from types import SimpleNamespace as NS
     from jax.experimental.pallas import tpu
