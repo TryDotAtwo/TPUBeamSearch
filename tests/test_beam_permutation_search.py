@@ -71,8 +71,15 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
     smaller = plan(1_000_000, shard_count=31, parents_per_slot=256)
     budget = smaller.estimated_device_peak_bytes_per_rank
     assert plan(1_000_000, hbm_budget_bytes=budget).estimated_device_peak_bytes_per_rank <= budget
+    # With S and P held constant, the new planner can recover memory by
+    # shortening the window. Pin W as well to test the original refusal.
+    fixed = dict(hbm_budget_bytes=budget, parents_per_slot=512, shard_count=16)
+    resized = plan(1_000_000, **fixed)
+    _check_admission(resized, 30)
+    assert resized.estimated_device_peak_bytes_per_rank <= budget
+    assert resized.rings_per_consume < wide.rings_per_consume
     with pytest.raises(ValueError, match="cannot fit"):
-        plan(1_000_000, hbm_budget_bytes=budget, parents_per_slot=512, shard_count=16)
+        plan(1_000_000, rings_per_consume=wide.rings_per_consume, **fixed)
 
 
 def test_search_automatically_prices_only_matching_ready_requests(monkeypatch):

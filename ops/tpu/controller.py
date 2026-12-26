@@ -131,6 +131,30 @@ def capacity_inventory(zones):
         print("Optional quota inventory unavailable", exc)
 
 
+def creation_status(operation):
+    """Read only this project's regional TPU operation. Never emit metadata."""
+    if not isinstance(operation, str) or not re.fullmatch(r"operation-[a-zA-Z0-9-]+", operation):
+        raise ValueError("Expected a short TPU operation ID")
+    report = get(f"{TPU}/operations/{operation}?fields=done,error", optional=True)
+    if report is None:
+        print("Creation operation unavailable", flush=True)
+        return
+    error = report.get("error", {})
+    # Google error text may contain identifiers. Report standard failure
+    # categories and runtime/accelerator names, never the original payload.
+    message = error.get("message", "").lower()
+    reasons = [x for x in ("quota", "capacity", "insufficient", "permission", "forbidden",
+                          "unsupported", "not supported", "unavailable", "not found",
+                          "provisioning", "network", "service account", "reservation",
+                          "preemptible", "flex", "queued", "zone", "resource exhausted",
+                          "accelerator", "runtime", "range", "subnet", "stockout")
+               if x in message]
+    reasons += [d["reason"] for d in error.get("details", [])
+                if re.fullmatch(r"[A-Z][A-Z_]+", d.get("reason", ""))]
+    print("Creation operation", "done", report.get("done", False), "code",
+          error.get("code", 0), "signals", reasons, flush=True)
+
+
 def check():
     request = json.loads((BASE / "request.json").read_text())
     if request.get("mode") == "inspect":
@@ -140,6 +164,8 @@ def check():
         name = f"tpubs-gh-{run}-1{SUFFIX}"
         print(name, "queue", state("queuedResources", name) or "NOT_FOUND",
               "node", state("nodes", name) or "NOT_FOUND", flush=True)
+        if "operation" in request:
+            creation_status(request["operation"])
         prefix = f"actions/{name}/"
         objects = get(f"{OUTBOX}?prefix={quote(prefix, safe='')}&fields=items(name)")
         seen = {obj["name"] for obj in objects.get("items", [])}
