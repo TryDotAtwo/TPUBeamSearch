@@ -124,8 +124,10 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     # Freeze the switch at session creation. Both executables derive the
     # descriptor format from the very same storage and static move table.
     retire = os.environ.get('TPUBS_EXPERIMENTAL_R8_RETIRE')
-    line_moves = (os.environ.get('TPUBS_EXPERIMENTAL_LINE_MOVES') == '1'
-                  and (interpret or mesh.devices.flat[0].platform == 'tpu'))
+    # Both readers require a validated block layout. Only the TPU path and
+    # its interpreter can apply moves directly to the original vector lines.
+    line_moves = (os.environ.get('TPUBS_EXPERIMENTAL_LINE_MOVES', '1') == '1'
+                  and (bool(interpret) or mesh.devices.flat[0].platform == 'tpu'))
 
     def block_rows(arena):
         if retire is not None and retire != '1':

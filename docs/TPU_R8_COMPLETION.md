@@ -17,6 +17,8 @@ reached 428.278 ms, outside the three paired inputs used for acceptance.
 
 [The subsequent paired test](REMOTE_WORKFLOW.md#page-retirement-and-pressure-on-the-compact-layout) reduced the median from 465.122 to 458.973 ms using absolute slot descriptors and block retirement. On all eight ranks the depth 9 trace found four pressure retries with 56.924 ms total duration, including about 33.1 ms in exact A/B union. [Changing only score accumulation after the exact per-shard merge](REMOTE_WORKFLOW.md#exact-score-accumulation-and-measured-balance-work) then reduced the median from 458.025 to 456.090 ms. This leaves 26.886 ms to remove at eight chips. Each resident record retains its eight words. Each published history link retains one packed word.
 
+[Reading local and remote moves from the original TPU lines](REMOTE_WORKFLOW.md#one-source-line-reader-for-local-and-surplus-children) saved another 24.627 ms against the paired control, from 462.404 to 437.777 ms. The reference ratio is 1.961×. The 425.933 ms depth 8 alone does not qualify as 2×. The next comparison selects the exact threshold directly from the merged score rows using mesh-wide prefix counts.
+
 ## Comparison contract
 
 Use the same initial scramble (20261122, 20 moves), checkpoint, action

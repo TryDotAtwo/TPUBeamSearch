@@ -447,6 +447,7 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
         monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_RETIRE', raising=False)
     else:
         monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_RETIRE', '0')
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_LINE_MOVES', raising=False)
     stage, apply = make_paged_final_delivery(mesh, capacity=capacity,
         final_chunk_width=256 if packed_moves else 128,
         move_count=30, include_balance_intervals=True, interpret=interpret, packed_move_plan=move_plan)
@@ -454,6 +455,7 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
     if packed_moves:
         shape = jax.ShapeDtypeStruct(frontier.arena.shape[1:], frontier.arena.dtype)
         assert apply.retirement_block_rows(shape) == (256 if compact else 0)
+        assert apply.line_moves is True
     stage_plan = stage(frontier, prepared, targets, old_counts)
     if compact:
         # Block retirement encodes an absolute slot. Ordinary retirement

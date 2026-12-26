@@ -188,6 +188,9 @@ def show_timings(receipt):
         show_outcome(name, raw)
         if raw.get("status") != "passed":
             continue
+        model = raw.get("model_contract", {})
+        if "useful_dense_scorer_flops_per_parent" in model:
+            print(name, "dense FLOP per live parent", int(model["useful_dense_scorer_flops_per_parent"]))
         for layer in raw.get("layers", ()):
             depth = layer["published_depth"]
             if not layer.get("full") and depth != 1:
