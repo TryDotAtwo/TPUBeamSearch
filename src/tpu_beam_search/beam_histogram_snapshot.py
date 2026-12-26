@@ -1,4 +1,6 @@
 """Local committed histogram sum; coordinated S5 transport remains separate."""
+import os
+
 import jax
 from jax import lax
 import jax.numpy as jnp
@@ -277,10 +279,56 @@ def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False,
             lambda: (histogram, jnp.bool_(False)))
         return (histogram, fatal | bad_order), None
 
-    # Accumulate into a single rank-local histogram. Stacking a dense row for
-    # every shard costs 75 MiB per rank at Cube555 geometry before reduction.
-    initial = (jnp.zeros((width,), jnp.uint32), jnp.bool_(False))
-    (local, fatal), _ = lax.scan(one_shard, initial, (a, b, controls))
+    def per_shard():
+        initial = (jnp.zeros((width,), jnp.uint32), jnp.bool_(False))
+        result, _ = lax.scan(one_shard, initial, (a, b, controls))
+        return result
+
+    if (strict_sorted and (shards, capacity, bins) == (16, 131072, 307201)
+            and os.environ.get('TPUBS_EXPERIMENTAL_R8_UNION') == '1'
+            and jax.sharding.get_abstract_mesh().shape.get('core') == 8):
+        # Only the local histogram changes. Shards still certify and merge
+        # their own Hash128 runs, then contribute their winning scores to
+        # one rank-wide scatter. Each staging row holds indices, not bins.
+        span = 32768
+        counts = controls[:, :2, 0]
+        fits = jnp.all(counts <= span) & jnp.all(counts[:, 0] + counts[:, 1] <= span)
+        omitted = jnp.int32(width)
+        empty = jnp.full((span,), omitted, dtype=jnp.int32)
+
+        def collect(fatal, inputs):
+            bank_a, bank_b, control = inputs
+            bank_counts, bad = counts_call(control)
+            fatal |= bad[0] != 0
+
+            def indices(score, keep):
+                # The dispatch guard bounds the sum before dedup. Even the
+                # widest static merge branch can only contribute this span.
+                score, keep = score[:span], keep[:span]
+                dest = jnp.where(keep & (score < bins), score, jnp.uint32(width))
+                return jnp.bool_(False), jnp.pad(
+                    dest.astype(jnp.int32), (0, span - score.shape[0]), constant_values=omitted)
+
+            return lax.cond(
+                ~fatal & (jnp.sum(bank_counts, dtype=jnp.uint32) != 0),
+                lambda: bounded_bank_union(
+                    bank_a[:, :span], bank_b[:, :span], bank_counts[0], bank_counts[1],
+                    threshold, indices, scores_only=True, interpret=interpret,
+                    assume_sorted=True, on_unsorted=lambda: (jnp.bool_(True), empty)),
+                lambda: (fatal, empty))
+
+        def rank_histogram():
+            with jax.named_scope('request2_r8_union_scores'):
+                failed, indices = lax.scan(collect, jnp.bool_(False), (a, b, controls))
+            with jax.named_scope('request2_r8_union_histogram'):
+                dest = indices.reshape(-1)
+                histogram = jnp.zeros((width,), jnp.uint32)
+                return histogram.at[dest].add((dest < width).astype(jnp.uint32),
+                                              mode='drop'), failed
+
+        local, fatal = lax.cond(fits, rank_histogram, per_shard)
+    else:
+        local, fatal = per_shard()
     low_high = jnp.stack((local,jnp.zeros((width,),jnp.uint32)))
     low_high = jnp.where(fatal,jnp.zeros_like(low_high),low_high)
     status = jnp.zeros((1,128),jnp.uint32).at[0,0].set(fatal.astype(jnp.uint32))

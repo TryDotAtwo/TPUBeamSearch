@@ -22,7 +22,7 @@ from .beam_final_paged_arena import (
     create_paged_frontier,
     gather_paged_frontier,
 )
-from .beam_history import RankHistoryStore
+from .beam_history import RankHistoryStore, compact_final_history_allowed
 
 
 _RANK_SHARDING = PagedFrontier(P('core'), P('core'), P('core'))
@@ -127,10 +127,13 @@ def publish_paged_depth(current, storage, counts, packed_history):
     """Advance exactly one depth after the caller's collective validation gate."""
     ranks, capacity = current.storage.locator.shape
     counts = np.asarray(counts)
+    history_shapes = [(ranks, 3, capacity)]
+    if compact_final_history_allowed(ranks, 30, capacity):
+        history_shapes.append((ranks, 1, capacity))
     if (counts.shape != (ranks,) or not np.issubdtype(counts.dtype, np.integer)
             or np.any(counts < 0) or np.any(counts > capacity)
             or not isinstance(packed_history, jax.Array)
-            or packed_history.shape != (ranks, 3, capacity) or packed_history.dtype != np.uint32):
+            or packed_history.shape not in history_shapes or packed_history.dtype != np.uint32):
         raise ValueError('invalid paged publication counts or history geometry')
     if (not isinstance(storage, PagedFrontier)
             or any(value.shape != old.shape or value.dtype != old.dtype

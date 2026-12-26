@@ -9,7 +9,7 @@ from .beam_candidate_metadata import _call_s2_with_controls
 from .beam_final_error_summary import pallas_final_error_summary
 
 
-def _cube555_word_features(words, arithmetic, *, interpret=False):
+def _cube555_word_features(words, arithmetic, *, bases=None, interpret=False):
     """Recover the 150 category IDs used by the scorer from 24 arena words.
 
     A five-bit ordinal spans at most two words. Read both from the same
@@ -19,8 +19,11 @@ def _cube555_word_features(words, arithmetic, *, interpret=False):
     from jax.experimental.pallas import tpu as pltpu
 
     rows = words.shape[0]
-    if words.shape != (rows, 24) or rows % 8 or words.dtype != jnp.uint32:
+    if (words.shape != (rows, 24 if bases is None else 128)
+            or rows % 8 or words.dtype != jnp.uint32):
         raise ValueError('expected eight-row aligned Cube555 uint32 words')
+    if bases is not None and (bases.shape != (rows,) or bases.dtype != jnp.int32):
+        raise ValueError('expected int32 word offsets for each parent')
     position = jnp.minimum(jnp.arange(256, dtype=jnp.uint32), jnp.uint32(149))
     bit = position * jnp.uint32(5)
     word = bit >> 5
@@ -31,12 +34,17 @@ def _cube555_word_features(words, arithmetic, *, interpret=False):
                       (32 - shift) & 31, (shift > 27).astype(jnp.uint32),
                       offsets, faces, limits))
 
-    def decode(parent, meta, out):
+    def decode(parent, meta, *args):
+        out = args[-1]
+
         def lanes(i):
             return jnp.broadcast_to(meta[i:i + 1, :], (8, 128))
 
         def lookup(index):
-            return jnp.take_along_axis(parent[...], index.astype(jnp.int32),
+            index = index.astype(jnp.int32)
+            if bases is not None:
+                index = (args[0][...] + index) & 127
+            return jnp.take_along_axis(parent[...], index,
                                        axis=1, mode='promise_in_bounds')
 
         lo = lookup(lanes(0)) >> lanes(2)
@@ -46,15 +54,23 @@ def _cube555_word_features(words, arithmetic, *, interpret=False):
         label = (ordinal >> lanes(6)) * 25 + offset
         out[...] = jnp.where(ordinal < lanes(7), label, jnp.uint32(0))
 
+    parent_spec = pl.BlockSpec((8, 128), lambda i, j: (i, 0))
+    specs = (parent_spec, pl.BlockSpec((8, 128), lambda i, j: (0, j)))
+    if bases is None:
+        operands = (jnp.pad(words, ((0, 0), (0, 104))), plan)
+    else:
+        # Offset both lookups in the source vreg, without materializing an
+        # intermediate [rows,24] or changing the order of logical parents.
+        specs += (parent_spec,)
+        operands = (words, plan, jnp.broadcast_to(bases[:, None], words.shape))
     call = pl.pallas_call(
         decode, grid=(rows // 8, 2), interpret=interpret,
-        in_specs=(pl.BlockSpec((8, 128), lambda i, j: (i, 0)),
-                  pl.BlockSpec((8, 128), lambda i, j: (0, j))),
+        in_specs=specs,
         out_specs=pl.BlockSpec((8, 128), lambda i, j: (i, j)),
         out_shape=jax.ShapeDtypeStruct((rows, 256), jnp.uint32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=('parallel', 'parallel')),
         name='beam_cube555_word_features')
-    return call(jnp.pad(words, ((0, 0), (0, 104))), plan)[:, :150].astype(jnp.uint8)
+    return call(*operands)[:, :150].astype(jnp.uint8)
 
 
 def pallas_score_keys(scores, parent_count, *, score_scale, score_max_q,

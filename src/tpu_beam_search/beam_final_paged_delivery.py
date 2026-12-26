@@ -1,4 +1,5 @@
 """Exact birth-first final delivery into a single owned Cube555 frontier."""
+import os
 from typing import NamedTuple
 
 import jax
@@ -15,6 +16,7 @@ from .beam_final_paged_arena import (
     PACKED_BYTES,
     PagedFrontier,
     _bytes_to_words,
+    _materialize_slot_blocks,
     _words_to_bytes,
     append_paged_balance,
     materialize_paged_locals,
@@ -25,6 +27,7 @@ from .beam_final_receive import partition_final_requests, pallas_compact_final_r
 from .beam_final_response_chunk import make_final_response_chunk_call
 from .beam_final_response_routing import pallas_prepare_final_response_exchange
 from .beam_final_transport import pallas_wire_to_planes
+from .beam_history import COMPACT_HISTORY_VALID, compact_final_history_allowed, pack_final_history_word
 
 
 _UNWRITTEN = jnp.uint32(0xffffffff)
@@ -51,6 +54,12 @@ def _history_words(requests, rank):
     move = requests[3] >> jnp.uint32(16)
     route = (rank.astype(jnp.uint32) << jnp.uint32(16)) | (requests[4] << jnp.uint32(8)) | move
     return jnp.stack((requests[0], requests[1], route))
+
+
+def compact_paged_history_enabled(ranks, move_count, capacity):
+    """Select the checked one-word ABI only when every possible parent fits."""
+    return (os.environ.get('TPUBS_EXPERIMENTAL_R8_HISTORY') == '1'
+            and compact_final_history_allowed(ranks, move_count, capacity))
 
 
 def _use_direct_response(ranks, capacity, chunk, include_balance_intervals, move_plan):
@@ -102,6 +111,12 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     with surplus ranks. Larger deficits retire early and append on receipt.
     """
     ranks = mesh.size
+    compact = compact_paged_history_enabled(ranks, move_count, capacity)
+    # Bind both sides of the descriptor ABI before tracing either executable.
+    slot_blocks = (os.environ.get('TPUBS_EXPERIMENTAL_R8_RETIRE') == '1'
+                   and _use_direct_response(ranks, capacity, final_chunk_width,
+                                            include_balance_intervals, packed_move_plan)
+                   and move_count == 30 and packed_move_plan.operations.shape[1] <= 128)
     ranked = P('core')
     frontier_specs = PagedFrontier(ranked, ranked, ranked)
     prepared_specs = (IndexedFinalPayload(ranked, ranked), ranked, None, ranked, ranked)
@@ -113,6 +128,19 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
 
     def agree(value):
         return value if ranks == 1 else lax.pmax(value.astype(jnp.int32), 'core').astype(value.dtype)
+
+    def history_written(last_plane):
+        if compact:
+            return (last_plane & jnp.uint32(COMPACT_HISTORY_VALID)) != 0
+        return last_plane != _UNWRITTEN
+
+    def write_history(history, indices, low, high, route):
+        # Keep the response wire wide. Narrow only at the final target scatter,
+        # after the live parent and route checks have gated the indices.
+        if compact:
+            words = pack_final_history_word(low, route, world_size=ranks)
+            return history.at[0, indices].set(words, mode='drop')
+        return history.at[:, indices].set(jnp.stack((low, high, route)), mode='drop')
 
     def delivery_calls(prepared):
         request_capacity = prepared[0].shape[1]
@@ -136,6 +164,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             snapshots, counts, error, target_counts, rank=rank, parent_capacity=capacity,
             move_count=move_count, include_source=True, interpret=interpret)
         live = jnp.arange(rows.shape[1]) < local + remote
+        # partition_final_requests validated high bits, capacity, move and
+        # destination. rows[4] is the owner appended from the peer axis.
         invalid |= jnp.any(live & ((rows[1] != 0) | (rows[0] >= old_counts[rank])))
         return rows, local, remote, invalid
 
@@ -169,12 +199,13 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         moves = records[2] & jnp.uint32(255)
         parents, targets = records[:2]
         plan = prepare_paged_local_schedule(frontier, old_counts[rank], parents, moves, targets,
-            count, quota, move_count=move_count)
+            count, quota, move_count=move_count, absolute_slots=slot_blocks)
         indices = jnp.where(jnp.arange(capacity) < count, targets, jnp.uint32(capacity))
-        history = jnp.full((3, capacity), _UNWRITTEN, jnp.uint32).at[:, indices].set(
-            jnp.stack((parents, jnp.zeros_like(parents), records[2])), mode='drop')
+        history = (jnp.zeros((1, capacity), jnp.uint32) if compact
+                   else jnp.full((3, capacity), _UNWRITTEN, jnp.uint32))
+        history = write_history(history, indices, parents, jnp.zeros_like(parents), records[2])
         bad |= (plan.error | ((outgoing != 0) & (count < quota))
-                | (jnp.sum(history[2] != _UNWRITTEN, dtype=jnp.int32) != count))
+                | (jnp.sum(history_written(history[-1]), dtype=jnp.int32) != count))
         totals = jnp.stack((quota - count, outgoing))
         if include_balance_intervals:
             balance = prepared[5]
@@ -220,6 +251,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
 
         def write_local(value, enabled):
             schedule = plan.schedule._replace(error=plan.schedule.error | ~enabled)
+            if slot_blocks:
+                return _materialize_slot_blocks(value, schedule, move_plan)
             return materialize_paged_locals(value, schedule, generators, packed_move_plan=move_plan)
 
         # Bound staging independently of K. A second span is scratch for
@@ -310,7 +343,9 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                            | (provenance[1] != 0) | (provenance[0] >= source_count)
                            | (((route >> jnp.uint32(8)) & jnp.uint32(255)) >= ranks)
                            | ((route & jnp.uint32(255)) >= move_count)
-                           | (history[2, jnp.minimum(targets, capacity - 1)] != _UNWRITTEN))
+                           | history_written(history[-1, jnp.minimum(targets, capacity - 1)]))
+                if compact:
+                    invalid |= provenance[0] >= capacity
                 bad |= ((status[1, 0] != 0) | (delivered > quota - cursor)
                         | jnp.any(live & invalid))
                 bad = agree(bad)
@@ -329,7 +364,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                             buf, staged, cursor - plan.local_count, axis=1 if direct else 0),
                         lambda buf: buf, pending)
                 indices = jnp.where(lanes < delivered, targets, jnp.uint32(capacity))
-                history = history.at[:, indices].set(provenance, mode='drop')
+                history = write_history(history, indices, *provenance)
                 return arena, history, cursor + delivered, bad, pending
 
             return lax.fori_loop(0, rounds, receive_balance, (arena, history, cursor, bad, pending))
@@ -338,7 +373,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         with jax.named_scope('paged_final_balance_exchange'):
             frontier, history, cursor, bad, pending = lax.fori_loop(
                 0, remote_epochs, deliver, (frontier, plan.history, plan.local_count, bad, pending))
-        written = history[2] != _UNWRITTEN
+        written = history_written(history[-1])
         bad |= ((cursor != quota) | jnp.any(written != (jnp.arange(capacity) < quota)))
         bad = agree(bad)
         with jax.named_scope('paged_final_surplus_locals'):

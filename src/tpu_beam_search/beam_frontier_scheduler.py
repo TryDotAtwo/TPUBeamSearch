@@ -32,8 +32,17 @@ def _gather_cube555_features(frontier, live_count, indices, arithmetic, *,
         parents_per_slot, parents_per_slot * 30, ring_relative_payload=ring_relative_payload)
     rows = starts[:, None] + jnp.arange(parents_per_slot, dtype=jnp.int32)
     live = (~failed[:, None]) & (rows < live_count[0].astype(jnp.int32))
-    words = _gather_words(frontier, jnp.where(live, rows, 0))
-    labels = _cube555_word_features(words.reshape((-1, 24)), arithmetic, interpret=interpret)
+    logical = jnp.where(live, rows, 0)
+    if (parents_per_slot == 512 and frontier.arena.shape[1:] == (24, 128)
+            and os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER') == '1'):
+        from .beam_paged_word_gather import gather_paged_word_rows
+
+        slots = jnp.take(frontier.locator, logical.reshape(-1), mode='clip')
+        sources, bases = gather_paged_word_rows(frontier.arena, slots)
+        labels = _cube555_word_features(sources, arithmetic, bases=bases, interpret=interpret)
+    else:
+        words = _gather_words(frontier, logical)
+        labels = _cube555_word_features(words.reshape((-1, 24)), arithmetic, interpret=interpret)
     return FrontierRingInputs(jnp.where(live.reshape((-1, 1)), labels, jnp.uint8(0)), *controls)
 
 

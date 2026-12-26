@@ -28,6 +28,20 @@ def _ring(count, *, capacity=128):
     )
 
 
+def test_paged_word_gather_reassembles_every_alignment_and_masks_invalid():
+    from tpu_beam_search.beam_paged_word_gather import gather_paged_words
+
+    words = np.arange(1, 256 * 24 + 1, dtype=np.uint32).reshape(256, 24)
+    arena = jnp.asarray(words.reshape(2, 24, 128))
+    slots = np.r_[np.arange(255, -1, -1), -1, 256, 127, 128, 5, 10, 255, -2].astype(np.int32)
+    expected = np.zeros((slots.size, 24), np.uint32)
+    live = (slots >= 0) & (slots < len(words))
+    expected[live] = words[slots[live]]
+    for interpret in (False, True):
+        np.testing.assert_array_equal(
+            gather_paged_words(arena, jnp.asarray(slots), interpret=interpret), expected)
+
+
 def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
     from tpu_beam_search.beam_cube555_frontier_codec import prepare_cube555_frontier_codec
     from tpu_beam_search.beam_final_paged_arena import create_paged_frontier
@@ -59,17 +73,17 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
                                      for x in (parents, scores, counts, bases, payload)])
             return ring._replace(batch=ring.batch._replace(words=words[None]))
 
-    def produce(enabled, *, disable=False):
+    def produce(enabled, *, disable=False, parents=448):
         monkeypatch.delenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', raising=False)
         if disable:
             monkeypatch.setenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', '0')
 
         def score(states, weights):
-            assert states.shape == (896, 150 if enabled and not disable else 160)
-            return states[:, :150].reshape((896, 30, 5)).sum(axis=-1, dtype=jnp.uint32)
+            assert states.shape == (2 * parents, 150 if enabled and not disable else 160)
+            return states[:, :150].reshape((2 * parents, 30, 5)).sum(axis=-1, dtype=jnp.uint32)
 
         calls = make_sharded_frontier_calls(
-            Capture(), mesh, state_specs=None, score_ring=score, parents_per_slot=448,
+            Capture(), mesh, state_specs=None, score_ring=score, parents_per_slot=parents,
             slot_count=1, move_count=30, weights_example=(), rings_per_consume=2,
             frontier_codec=codec, ring_relative_payload=True, direct_word_features=enabled)
         return calls.consumer_block.produce_window(
@@ -80,6 +94,16 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
     for result in (produce(True), produce(True, disable=True)):
         for actual, expected in zip(jax.tree.leaves(result), jax.tree.leaves(reference), strict=True):
             np.testing.assert_array_equal(actual, expected)
+
+    # Compare the two-line gather with the original single-word producer
+    # on the same scrambled arena, including broken locators and a partial tail.
+    frontier = frontier._replace(locator=frontier.locator.at[0, :2].set(jnp.int32([-1, 1024])))
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_GATHER', '0')
+    reference = produce(True, parents=512)
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_GATHER', '1')
+    result = produce(True, parents=512)
+    for actual, expected in zip(jax.tree.leaves(result), jax.tree.leaves(reference), strict=True):
+        np.testing.assert_array_equal(actual, expected)
 
 
 def test_sharded_frontier_scheduler_routes_global_counts_into_each_local_producer():

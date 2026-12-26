@@ -14,8 +14,6 @@ from tpu_beam_search.beam_paged_publication import (
 @pytest.mark.parametrize('disk', [False, True])
 @pytest.mark.parametrize('compact', [False, True])
 def test_paged_recovery_restores_cross_rank_moves_after_arena_deletion(monkeypatch, disk, compact, tmp_path):
-    from dataclasses import replace
-
     from tpu_beam_search import beam_history, beam_paged_publication
     from tpu_beam_search.beam_history import RankHistoryStore, pack_final_history_word
 
@@ -53,22 +51,20 @@ def test_paged_recovery_restores_cross_rank_moves_after_arena_deletion(monkeypat
     first[0, 2, :2] = [(1 << 16) | 0, (1 << 16) | (1 << 8) | 1]
     first[1, 2, 0] = (1 << 16) | 2
     sharding = NamedSharding(mesh, P('core'))
-    depth1 = publish_paged_depth(root, root.storage, [2, 1], jax.device_put(first, sharding))
+
+    def checked_history(records, counts):
+        if compact:
+            words = pack_final_history_word(records[:, 0], records[:, 2], world_size=2)
+            live = np.arange(words.shape[1]) < np.asarray(counts)[:, None]
+            records = np.where(live, words, np.uint32(0))[:, None, :]
+        return jax.device_put(records, sharding)
+
+    depth1 = publish_paged_depth(root, root.storage, [2, 1], checked_history(first, [2, 1]))
     second = np.zeros_like(first)
     second[0, 2, 0] = (1 << 16) | 1
     second[1, 0, 0] = 1
     second[1, 2, :2] = [(1 << 8) | 2, 1]
-    depth2 = publish_paged_depth(depth1, depth1.storage, [1, 2], jax.device_put(second, sharding))
-    if compact:
-        # Use the store's existing checked compact format for the same accepted
-        # parent paths. The current paged writer itself retains the wide ABI.
-        compact_history = RankHistoryStore(world_size=2, directory=tmp_path if disk else None)
-        for depth, records, counts in ((0, first, [2, 1]), (1, second, [1, 2])):
-            words = pack_final_history_word(records[:, 0], records[:, 2], world_size=2)
-            by_rank = tuple(jax.device_put(words[rank:rank + 1], devices[rank]) for rank in range(2))
-            compact_history = compact_history._stage_checked_device_layer(
-                by_rank, target_counts=counts, depth=depth)
-        depth2 = replace(depth2, history=compact_history)
+    depth2 = publish_paged_depth(depth1, depth1.storage, [1, 2], checked_history(second, [1, 2]))
     depth2.storage.arena.delete()
 
     def no_full_layer(*_):
@@ -101,12 +97,13 @@ def test_paged_recovery_restores_cross_rank_moves_after_arena_deletion(monkeypat
                        (1, 1, (0,)), (0, 0, (1,)),
                        (1, 1, (1,)), (0, 0, (0,))]
     if compact and disk:
-        assert not list(compact_history.directory.rglob('*.wide'))
+        assert sorted(path.stat().st_size for path in recovered.history.directory.glob('layer-*/rank-*')) == [4, 4, 8, 8]
+        assert not list(recovered.history.directory.rglob('*.wide'))
     if disk and not compact:
         assert sorted(path.stat().st_size for path in recovered.history.directory.glob('layer-*/rank-*')) == [5, 5, 10, 10]
         assert not list(recovered.history.directory.rglob('*.wide'))
     if compact and not disk:
-        assert all(layer._host is None for layers in compact_history._layers for layer in layers)
+        assert all(layer._host is None for layers in recovered.history._layers for layer in layers)
 
 
 @pytest.mark.parametrize('interrupted', [False, True], ids=['disk-full', 'interrupt'])

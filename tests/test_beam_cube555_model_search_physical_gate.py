@@ -723,14 +723,19 @@ def test_scale_timing_preserves_cold_prefix_and_extrapolates_only_missing_depths
     assert report["projection"]["retained_host_history_payload_bytes"] is None
 
 
-@pytest.mark.parametrize("file_backed", [False, True], ids=["ram", "disk"])
-def test_scale_cli_forwards_history_store_and_separates_retention(tmp_path, monkeypatch, file_backed):
+@pytest.mark.parametrize(("file_backed", "compact"), [
+    pytest.param(False, False, id="ram"), pytest.param(True, False, id="disk"),
+    pytest.param(True, True, id="compact-disk"),
+])
+def test_scale_cli_forwards_history_store_and_separates_retention(tmp_path, monkeypatch, file_backed, compact):
     import jax
     import jax.sharding
     import tpu_beam_search
     from benchmarks import beam_cube555_scale_physical_gate as scale
+    from tpu_beam_search.beam_history import pack_final_history_word
     from tpu_beam_search.beam_search_geometry import plan_permutation_search_geometry
 
+    monkeypatch.setenv("TPUBS_EXPERIMENTAL_R8_HISTORY", "1" if compact else "0")
     if os.name == "nt":
         tmp_path = type(tmp_path)("\\\\?\\" + str(tmp_path))
     puzzle = SimpleNamespace(solved=np.arange(150, dtype=np.uint8), sha256="fixture",
@@ -784,30 +789,35 @@ def test_scale_cli_forwards_history_store_and_separates_retention(tmp_path, monk
         assert calls == [{}]
         history = RankHistoryStore(world_size=1)
 
-    assert report["geometry"]["history_bytes_per_state"] == 12
-    assert report["geometry"]["history_transport_bytes_per_state"] == 12
-    assert report["geometry"]["history_retained_bytes_per_state"] == (5 if file_backed else 12)
+    transport = 4 if compact else 12
+    retained = 4 if compact else (5 if file_backed else 12)
+    assert report["geometry"]["history_bytes_per_state"] == transport
+    assert report["geometry"]["history_transport_bytes_per_state"] == transport
+    assert report["geometry"]["history_retained_bytes_per_state"] == retained
     report.update(setup_seconds=7, layers=[dict(
         attempted_depth=1, published_depth=1, status="published", full=True,
         input_count=8, published_count=8, history_ready=True, backend_compile_seconds=[], seconds=3)])
     scale.report_timing(report, report["layers"], 2)
     assert report["projection"]["wall_seconds"] == 13
-    assert report["projection"]["retained_history_payload_bytes"] == (80 if file_backed else 192)
-    assert report["projection"]["retained_host_history_payload_bytes"] == (0 if file_backed else 192)
-    assert report["projection"]["retained_file_history_payload_bytes"] == (80 if file_backed else 0)
+    assert report["projection"]["retained_history_payload_bytes"] == 16 * retained
+    assert report["projection"]["retained_host_history_payload_bytes"] == (0 if file_backed else 16 * retained)
+    assert report["projection"]["retained_file_history_payload_bytes"] == (16 * retained if file_backed else 0)
 
-    records = jax.device_put(np.asarray([[0, 1], [0, 0], [0, 0]], np.uint32), jax.devices("cpu")[0])
+    records = np.asarray([[0, 1], [0, 0], [0, 0]], np.uint32)
+    if compact:
+        records = pack_final_history_word(records[0], records[2], world_size=1)[None, :]
+    records = jax.device_put(records, jax.devices("cpu")[0])
     accepted = history._stage_checked_device_layer(
         (records,), target_counts=(2,), depth=0, previous_counts=(2,), move_count=30)
     accepted.wait_for_transfers()
     scale.report_history_storage(report, accepted)
-    assert report["history_storage"]["retained_on_disk_bytes"] == (10 if file_backed else 0)
+    assert report["history_storage"]["retained_on_disk_bytes"] == (2 * retained if file_backed else 0)
     if file_backed:
         # A later canonical read can create a wide sidecar; actual accounting includes it.
         accepted._layers[0][0].resolve()
         (history_base / "other-search-file").write_bytes(b"not this accepted store")
         scale.report_history_storage(report, accepted)
-        assert report["history_storage"]["retained_on_disk_bytes"] == 34
+        assert report["history_storage"]["retained_on_disk_bytes"] == 2 * (retained + 12)
         assert report["history_storage"]["retained_on_disk_files"] == 2
 
 

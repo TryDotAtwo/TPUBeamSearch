@@ -199,7 +199,7 @@ def _scalar(value):
 
 
 def prepare_paged_local_schedule(frontier, old_count, parents, moves, targets, count,
-                                 next_count, *, move_count=30):
+                                 next_count, *, move_count=30, absolute_slots=False):
     """Freeze and validate local-child descriptors without mutating the arena.
 
     ``next_count`` includes later incoming balance rows. ``count`` covers
@@ -248,7 +248,16 @@ def prepare_paged_local_schedule(frontier, old_count, parents, moves, targets, c
     starts = jnp.cumsum(counts, dtype=jnp.int32) - counts
     retire_ord = jnp.empty((pages,), jnp.int32).at[retiring].set(ids)
     keys = jnp.where(keep, jnp.take(retire_ord, parent_pages, mode='clip'), pages)
-    lane_moves = old_slots % page_size + moves.astype(jnp.int32) * page_size
+    if absolute_slots:
+        if capacity * move_count > 1 << 31 or parents.size != capacity:
+            raise ValueError('absolute page descriptors require one signed slot/move per target')
+        # An old page i lives at allocation[initially_free+i]. Reject
+        # schedules that might read a page written by an earlier block.
+        latest = jnp.minimum(initially_free + ids + 1, pages) * page_size
+        error |= jnp.any((ids < old_pages) & (starts + counts > latest))
+        lane_moves = jnp.where(keep, old_slots + moves.astype(jnp.int32) * capacity, 0)
+    else:
+        lane_moves = old_slots % page_size + moves.astype(jnp.int32) * page_size
     # A page ordinal and logical destination fit in one unsigned sort key
     # on the 8-chip K1M profile. Reserve the last ordinal for padding, and
     # retain both keys at widths where a 32-bit key could wrap.
@@ -277,6 +286,48 @@ def prepare_paged_local_schedule(frontier, old_count, parents, moves, targets, c
 def _write_page(arena, page_ids, ordinal, words):
     row = words.reshape((1, arena.shape[1], _WORD_TILE))
     return lax.dynamic_update_slice_in_dim(arena, row, page_ids[ordinal], axis=0)
+
+
+def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows=4096):
+    """Read the parents of a bounded output block before retiring its pages.
+
+    The validated inclusive child count through old page i is at most
+    (initially_free + i + 1) * page_size. The output page of every child
+    is therefore at or before the parent's page in allocation order, even
+    when that parent's children span multiple blocks.
+    """
+    from .beam_cube555_frontier_codec import _apply_register_moves, _apply_packed_moves_xla
+    from .beam_paged_word_gather import gather_paged_words
+
+    pages, page_size = _shape(frontier)
+    capacity = pages * page_size
+    if (page_size != 128 or block_rows < page_size or block_rows % page_size
+            or capacity % block_rows or schedule.lane_moves.size != capacity
+            or packed_move_plan.operations.shape[1] > 128):
+        raise ValueError('invalid Cube555 slot block or move table')
+    live = jnp.where(schedule.error, 0, schedule.count)
+    lanes = jnp.arange(block_rows, dtype=jnp.int32)
+    per_block = block_rows // page_size
+
+    def materialize(block, arena):
+        start = block * block_rows
+        descriptors = lax.dynamic_slice_in_dim(schedule.lane_moves, start, block_rows)
+        parents = gather_paged_words(arena, descriptors % capacity)
+        children = lax.platform_dependent(
+            parents, descriptors // capacity, packed_move_plan,
+            tpu=_apply_register_moves, default=_apply_packed_moves_xla)
+        children = jnp.where((start + lanes < live)[:, None], children, jnp.uint32(0))
+
+        def write(index, arena):
+            rows = lax.dynamic_slice_in_dim(children, index * page_size, page_size)
+            return _write_page(arena, schedule.page_ids, block * per_block + index, rows)
+
+        count = jnp.minimum(per_block, (live - start + page_size - 1) // page_size)
+        return lax.fori_loop(0, count, write, arena)
+
+    arena = lax.fori_loop(0, (live + block_rows - 1) // block_rows, materialize, frontier.arena)
+    return PagedFrontier(arena, jnp.where(schedule.error, frontier.locator, schedule.locator),
+                         jnp.where(schedule.error, frontier.page_ids, schedule.page_ids))
 
 
 def materialize_paged_locals(frontier, schedule, generators, *, packed_move_plan=None):

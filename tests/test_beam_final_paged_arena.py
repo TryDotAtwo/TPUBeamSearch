@@ -11,6 +11,7 @@ from tpu_beam_search.beam_cube555_frontier_codec import (
 )
 from tpu_beam_search.beam_final_paged_arena import (
     _create_tpu_initial_frontier,
+    _materialize_slot_blocks,
     append_paged_balance,
     create_paged_frontier,
     gather_paged_frontier,
@@ -174,6 +175,48 @@ def test_root_padding_zero_edges_and_duplicate_append_leave_old_bytes_intact(mon
         np.testing.assert_array_equal(staged.locator, arena.locator)
 
 
+def test_retirement_blocks_preserve_cross_block_parents_and_unwritten_pages():
+    capacity = 1024
+    rng, raw, generators, codec = _fixture(capacity)
+    moves = np.tile(np.arange(160, dtype=np.int32), (30, 1))
+    for i, row in enumerate(np.asarray(generators)):
+        a = np.flatnonzero(row != np.arange(row.size))[0]
+        b = row[a]
+        moves[i, [a, b]] = b, a
+    plan = prepare_cube555_packed_move_plan(moves)
+    old = create_paged_frontier(capacity, packed=pack_cube555_frontier(raw, codec))
+    order = jnp.array([3, 6, 0, 7, 5, 1, 4, 2], jnp.int32)
+    slots = jnp.arange(capacity, dtype=jnp.int32)
+    old = old._replace(arena=old.arena[order], page_ids=jnp.argsort(order),
+                       locator=jnp.argsort(order)[slots // 128] * 128 + slots % 128)
+    # Page 5 supplies children on both sides of a 256-row block boundary.
+    n = 837
+    parents = np.full(capacity, -1, np.int32)
+    parents[:n] = np.repeat(np.arange(8) * 128 + 127, [0, 5, 85, 110, 0, 382, 126, 129])
+    action = rng.integers(30, size=capacity, dtype=np.int32)
+    targets = rng.permutation(capacity).astype(np.int32)
+
+    def prepare(dst, absolute):
+        return prepare_paged_local_schedule(old, capacity, parents, action, dst, n, capacity,
+                                            absolute_slots=absolute)
+
+    baseline = materialize_paged_locals(old, prepare(targets, False), moves, packed_move_plan=plan)
+    run = jax.jit(lambda src, schedule: _materialize_slot_blocks(src, schedule, plan, block_rows=256))
+    current = prepare(targets, True)
+    assert not bool(current.error)
+    result = run(old, current)
+    for got, wanted in zip(result, baseline, strict=True):
+        np.testing.assert_array_equal(got, wanted)
+    labelled = raw[parents[:n, None], moves[action[:n]]]
+    np.testing.assert_array_equal(gather_paged_frontier(result, targets[:n]),
+                                  pack_cube555_frontier(labelled, codec))
+    targets[1] = targets[0]
+    bad = prepare(targets, True)
+    assert bool(bad.error)
+    for got, wanted in zip(run(old, bad), old, strict=True):
+        np.testing.assert_array_equal(got, wanted)
+
+
 def test_counted_balance_materialization_matches_dense_with_reordered_pages_and_zero_tail():
     capacity, width = 384, 257
     rng, raw, generators, codec = _fixture(capacity)
@@ -211,6 +254,19 @@ def test_counted_balance_materialization_matches_dense_with_reordered_pages_and_
         assert not actual[count:].any()
     for actual, expected in zip(arena, before, strict=True):
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_paged_history_word_requires_opt_in_and_safe_geometry(monkeypatch):
+    from tpu_beam_search.beam_final_paged_delivery import compact_paged_history_enabled
+
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_HISTORY', raising=False)
+    assert not compact_paged_history_enabled(8, 30, 131072)
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '1')
+    assert compact_paged_history_enabled(8, 30, 131072)
+    assert compact_paged_history_enabled(8, 32, 1 << 20)
+    assert not compact_paged_history_enabled(8, 30, (1 << 20) + 1)
+    assert not compact_paged_history_enabled(8, 33, 131072)
+    assert not compact_paged_history_enabled(9, 30, 131072)
 
 
 def test_direct_balance_only_on_eight_rank_packed_profile():
@@ -260,15 +316,20 @@ def test_direct_balance_keeps_peer_order_across_chunks_and_suppresses_invalid_li
         assert not payload.any() and not controls[:, 0].any()
 
 
-@pytest.mark.parametrize('packed_moves', [False, True])
-def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packed_moves, monkeypatch):
+@pytest.mark.parametrize(('packed_moves', 'compact'), [
+    pytest.param(False, False, id='False'), pytest.param(True, False, id='True'),
+    pytest.param(True, True, id='compact'),
+])
+def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packed_moves, compact, monkeypatch):
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from tpu_beam_search.beam_final_delivery import pallas_final_delivery_plan
     from tpu_beam_search.beam_final_delivery_exchange import pallas_prepare_delivery_exchange
     from tpu_beam_search.beam_final_paged_delivery import make_paged_final_delivery
+    from tpu_beam_search.beam_history import COMPACT_HISTORY_VALID, unpack_final_history_word
     from tpu_beam_search import beam_final_delivery_exchange as delivery
 
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '1' if compact else '0')
     request_modes = []
     real_exchange = delivery.make_final_chunk_exchange
 
@@ -353,6 +414,13 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
     bad_payload = payload._replace(words=payload.words.at[1, 0, 1].set(old_counts[0]))
     rejected = stage(frontier, (bad_payload, *prepared[1:]), targets, old_counts)
     np.testing.assert_array_equal(rejected.error, [True, True])
+    if compact:
+        # High parent bits and a move that would truncate to zero must
+        # both fail before the compact writer sees a live target.
+        for plane, value in ((1, 1), (3, 32 << 16)):
+            malformed = payload._replace(words=payload.words.at[1, plane, 1].set(value))
+            rejected = stage(frontier, (malformed, *prepared[1:]), targets, old_counts)
+            np.testing.assert_array_equal(rejected.error, [True, True])
 
     # Apply must consume the balance table after a successful immutable stage.
     # Marking the discarded full table invalid also catches replaying all epochs.
@@ -388,7 +456,15 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
         packed_rows = gather_paged_frontier(rank_arena, jnp.arange(130))
         np.testing.assert_array_equal(unpack_cube555_frontier(packed_rows, codec), expected)
         np.testing.assert_array_equal(packed_rows, pack_cube555_frontier(expected, codec))
-        np.testing.assert_array_equal(history[rank, :, :130], expected_history)
+        if compact:
+            assert history.shape == (2, 1, capacity)
+            words = np.asarray(history[rank, 0])
+            assert np.all(words[:130] & np.uint32(COMPACT_HISTORY_VALID))
+            assert not words[130:].any()
+            low, route = unpack_final_history_word(words[:130], world_size=2)
+            np.testing.assert_array_equal(np.stack((low, np.zeros_like(low), route)), expected_history)
+        else:
+            np.testing.assert_array_equal(history[rank, :, :130], expected_history)
         if packed_moves:
             np.testing.assert_array_equal(witness['packed'][rank], packed_rows)
             np.testing.assert_array_equal(witness['history'][rank], expected_history)

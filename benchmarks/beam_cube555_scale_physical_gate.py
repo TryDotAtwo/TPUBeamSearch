@@ -97,6 +97,7 @@ def _fail_after_paged_apply(apply, witness):
     """Inject a common failure only after the actual donated writer succeeds."""
     import jax
     import jax.numpy as jnp
+    from tpu_beam_search.beam_history import COMPACT_HISTORY_VALID, unpack_final_history_word
 
     def apply_then_fail(storage, plan, prepared, targets, old_counts, generators):
         if witness:
@@ -112,13 +113,22 @@ def _fail_after_paged_apply(apply, witness):
         if not any(counts):
             raise ValueError('production apply did not write any live children')
         raw_history = np.asarray(jax.device_get(history))
+        canonical = []
         for rank, count in enumerate(counts):
-            written = raw_history[rank, 2] != np.uint32(0xffffffff)
+            if raw_history.shape[1] == 1:
+                words = raw_history[rank, 0]
+                written = (words & np.uint32(COMPACT_HISTORY_VALID)) != 0
+                if np.any(words[count:]):
+                    raise ValueError(f'nonzero compact history padding on rank {rank}')
+                low, route = unpack_final_history_word(words[:count], world_size=ranks)
+                canonical.append(np.stack((low, np.zeros_like(low), route)))
+            else:
+                written = raw_history[rank, 2] != np.uint32(0xffffffff)
+                canonical.append(raw_history[rank, :, :count].copy())
             if not np.array_equal(written, np.arange(written.size) < count):
                 raise ValueError(f'production apply did not write exactly its target history on rank {rank}')
         witness.update(counts=counts, packed=_logical_packed_rows(new_storage, counts),
-                       history=tuple(raw_history[rank, :, :count].copy()
-                                     for rank, count in enumerate(counts)))
+                       history=tuple(canonical))
         return new_storage, history, jnp.ones_like(failed)
 
     return apply_then_fail
@@ -1190,9 +1200,13 @@ def run_scale(args, report, target, started):
         reuse_frontier=args.reuse_frontier, s3_peer_batch_size=args.s3_peer_batch_size,
         packed_frontier_moves=args.packed_frontier_moves)
     session = search._session
-    transport_bytes = 12 if args.reuse_frontier or session.final_state_template.history.shape[2] != 1 else 4
+    from tpu_beam_search.beam_final_paged_delivery import compact_paged_history_enabled
     from tpu_beam_search.beam_history import packed_disk_history_allowed
 
+    compact_history = (compact_paged_history_enabled(
+        search.geometry.rank_count, len(puzzle.moves), search.geometry.frontier_capacity)
+        if args.reuse_frontier else session.final_state_template.history.shape[2] == 1)
+    transport_bytes = 4 if compact_history else 12
     retention_bytes = (5 if args.history_directory is not None and transport_bytes == 12
                        and packed_disk_history_allowed(search.geometry.rank_count, len(puzzle.moves),
                                                        search.geometry.frontier_capacity)
