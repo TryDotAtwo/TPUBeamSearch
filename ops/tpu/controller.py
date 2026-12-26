@@ -146,10 +146,7 @@ def quota_inventory(service, regions, zones):
             for metric in result.get("metrics", []):
                 for limit in metric.get("consumerQuotaLimits", []):
                     name = metric.get("metric", "").lower()
-                    if service == "compute":
-                        if "tpu" not in name or not ("v6" in name or "v5p" in name):
-                            continue
-                    elif not any(x in name for x in ("v5", "v6", "flex", "preempt")):
+                    if service == "compute" and "tpu" not in name and "ironwood" not in name:
                         continue
                     for bucket in limit.get("quotaBuckets", []):
                         dims = bucket.get("dimensions", {})
@@ -177,9 +174,23 @@ def compute_inventory(zones):
         if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-(?:ai[0-9]+)?[a-z]", zone):
             raise ValueError("Expected a compute zone")
         regions.add(zone.rsplit("-", 1)[0])
-        types = get(f"{api}/zones/{zone}/machineTypes?filter=name%20eq%20ct.*&fields=items(name)")
-        print("GCE types", zone, sorted(item["name"] for item in types.get("items", [])
-                                        if item["name"].startswith(("ct5p-", "ct6e-"))), flush=True)
+        # Inventory is read-only. Include both ct* and tpu* families, and
+        # discover future TPU machine names via their accelerator descriptors.
+        url = (f"{api}/zones/{zone}/machineTypes?maxResults=500&"
+               "fields=items(name,accelerators(guestAcceleratorType)),nextPageToken")
+        found, page = set(), ""
+        while True:
+            types = get(url + ("&pageToken=" + quote(page, safe="") if page else ""))
+            for item in types.get("items", []):
+                name = item["name"]
+                if (name.startswith(("ct", "tpu")) or
+                        any("tpu" in a.get("guestAcceleratorType", "").lower()
+                            for a in item.get("accelerators", []))):
+                    found.add(name)
+            page = types.get("nextPageToken")
+            if not page:
+                break
+        print("GCE types", zone, sorted(found), flush=True)
     quota_inventory("compute", regions, zones)
     global_limits = get(api + "?fields=quotas").get("quotas", [])
     print("GCE GPU quota", [(q["metric"], q["limit"], q["usage"]) for q in global_limits
@@ -187,8 +198,8 @@ def compute_inventory(zones):
     for region in sorted(regions):
         quotas = get(f"{api}/regions/{region}?fields=quotas").get("quotas", [])
         print("GCE regional TPU quotas", region, [
-            (q["metric"], q["limit"], q["usage"]) for q in quotas if "TPU" in q["metric"] and
-            ("V5P" in q["metric"] or "V6" in q["metric"])], flush=True)
+            (q["metric"], q["limit"], q["usage"]) for q in quotas if "TPU" in q["metric"] or
+            "IRONWOOD" in q["metric"]], flush=True)
 
 
 def creation_status(operation):
