@@ -302,6 +302,9 @@ def _run(args, events):
                              s2_position_work=structure.s2_positions(
                                  160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
                                  plan.parents_per_slot, plan.rings_per_consume),
+                             s2_full_input_positions_per_rank=structure.s2_positions(
+                                 160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
+                                 plan.parents_per_slot, plan.rings_per_consume, rings=plan.work.rings),
                              state_upper_bound=str(structure.state_upper_bound),
                              s2="delta" if session.sparse_s2 else "dense"))
     # Already loaded weights and runtime allocations affect host availability.

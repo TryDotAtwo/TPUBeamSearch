@@ -149,13 +149,21 @@ class GraphStructure:
             if not np.all(start[list(group)] == start[group[0]]):
                 raise ValueError(f'start cannot reach the goal: positions must agree in {group}')
 
-    def s2_positions(self, state_width, parents, window):
-        # The scheduler can combine partial 128-parent groups across a window.
-        # Dense S2 processes one position per physical child. Sparse S2 reads
-        # the full parent once and a padded correction for every action.
-        padded = (parents * window + 127) // 128 * 128
-        return (parents * window * len(self.supports) * state_width,
-                padded * (state_width + self.delta_positions))
+    def s2_positions(self, state_width, parents, window, *, window_scorer=True, rings=None):
+        """Return dense and sparse position counts for the real producer calls.
+
+        A Q window computes every physical slot, including a padded tail.
+        Scalar-child scoring runs S2 once for each actual ring and fills
+        spare consumer slots by reusing the last result. Only the Q path
+        can share a partial parent tile across rings.
+        """
+        logical = window if rings is None else rings
+        per_call = window if window_scorer else 1
+        launches = (logical + per_call - 1) // per_call
+        rows = parents * per_call
+        padded = (rows + 127) // 128 * 128
+        return (launches * rows * len(self.supports) * state_width,
+                launches * padded * (state_width + self.delta_positions))
 
 
 def analyse_permutations(generators, goal, *, state_width):

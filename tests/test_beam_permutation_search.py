@@ -1110,6 +1110,32 @@ def test_paged_permutation_uses_real_action_ids_and_recovers_short_roots(tmp_pat
     np.testing.assert_array_equal(rebuilt.read_rank(0, np.arange(5)), rows)
 
 
+def test_scalar_s2_pads_one_parent_tile_per_ring_before_admission():
+    # One full producer window. Only Q scoring can fuse the sixteen
+    # partial tiles. The two scorers must keep their original input ABI.
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    goal = np.arange(64, dtype=np.uint8)
+    generators = np.tile(np.arange(64, dtype=np.int32), (16, 1))
+    for i, row in enumerate(generators):
+        row[i], row[i + 1] = row[i + 1], row[i]
+
+    def session(mode):
+        def score(rows, weights):
+            shape = (len(rows),) if mode == "scalar_children" else (len(rows), 16)
+            return jnp.zeros(shape, dtype=jnp.uint32)
+        return prepare_permutation_search(
+            generators, goal, score, (), mesh=mesh, score_mode=mode, beam_width=128,
+            max_steps=2, parents_per_slot=8, rings_per_consume=16, interpret=True)
+
+    scalar, q = session("scalar_children"), session("parent_q")
+    assert not scalar.sparse_s2 and q.sparse_s2
+    assert q.structure.s2_positions(80, 8, 16) == (163840, 26624)
+    assert scalar.structure.s2_positions(80, 8, 16, window_scorer=False) == (163840, 425984)
+    # The tail ring reuses an existing result only on the scalar path.
+    assert scalar.structure.s2_positions(80, 8, 16, window_scorer=False, rings=17) == (174080, 452608)
+    assert q.structure.s2_positions(80, 8, 16, rings=17) == (327680, 53248)
+
+
 def test_move_stable_equalities_reduce_corrections_without_merging_scores():
     from math import factorial
     from tpu_beam_search.beam_graph_structure import analyse_permutations

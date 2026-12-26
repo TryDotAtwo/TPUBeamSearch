@@ -305,7 +305,8 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     """
     rings = _ceil_div(live_rows, parents)
     windows = _ceil_div(rings, window)
-    slots = windows * window * parents
+    # Scalar-child calls materialize only the live rings of a tail window.
+    slots = (windows * window if window_scorer else rings) * parents
     live = parents * moves
     pitch = next_power_of_two(live)
     # S3 checks a complete [shard,8,128] control block on *each*

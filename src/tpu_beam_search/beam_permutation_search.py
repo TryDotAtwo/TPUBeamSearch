@@ -623,7 +623,9 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         plan = plan_permutation_search_geometry(
             **options, weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
         if sparse_s2 is None:
-            dense, delta = structure.s2_positions(state_width, plan.parents_per_slot, plan.rings_per_consume)
+            dense, delta = structure.s2_positions(
+                state_width, plan.parents_per_slot, plan.rings_per_consume,
+                window_scorer=options["window_scorer"], rings=plan.work.rings)
             extra = structure.delta_bytes - zobrist.nbytes
             sparse_s2 = (radius == 0 and delta < dense and
                          (hbm_budget_bytes is None or

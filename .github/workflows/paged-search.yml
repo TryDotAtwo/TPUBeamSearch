@@ -72,6 +72,7 @@ jobs:
           tests/test_beam_permutation_search.py::test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets
           tests/test_beam_hash.py::test_word_arithmetic_matches_unsigned64_modulo
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
+          tests/test_beam_permutation_search.py::test_scalar_s2_pads_one_parent_tile_per_ring_before_admission
           tests/test_beam_permutation_search.py::test_move_stable_equalities_reduce_corrections_without_merging_scores
           tests/test_beam_permutation_search.py::test_common_action_is_removed_only_from_static_s2_tables
           tests/test_beam_permutation_search.py::test_orbit_storage_selection_uses_width_and_alphabet_and_preserves_hashes
