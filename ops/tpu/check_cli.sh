@@ -16,27 +16,30 @@ fi
 "${cli[@]}" "${cube[@]}" --output cube.json
 jq -e '.status == "inputs_verified"' cube.json >/dev/null
 cat > graph.json <<'JSON'
-{"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}
+{"goal":[0,1,2,3,4,5],"start":[1,0,3,2,5,4],"generators":{"left":[1,0,2,3,4,5],"middle":[0,1,3,2,4,5],"right":[0,1,2,3,5,4]}}
 JSON
-"${cli[@]}" solve graph.json --beam 4 --max-steps 2 --cpu --timings --verify-frontier \
+"${cli[@]}" solve graph.json --beam 3 --max-steps 3 --cpu --timings --verify-frontier \
     --cache-dir "$root/data" --output result.json
-"${cli[@]}" solve graph.json --beam 4 --max-steps 2 --cpu --timings --plan \
+"${cli[@]}" solve graph.json --beam 3 --max-steps 3 --cpu --timings --plan \
     --cache-dir "$root/data" --output plan.json
 if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
     # Size only. The tiny permutation cannot saturate the device budget.
-    "${cli[@]}" solve graph.json --beam max --max-steps 2 --cpu --plan \
+    "${cli[@]}" solve graph.json --beam max --max-steps 3 --cpu --plan \
         --hbm-budget-bytes 1073741824 --cache-dir "$root/data" --output capacity.json
     jq -e '(.status == "estimated") and (.searches == []) and (.hardware_verified == false)
-      and (.geometry.beam_width > 4) and (.full_input_layers_upper_bound == 0)' capacity.json >/dev/null
+      and (.geometry.beam_width > 8) and (.full_input_layers_upper_bound == 0)
+      and (.observed_capacity.largest_replayed.beam == 3)' capacity.json >/dev/null
 fi
 "$root/venv/bin/python" - <<'PY'
 import json
 result = json.load(open("result.json"))
-assert result["delivery_observation_saved"]
-assert json.load(open("plan.json"))["delivery_selection"]["observed_reference_cases"] == 1
+assert result["delivery_observation_saved"] and result["capacity_observation_saved"]
+plan = json.load(open("plan.json"))
+assert plan["delivery_selection"]["observed_reference_cases"] == 1
+assert plan["observed_capacity"]["largest_committed"]["beam"] == 3
 case, = result["searches"]
 assert case["status"] == "stop" and case["replayed"] == 1
-assert sorted(case["paths"][0]) == ["left", "right"]
-assert case["layers"][0]["counts"] == [2]
-assert case["verification"]["checked_links"] == case["verification"]["final_rows"] == 2
+assert sorted(case["paths"][0]) == ["left", "middle", "right"]
+assert case["layers"][0]["counts"] == [3]
+assert case["verification"]["checked_links"] == 6 and case["verification"]["final_rows"] == 3
 PY

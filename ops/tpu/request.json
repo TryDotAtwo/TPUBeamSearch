@@ -1,20 +1,6 @@
 {
-  "mode": "search",
+  "mode": "prepare",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "v5e4",
-    "v5e8"
-  ],
-  "case": {
-    "beam": 8388609,
-    "depth": 9,
-    "row": 40,
-    "scramble": 20,
-    "seed": 20261122,
-    "profile": true,
-    "verify_frontier": true,
-    "estimate_capacity": true
-  },
-  "previous_commit": "65c72bdb083a490cd73ff4788d408518c4afd7e3"
+  "targets": []
 }
