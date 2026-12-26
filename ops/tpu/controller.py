@@ -334,6 +334,24 @@ def check():
             from concurrent.futures import ThreadPoolExecutor
             auth = subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True, timeout=50).strip()
 
+            if request.get("retry_locations"):
+                api = f"https://tpu.googleapis.com"
+                def query(args):
+                    version, zone = args
+                    url = f"{api}/{version}/projects/{PROJECT}/locations/{zone}/queuedResources"
+                    try:
+                        with urlopen(Request(url + "?fields=queuedResources(name),nextPageToken",
+                                             headers={"Authorization": "Bearer " + auth}), timeout=15) as response:
+                            data = json.load(response)
+                        print("Inventory", zone, version, len(data.get("queuedResources", [])), bool(data.get("nextPageToken")), flush=True)
+                    except HTTPError as err:
+                        detail = json.loads(err.read()).get("error", {})
+                        print("Inventory", zone, version, err.code, detail.get("status"), str(detail.get("message", ""))[:135], flush=True)
+                    except (URLError, OSError):
+                        print("Inventory unavailable", zone, version, flush=True)
+                with ThreadPoolExecutor() as pool:
+                    list(pool.map(query, [(version, zone) for zone in ("us-central1-f", "europe-west9-c") for version in ("v2", "v2alpha1")]))
+                return
             def pages(url):
                 initial = url
                 while url:
