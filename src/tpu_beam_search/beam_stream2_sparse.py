@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 
-from .beam_graph_structure import move_groups
+from .beam_graph_structure import correction_groups
 from .beam_stream2 import _fold_position_rows, _gather_class_keys
 from .tpu_layout import pad_to_multiple
 
@@ -26,10 +26,12 @@ class SparseHashPlan(NamedTuple):
 
     @property
     def move_count(self):
+        if self.restore_order is not None:
+            return self.restore_order.shape[0]
         return sum(bucket.sources.shape[0] for bucket in self.buckets)
 
 
-def prepare_sparse_hash_inputs(generators, goal, zobrist):
+def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=()):
     """Prepare host arrays from the session's immutable permutation and hash inputs."""
     moves, goal, zobrist = map(np.asarray, (generators, goal, zobrist))
     if (moves.ndim != 2 or moves.dtype != np.int32 or min(moves.shape) <= 0
@@ -46,6 +48,7 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist):
         raise ValueError('sparse S2 requires full storage permutations')
     # The input move names the source of each destination. The inverse
     # permutation names the new position of each existing parent value.
+    moves, groups, restore_order = correction_groups(moves, _checked_fixed)
     destinations = np.argsort(moves, axis=1)
     changed = destinations != positions
     padded_width = pad_to_multiple(width, 8)
@@ -54,9 +57,6 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist):
                   ((0, 0), (0, padded_width - width), (0, padded_classes - classes)))
     base = base.reshape(4, padded_width, padded_classes // 128, 128).transpose(1, 2, 0, 3)
 
-    groups = move_groups(changed.sum(axis=1))
-    restore_order = (np.argsort(np.concatenate([ids for ids, _ in groups])).astype(np.int32)
-                     if len(groups) > 1 else None)
     buckets = []
     for move_ids, support in groups:
         shape = (len(move_ids), support)

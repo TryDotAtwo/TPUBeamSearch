@@ -939,7 +939,7 @@ class ShardedSearchSession:
                  final_state_template, weights, generators, central, zobrist,
                  beam, force, neutral, parents_per_slot, slot_count,
                  k1_table=None, suffix_words=None, step_budget=None,
-                 k1_neighborhood=None, frontier_codec=None):
+                 k1_neighborhood=None, frontier_codec=None, checked_root_only=False):
         self.calls = calls
         self.pool = pool
         self.round_state_template = round_state_template
@@ -958,6 +958,7 @@ class ShardedSearchSession:
         self._step_budget = step_budget
         self.k1_neighborhood = k1_neighborhood
         self.frontier_codec = frontier_codec
+        self._checked_root_only = checked_root_only
 
     def _initial_depth(self, start, *, history=None):
         if self.frontier_codec is not None:
@@ -1030,6 +1031,8 @@ class ShardedSearchSession:
 
         if self.frontier_codec is not None:
             raise ValueError('paged search requires a host root for exact recovery')
+        if self._checked_root_only:
+            raise ValueError('orbit-specialized S2 requires the checked permutation root')
 
         budgeted = max_depth is None and self._step_budget is not None
         if budgeted:
@@ -1109,7 +1112,7 @@ def prepare_sharded_search_session(calls, *, ring_count,
                                    k1_table=None, suffix_words=None, sparse_s2=False,
                                    max_steps=None, touch_bfs_radius=0,
                                    k1_neighborhood=None, touch_bfs_max_entries=1_048_576,
-                                   frontier_codec=None):
+                                   frontier_codec=None, _checked_fixed=()):
     """Bind compiled search calls, scratch templates, and model inputs.
 
     Build ``calls`` with :func:`make_sharded_search_calls` after preparing the
@@ -1210,7 +1213,8 @@ def prepare_sharded_search_session(calls, *, ring_count,
             raise ValueError('sparse S2 requires immediate-child goal checking')
         from .beam_stream2_sparse import prepare_sparse_hash_inputs
 
-        hash_inputs = prepare_sparse_hash_inputs(*jax.device_get((generators, central, zobrist)))
+        hash_inputs = prepare_sparse_hash_inputs(
+            *jax.device_get((generators, central, zobrist)), _checked_fixed=_checked_fixed)
         zobrist = jax.device_put(hash_inputs, NamedSharding(mesh, P()))
 
     pool = CandidateOuterRingPool(
@@ -1221,4 +1225,5 @@ def prepare_sharded_search_session(calls, *, ring_count,
         generators=generators, central=central, zobrist=zobrist, beam=beam,
         force=force, neutral=neutral, parents_per_slot=parents_per_slot,
         slot_count=slot_count, k1_table=k1_table, suffix_words=suffix_words,
-        step_budget=step_budget, k1_neighborhood=k1_neighborhood, frontier_codec=frontier_codec)
+        step_budget=step_budget, k1_neighborhood=k1_neighborhood, frontier_codec=frontier_codec,
+        checked_root_only=bool(sparse_s2 and _checked_fixed))

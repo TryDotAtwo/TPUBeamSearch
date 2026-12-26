@@ -64,9 +64,21 @@ def _devices(mesh):
     return result
 
 
-def _hamming_q(states, inverse_goals):
-    # H(x[g], goal) = H(x, goal[g^-1]). Share the parent across actions.
-    return jnp.sum(states[:, None, :] != inverse_goals[None, :, :], axis=-1, dtype=jnp.uint32)
+def _hamming_targets(moves, goal):
+    # Equal inverse goals imply the same Hamming cost for *every* parent,
+    # including when the permutations give different physical children.
+    targets = goal[np.argsort(moves, axis=1)].astype(np.uint8)
+    distinct, restore = np.unique(targets, axis=0, return_inverse=True)
+    if len(distinct) == len(targets):
+        return targets, None
+    return distinct, restore.reshape(-1).astype(np.int32)
+
+
+def _hamming_q(states, weights):
+    # H(x[g], goal) = H(x, goal[g^-1]). Expand scores in labelled order.
+    inverse_goals, restore = weights
+    scores = jnp.sum(states[:, None, :] != inverse_goals[None, :, :], axis=-1, dtype=jnp.uint32)
+    return scores if restore is None else jnp.take(scores, restore, axis=1, mode="clip")
 
 
 def _graph(path):
@@ -146,9 +158,9 @@ def _run(args, events):
         options = dict(reuse_frontier=True, packed_frontier_moves=True)
     else:
         names, moves, goal, tasks = _graph(args.graph)
-        scorer, weights = _hamming_q, goal[np.argsort(moves, axis=1)].astype(np.uint8)
+        scorer, weights = _hamming_q, _hamming_targets(moves, goal)
         options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
-        result.update(scorer="hamming_q")
+        result.update(scorer="hamming_q", distinct_hamming_targets=len(weights[0]))
     session = prepare_permutation_search(
         moves, goal, scorer, weights, mesh=mesh, beam_width=args.beam,
         max_steps=args.max_steps, solution_mode="first", **options)
@@ -159,12 +171,17 @@ def _run(args, events):
                   graph=dict(orbit_sizes=list(map(len, structure.orbits)),
                              support=list(structure.supports), actions=len(names),
                              distinct_action_bound=structure.effective_actions,
+                             s2_corrections=structure.effective_actions if session.sparse_s2 else None,
+                             fixed_orbit_positions=len(structure.fixed_positions),
+                             s2_position_work=structure.s2_positions(
+                                 (len(goal) + 4 + 15) // 16 * 16,
+                                 plan.parents_per_slot, plan.rings_per_consume),
                              state_upper_bound=str(structure.state_upper_bound),
                              s2="delta" if session.sparse_s2 else "dense"))
     # Already loaded weights and runtime allocations affect host availability.
     def history_budget():
         return plan_history(plan, actions=len(names), depth=args.max_steps,
-                            cache_dir=root, history_directory=args.history_dir)
+                            cache_dir=root, history_directory=args.history_dir, structure=structure)
 
     result["history_budget"] = asdict(history_budget())
     if args.plan:

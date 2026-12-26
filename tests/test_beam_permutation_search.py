@@ -788,6 +788,47 @@ def test_orbits_bound_growth_without_dropping_labelled_actions():
     assert graph.orbits == ((0, 1), (2, 3), (4,))
     assert graph.state_upper_bound == graph.effective_actions == 2
     assert graph.supports == (2, 4, 2)
+    from tpu_beam_search.beam_stream2_sparse import prepare_sparse_hash_inputs, pallas_sparse_hash_goal
+    from tpu_beam_search.cli import _hamming_targets, _hamming_q
+    from tpu_beam_search.beam_history_budget import _choose
+
+    padded = np.tile(np.arange(16, dtype=np.int32), (3, 1))
+    padded[:, :5] = g
+    root = np.pad(goal, (0, 11))
+    table = np.random.default_rng(13).integers(2**32, size=(4, 16, 3), dtype=np.uint32)
+    saved = padded.copy()
+    raw = prepare_sparse_hash_inputs(padded, root, table.reshape(4, -1))
+    assert sum(len(b.sources) for b in raw.buckets) == 3
+    sparse = prepare_sparse_hash_inputs(padded, root, table.reshape(4, -1),
+                                        _checked_fixed=graph.fixed_positions)
+    assert sum(len(b.sources) for b in sparse.buckets) == 2
+    assert sparse.move_count == 3 and sparse.restore_order.tolist() == [0, 0, 1]
+    assert sum(x.nbytes for x in jax.tree.leaves(sparse)) == graph.delta_bytes
+    np.testing.assert_array_equal(padded, saved)
+    parents = np.stack([root[padded[1]], root, root])
+    h, hit, live = map(np.asarray, pallas_sparse_hash_goal(
+        jnp.asarray(parents), sparse, jnp.uint32([2]), interpret=True))
+    np.testing.assert_array_equal(np.flatnonzero(live), np.arange(6))
+    for parent in range(2):
+        for move in range(3):
+            child = parents[parent, padded[move]]
+            pos = 3 * parent + move
+            np.testing.assert_array_equal(h[:, pos], np.bitwise_xor.reduce(
+                table[:, np.arange(16), child], axis=1))
+            assert hit[0, pos] == np.array_equal(child, root)
+    assert not (h[:, 6:].any() or hit[:, 6:].any())
+    # Hamming-equivalent actions need not generate equal child bytes.
+    labels = np.asarray([1, 1, 0], np.uint8)
+    actions = np.array([[0, 1, 2], [1, 0, 2], [1, 2, 0]])
+    states = np.array([[1, 0, 1], [0, 1, 1]], np.uint8)
+    weights = _hamming_targets(actions, labels)
+    assert len(weights[0]) == 2 and not np.array_equal(states[:, actions[0]], states[:, actions[1]])
+    np.testing.assert_array_equal(_hamming_q(jnp.asarray(states), weights),
+                                  np.count_nonzero(states[:, actions] != labels, axis=2))
+    plan = plan_permutation_search_geometry(rank_count=1, beam_width=1 << 20,
+                                            move_count=3, state_width=16)
+    assert _choose(plan, actions=3, depth=100, explicit=False, ram=None, disk=None,
+                   structure=graph).max_rows == 200
     assert _full_layer_limit(3, 3, 200, graph) == 0
     assert _full_layer_limit(2, 3, 3, graph) == 2
     graph.check_start(goal[g[1]], goal)

@@ -6,6 +6,35 @@ from math import factorial
 import numpy as np
 
 
+def correction_groups(generators, fixed_positions=()):
+    """Factor the S2 corrections. Always restore the original action slots.
+
+    A root checked on every position orbit keeps each monochromatic orbit
+    constant at every depth. Only those sessions may erase its moves.
+    Equal permutations can share a correction even on arbitrary frontiers.
+    """
+    rows = np.asarray(generators, dtype=np.int32)
+    if len(fixed_positions):
+        rows = rows.copy()
+        fixed = np.asarray(fixed_positions, dtype=np.intp)
+        rows[:, fixed] = fixed
+    # First-occurrence order avoids introducing a gather for an identity map.
+    names, first, labels = {}, [], []
+    for i, row in enumerate(rows):
+        label = names.setdefault(row.tobytes(), len(names))
+        if label == len(first):
+            first.append(i)
+        labels.append(label)
+    distinct = rows[first]
+    counts = np.count_nonzero(distinct != np.arange(rows.shape[1]), axis=1)
+    groups = move_groups(counts)
+    restore = None
+    if len(first) != len(rows) or len(groups) > 1:
+        inverse = np.argsort(np.concatenate([ids for ids, _ in groups]))
+        restore = inverse[labels].astype(np.int32)
+    return distinct, groups, restore
+
+
 def move_groups(supports):
     """Partition the move list into at most two shapes for the delta kernel.
 
@@ -32,6 +61,7 @@ class GraphStructure:
     delta_positions: int
     delta_bytes: int
     reorder: bool
+    fixed_positions: tuple[int, ...] = ()
 
     def check_start(self, start, goal):
         for orbit in self.orbits:
@@ -52,7 +82,7 @@ def analyse_permutations(generators, goal, *, state_width):
     """Accept validated logical permutations, before extending them with identity padding."""
     n = len(goal)
     unvisited = set(range(n))
-    orbits, active = [], []
+    orbits, fixed = [], []
     upper = 1
     while unvisited:
         seed = min(unvisited)
@@ -70,18 +100,19 @@ def analyse_permutations(generators, goal, *, state_width):
         for count in counts.values():
             ways //= factorial(count)
         upper *= ways
-        if ways > 1:
-            active.extend(orbit)
+        if ways == 1 and len(orbit) > 1:
+            # A singleton already maps to itself in all permutations.
+            fixed.extend(orbit)
     # Products of orbit multinomials are upper bounds. A generator may
     # couple different orbits, so this does not decide reachability.
-    actions = len({tuple(row[active]) for row in generators})
     supports = tuple(map(int, np.count_nonzero(generators != np.arange(n), axis=1)))
-    groups = move_groups(supports)
+    distinct, groups, restore = correction_groups(generators, fixed)
     deltas = sum(len(ids) * width for ids, width in groups)
     classes = ((int(goal.max()) + 1 + 127) // 128) * 128
     # uint32 Hash128 keys plus source and goal-change words, optional
     # restoration of the original move order, and the uint8 padded goal.
     size = (state_width + deltas) * classes * 4 * 4 + deltas * 8 + state_width
-    if len(groups) > 1:
-        size += len(supports) * 4
-    return GraphStructure(tuple(orbits), supports, actions, upper, deltas, size, len(groups) > 1)
+    if restore is not None:
+        size += restore.nbytes
+    return GraphStructure(tuple(orbits), supports, len(distinct), upper, deltas, size,
+                          restore is not None, tuple(fixed))

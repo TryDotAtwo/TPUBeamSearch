@@ -17,6 +17,7 @@ on:
       - 'src/tpu_beam_search/beam_search_geometry.py'
       - 'src/tpu_beam_search/beam_search_observations.py'
       - 'src/tpu_beam_search/beam_graph_structure.py'
+      - 'src/tpu_beam_search/cli.py'
       - 'src/tpu_beam_search/beam_stream2_sparse.py'
       - 'src/tpu_beam_search/beam_decision.py'
       - 'src/tpu_beam_search/beam_depth_driver.py'

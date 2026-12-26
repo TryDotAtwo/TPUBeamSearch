@@ -68,12 +68,15 @@ class HistoryBudget:
     full_horizon_payload_fits: bool | None
 
 
-def _choose(plan, *, actions, depth, explicit, ram, disk):
+def _choose(plan, *, actions, depth, explicit, ram, disk, structure=None):
     """Size the actual history ABI. Host metadata and XLA work are extra."""
     ranks, cap = plan.rank_count, plan.frontier_capacity
     packed = (compact_paged_history_enabled if plan.frontier_arena_count == 1
               else compact_final_history_allowed)(ranks, actions, cap)
-    rows = _rows(plan.beam_width, actions, depth)
+    # Only the accepted histories are unique-state bounded. Raw candidates,
+    # solved hits and the padded transfer retain their full labelled ABI.
+    unique = min(plan.beam_width, structure.state_upper_bound) if structure else plan.beam_width
+    rows = _rows(unique, structure.effective_actions if structure else actions, depth)
     # Canonical wide links have uint64 parent and uint32 route. On disk the
     # constrained three-field layout uses a uint32 and one byte per row.
     per_link = 4 if packed else 12
@@ -94,7 +97,7 @@ def _choose(plan, *, actions, depth, explicit, ram, disk):
                          memory_fits if mode == "ram" else file_fits)
 
 
-def plan_history(plan, *, actions, depth, cache_dir, history_directory=None):
+def plan_history(plan, *, actions, depth, cache_dir, history_directory=None, structure=None):
     """Pick disk automatically only when measured host space rules out RAM."""
     path = Path(history_directory if history_directory is not None else cache_dir).absolute()
     while not path.exists() and path != path.parent:
@@ -104,4 +107,4 @@ def plan_history(plan, *, actions, depth, cache_dir, history_directory=None):
     except OSError:
         disk = None
     return _choose(plan, actions=actions, depth=depth, explicit=history_directory is not None,
-                   ram=_linux_free_bytes(), disk=disk)
+                   ram=_linux_free_bytes(), disk=disk, structure=structure)
