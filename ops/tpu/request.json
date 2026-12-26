@@ -1,7 +1,11 @@
 {
-  "mode": "inspect",
-  "project_number": "464602775770",
-  "run_id": 51978475654,
-  "source": "2672e31bcd38d0d69e4b969c6661b3643707a6d9",
-  "show_timings": true
+  "mode": "compare",
+  "project_number": "",
+  "reference": "0c6996e1b016081b87a69785be024576a984967f:historical/",
+  "measurement": "500d2d1939274cc4c80ed938213bad78eebc5540:cube555/r8-github/51976165362/candidate.json",
+  "depths": [
+    6,
+    7,
+    8
+  ]
 }

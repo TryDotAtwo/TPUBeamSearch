@@ -33,7 +33,7 @@ jobs:
           n=$(jq -er '.project_number | strings' ops/tpu/request.json)
           n=${n:-$NUMBER}
           mode=$(jq -er '.mode | strings' ops/tpu/request.json)
-          [[ "$mode" == prepare || "$mode" == check || "$mode" == inspect || "$mode" == archive || "$mode" == search ]]
+          [[ "$mode" == prepare || "$mode" == check || "$mode" == inspect || "$mode" == archive || "$mode" == search || "$mode" == compare ]]
           [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" != search && "$mode" != inspect && "$mode" != archive && -z "$n" ) ]]
           if [[ "$mode" == search ]]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
@@ -41,7 +41,11 @@ jobs:
           fi
           echo "number=$n" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Compare archived full inputs on a hosted runner
+        if: steps.settings.outputs.mode == 'compare'
+        run: python3 -B ops/tpu/compare.py
       - name: Render the exact VM startup script without credentials
+        if: steps.settings.outputs.mode != 'compare'
         env:
           NUMBER: ${{ steps.settings.outputs.number }}
         run: python3 ops/tpu/controller.py render
@@ -76,7 +80,7 @@ jobs:
         run: python3 ops/tpu/hf_identity.py
   cloud:
     needs: inputs
-    if: needs.inputs.outputs.mode != 'prepare' && needs.inputs.outputs.number != ''
+    if: needs.inputs.outputs.mode != 'prepare' && needs.inputs.outputs.mode != 'compare' && needs.inputs.outputs.number != ''
     runs-on: ubuntu-latest
     permissions:
       id-token: write
