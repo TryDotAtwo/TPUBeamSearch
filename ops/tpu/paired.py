@@ -61,11 +61,12 @@ def check(work):
             puzzle, scramble_depth=args.scramble_depth, seed=args.scramble_seed)
         if (task.initial_state == puzzle.solved).all():
             raise ValueError("Empty scramble")
-        report.update(status="passed", stage="host_arguments_only")
+        report.update(status="arguments_only", stage="before_device")
 
     with patch.object(scale, "run_scale", before_device):
         for arm in ARMS:
-            if scale.main(options(work, arm)):
+            scale.main(options(work, arm))
+            if json.loads((work / arm / REPORT).read_text())["status"] != "arguments_only":
                 raise RuntimeError("Invalid arguments for " + arm)
     print("Loaded real model and puzzle on CPU. Parsed both commands. TPU execution excluded.")
 

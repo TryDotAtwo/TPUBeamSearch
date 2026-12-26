@@ -1,0 +1,162 @@
+"""GitHub-hosted controller for one bounded run. Requires a federated gcloud login."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+PROJECT = "tpubeamsearch"
+ZONE = "us-west4-a"
+TPU = f"https://tpu.googleapis.com/v2/projects/{PROJECT}/locations/{ZONE}"
+VMS = ["gcloud", "alpha", "compute", "tpus", "queued-resources"]
+BASE = Path(__file__).resolve().parent
+WORK = Path(os.environ["RUNNER_TEMP"])
+SHA = os.environ["GITHUB_SHA"]
+NUMBER = os.environ.get("NUMBER", "")
+NAME = "tpubs-gh-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+if not (re.fullmatch(r"[0-9a-f]{40}", SHA)
+        and (re.fullmatch(r"[1-9][0-9]+", NUMBER) or sys.argv[1:] == ["render"] and not NUMBER)
+        and re.fullmatch(r"tpubs-gh-[0-9]+-[0-9]+", NAME)):
+    raise ValueError("Missing or invalid launch identity")
+BUCKET = "tpubs-r8-" + (NUMBER or "offline") + "-results"
+OUTBOX = f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o"
+MARKER = WORK / ("submitted-" + NAME)
+RESULT = WORK / "tpu-private.json"
+STARTUP = WORK / "startup.sh"
+FLAGS = ["--project=" + PROJECT, "--zone=" + ZONE, "--quiet", "--async"]
+
+
+def render():
+    source = (BASE / "worker.py").read_text()
+    compile(source, "worker.py", "exec")
+    script = f"""#!/bin/bash
+set -eu
+umask 077
+exec 9>/run/tpubs.lock
+flock -n 9 || exit 0
+mkdir /run/tpubs-once || exit 0
+python3 - {SHA} {BUCKET} {NAME} <<'TPUBS_PY'
+{source}
+TPUBS_PY
+"""
+    STARTUP.write_text(script)
+    subprocess.run(["bash", "-n", str(STARTUP)], check=True)
+
+
+def get(url, *, optional=False):
+    # gcloud refreshes the short-lived identity when a run exceeds its lifetime.
+    for delay in (0, 2, 6, 12):
+        time.sleep(delay)
+        token = subprocess.check_output(
+            ["gcloud", "auth", "print-access-token"], text=True, timeout=50).strip()
+        req = Request(url, headers={"Authorization": "Bearer " + token})
+        try:
+            with urlopen(req, timeout=25) as r:
+                return json.load(r)
+        except HTTPError as exc:
+            if optional and exc.code == 404:
+                return None
+            if exc.code not in (408, 429, 500, 502, 503, 504):
+                raise RuntimeError(f"Google API {req.host} HTTP {exc.code}") from None
+        except (URLError, OSError):
+            pass
+    raise RuntimeError("Google API unavailable")
+
+
+def state(kind):
+    item = get(f"{TPU}/{kind}/{NAME}?fields=state", optional=True)
+    if item is None:
+        return None
+    value = item.get("state", "UNKNOWN")
+    return value.get("state", "UNKNOWN") if isinstance(value, dict) else value
+
+
+def fetch(name):
+    key = quote(f"actions/{NAME}/{name}.json", safe="")
+    result = get(f"{OUTBOX}/{key}?alt=media", optional=True)
+    if result is not None and result.get("sha") != SHA:
+        raise ValueError("Report belongs to a different source revision")
+    return result
+
+
+def check():
+    # Objects.list is covered by storage.objectViewer. Bucket admin is unnecessary.
+    get(OUTBOX + "?prefix=actions%2F&maxResults=1&fields=kind")
+    get(TPU + "/nodes?pageSize=1&fields=nextPageToken")
+    get(TPU + "/queuedResources?pageSize=1&fields=nextPageToken")
+    print("Federated login, TPU inventory and private outbox available", flush=True)
+
+
+def start():
+    request = json.loads((BASE / "request.json").read_text())
+    if (request.get("mode") != "search" or os.environ["GITHUB_RUN_ATTEMPT"] != "1"
+            or request.get("previous_commit") != os.environ["BEFORE"]):
+        raise ValueError("Not an explicit one-use search request")
+    if state("queuedResources") is not None or state("nodes") is not None:
+        raise FileExistsError("A resource with this run identity already exists")
+    render()
+    with MARKER.open("x") as marker:
+        marker.write(SHA)
+    subprocess.run([*VMS, "create", NAME, *FLAGS, "--node-id=" + NAME,
+                    "--accelerator-type=v5litepod-8", "--runtime-version=v2-alpha-tpuv5-lite",
+                    "--service-account=gh-tpubs-worker@" + PROJECT + ".iam.gserviceaccount.com",
+                    "--scopes=https://www.googleapis.com/auth/cloud-platform",
+                    "--provisioning-model=flex-start", "--max-run-duration=1h",
+                    "--valid-until-duration=10m", "--metadata-from-file=startup-script=" + str(STARTUP)],
+                   check=True, timeout=110)
+    deadline = time.monotonic() + 13 * 60
+    started = None
+    last_state = None
+    control = False
+    reached_outbox = False
+    while time.monotonic() < deadline:
+        status = state("queuedResources")
+        if status != last_state:
+            print("Queued resource", NAME, status, flush=True)
+            last_state = status
+        if status == "ACTIVE" and started is None:
+            started = time.monotonic()
+            deadline = started + 56 * 60
+        if started is not None:
+            result = fetch("result")
+            if result is not None:
+                RESULT.write_text(json.dumps(result))
+                print("Terminal report received", flush=True)
+                return
+            if not reached_outbox:
+                reached_outbox = bool(fetch("started"))
+                if not reached_outbox and time.monotonic() - started > 5 * 60:
+                    raise RuntimeError("TPU active but startup did not reach the private outbox")
+            if not control and time.monotonic() - started > 120:
+                partial = fetch("control")
+                if partial is not None:
+                    RESULT.write_text(json.dumps(partial))
+                    print("Control complete. Candidate on the same TPU.", flush=True)
+                    control = True
+        if status in ("FAILED", "SUSPENDED", "DELETING", "SUSPENDING"):
+            raise RuntimeError("Google ended the queued resource: " + status)
+        time.sleep(30 if started else 20)
+    raise TimeoutError("Queue or search deadline reached")
+
+
+def cleanup():
+    if not MARKER.exists() or MARKER.read_text() != SHA:
+        return
+    for attempt in range(24):
+        qr, vm = state("queuedResources"), state("nodes")
+        print(NAME, "queue", qr or "NOT_FOUND", "node", vm or "NOT_FOUND", flush=True)
+        if qr is None and vm is None:
+            return
+        if qr is not None and qr != "DELETING" and attempt % 3 == 0:
+            subprocess.run([*VMS, "delete", NAME, *FLAGS, "--force"], timeout=90)
+        time.sleep(15)
+    raise RuntimeError("Resource removal not confirmed at Google")
+
+
+if __name__ == "__main__":
+    {"check": check, "render": render, "start": start, "cleanup": cleanup}[sys.argv[1]]()

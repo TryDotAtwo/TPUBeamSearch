@@ -8,8 +8,6 @@ import tarfile
 import zipfile
 
 NOTEBOOKS = Path(__file__).resolve().parents[2] / "notebooks"
-HISTORICAL = ("https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/resolve/"
-              "655c77680beb96bc25087e24eff560f3032797cd/cube555/r8-20261226/s3.json")
 
 
 def fetch(url, path):
@@ -52,22 +50,6 @@ def prepare(work):
         (work / "jax_model.py").write_bytes(z.extractfile(loader).read())
     check(work / "jax_model.py", values["ARTGOR_SHA"])
     print("Notebook checkpoint, puzzle and loader verified", flush=True)
-    reference = work / "reference.json"
-    try:
-        fetch(HISTORICAL, reference)
-        data = json.loads(reference.read_text())
-    except (subprocess.CalledProcessError, ValueError):
-        print("Historical reference unavailable. Use same-VM control.", flush=True)
-        return
-    fields = {"input_depth", "counts", "shape", "logical_frontier_sha256", "frontier_sha256"}
-    layers = data.get("layers", []) if isinstance(data, dict) else []
-    available = [layer["attempted_depth"] for layer in layers if layer.get("full")
-                 and fields.issubset(layer.get("paired_input", {})) and "paired_replay" in layer]
-    if available == [6, 7, 8, 9] and data.get("status") == "passed":
-        print("Historical paired inputs and replay found", flush=True)
-        reference.replace(work / "historical.json")
-    else:
-        print("Historical full inputs missing. Use same-VM control.", flush=True)
 
 
 if __name__ == "__main__":

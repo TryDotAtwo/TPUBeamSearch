@@ -27,6 +27,7 @@ jobs:
         shell: bash
         env:
           NUMBER: ${{ vars.TPUBS_PROJECT_NUMBER }}
+          BEFORE: ${{ github.event.before }}
         run: |
           bash -n ops/tpu/bootstrap.sh
           python3 -m compileall -q ops/tpu
@@ -37,9 +38,18 @@ jobs:
           mode=$(jq -er '.mode | strings' ops/tpu/request.json)
           [[ "$mode" == check || "$mode" == search ]]
           [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" == check && -z "$n" ) ]]
+          if [[ "$mode" == search ]]; then
+            test "$GITHUB_RUN_ATTEMPT" = 1
+            test "$(jq -er '.previous_commit | strings' ops/tpu/request.json)" = "$BEFORE"
+          fi
           echo "number=$n" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Render the exact VM startup script without credentials
+        env:
+          NUMBER: ${{ steps.settings.outputs.number }}
+        run: python3 ops/tpu/controller.py render
       - name: Load the pinned model and parse both scale commands on hosted Linux
+        if: steps.settings.outputs.mode == 'search'
         env:
           JAX_PLATFORMS: cpu
           PYTHONPATH: src:.
@@ -47,9 +57,9 @@ jobs:
           bash ops/tpu/runtime.sh "$RUNNER_TEMP/runtime"
           python="$RUNNER_TEMP/runtime/venv/bin/python"
           "$python" -B ops/tpu/paired.py check "$RUNNER_TEMP/cube"
-          "$RUNNER_TEMP/runtime/tools/bin/uv" pip install --python "$python" pytest
-          "$python" -m pytest -q tests/test_beam_cube555_model_search_physical_gate.py::test_paired_frontier_history_replays_parent_from_original_rank
   hub:
+    needs: inputs
+    if: needs.inputs.outputs.mode == 'check'
     permissions:
       contents: read
       id-token: write
@@ -68,12 +78,12 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    timeout-minutes: 65
+    timeout-minutes: 85
     env:
       CLOUDSDK_CORE_PROJECT: tpubeamsearch
       CLOUDSDK_CORE_DISABLE_PROMPTS: '1'
       NUMBER: ${{ needs.inputs.outputs.number }}
-      ZONE: us-west4-a
+      BEFORE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,8 +96,45 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v3
         with:
           install_components: alpha
-      - name: Confirm TPU service and private result outbox
-        shell: bash
+      - name: Confirm TPU inventory and private object access
+        run: python3 ops/tpu/controller.py check
+      - name: Submit and follow this one Flex-start request
+        id: launch
+        if: needs.inputs.outputs.mode == 'search'
+        timeout-minutes: 72
+        run: python3 ops/tpu/controller.py start
+      - name: Remove this request and its node and confirm both are absent
+        if: always() && steps.launch.outcome != 'skipped'
+        timeout-minutes: 10
+        run: python3 ops/tpu/controller.py cleanup
+      - name: Extract public measurements and verify both arms
+        if: always() && steps.launch.outcome != 'skipped'
+        id: metrics
+        run: python3 ops/tpu/metrics.py
+      - name: Save only public measurements
+        if: always() && steps.metrics.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cube555-pair
+          path: ${{ runner.temp }}/public/*.json
+          if-no-files-found: error
+  publish:
+    needs: [inputs, cloud]
+    if: needs.inputs.outputs.mode == 'search' && needs.cloud.result == 'success'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: cube555-pair
+          path: ${{ runner.temp }}/public
+      - name: Publish paired JSON and read both files back at the Hub commit
         run: |
-          gcloud compute tpus tpu-vm list --zone="$ZONE" --format='value(state)' | sort | uniq -c
-          gcloud storage ls --buckets "gs://tpubs-r8-$NUMBER-results" >/dev/null
+          python3 -m pip install --quiet --disable-pip-version-check 'huggingface_hub>=1,<2'
+          python3 ops/tpu/publish.py
