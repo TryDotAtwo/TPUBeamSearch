@@ -276,7 +276,9 @@ def test_request2_retry_stays_fatal_when_exact_threshold_cannot_free_room():
     np.testing.assert_array_equal(np.asarray(updated.threshold_b)[:,0],[0,1])
 
 
-def test_request2_on_one_rank_uses_the_other_ranks_exact_winners():
+@pytest.mark.parametrize(("shards", "capacity", "live"), [(1, 128, 32), (2, 256, 96)])
+def test_request2_on_one_rank_uses_the_other_ranks_exact_winners(monkeypatch, shards, capacity, live):
+    from tpu_beam_search import beam_histogram_snapshot as snapshot
     from jax.sharding import Mesh, PartitionSpec as P
     from tpu_beam_search.beam_runner import StreamRoundState
     from tpu_beam_search.beam_stream3_preflight import make_stream3_preflight_call
@@ -287,19 +289,36 @@ def test_request2_on_one_rank_uses_the_other_ranks_exact_winners():
         pytest.skip('requires two CPU ranks to exercise the pressure collectives')
     mesh = Mesh(np.asarray(devices), ('core',))
 
+    # The first shape cannot stage a full A/B pair. In the second shape
+    # 128+128 just fits the 256-row score prefix, but neither sibling has
+    # room for the 96+96 reservation. Exercise the ordinary policy.
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_PRESSURE_CDF', raising=False)
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_UNION', raising=False)
+    direct = snapshot.distributed_exact_score_threshold
+    observed = []
+
+    def select(indices, *args, **kwargs):
+        jax.debug.callback(lambda n: observed.append(int(n)), indices.size)
+        return direct(indices, *args, **kwargs)
+
+    monkeypatch.setattr(snapshot, 'distributed_exact_score_threshold', select)
+
     def bank(hashes, scores):
         return pack_candidates(hashes, range(len(hashes)), scores,
-                               [0] * len(hashes), capacity=128)
+                               [0] * len(hashes), capacity=capacity)
 
     # Only rank 0 needs pressure. Its two full siblings share every hash;
     # the 11th exact winner comes from the next score stripe on rank 1.
     a = np.stack((bank(range(128), [17] * 10 + [500] * 118),
                   bank(range(1000, 1006), [389] * 3 + [510] * 3)))[:, None]
     b = np.stack((bank(range(128), [501] * 128), bank([], [])))[:, None]
-    controls = np.zeros((2, 1, 8, 128), np.uint32)
+    if shards == 2:
+        empty = np.stack([bank([], [])] * 2)[:, None]
+        a, b = (np.concatenate((x, empty), axis=1) for x in (a, b))
+    controls = np.zeros((2, shards, 8, 128), np.uint32)
     controls[:, 0, :2, 0] = [[128, 128], [6, 0]]
     controls[1, 0, 6, 0] = 1
-    hist = np.zeros((2, 2, 256), np.uint32)
+    hist = np.zeros((2, 2 * shards, capacity + 128), np.uint32)
     version = np.zeros((2, 1, 128), np.uint32)
     threshold = np.zeros((2, 2, 128), np.uint32)
     state = StreamRoundState(a, b, controls, hist, hist, version,
@@ -307,9 +326,10 @@ def test_request2_on_one_rank_uses_the_other_ranks_exact_winners():
     beam = np.zeros((2, 128), np.uint32)
     beam[0, 0] = 11
     preflight = make_stream3_preflight_call(
-        mesh, bins=513, candidate_capacity=128, receive_capacity=32,
-        max_live_candidates=32, clean_ready_threshold=120, dirty_trigger=64,
-        bank_capacity=128, compact_histograms=True, pin_write_buffer=False, interpret=True)
+        mesh, bins=513, candidate_capacity=128, receive_capacity=live,
+        max_live_candidates=live, clean_ready_threshold=120, dirty_trigger=64,
+        bank_capacity=capacity, shard_count=shards, compact_histograms=True,
+        pin_write_buffer=False, interpret=True)
 
     def local(state, beam):
         updated, admitted, error = preflight(jax.tree.map(lambda x: x[0], state), beam)
@@ -320,6 +340,8 @@ def test_request2_on_one_rank_uses_the_other_ranks_exact_winners():
     updated, admitted, error = run(state, beam)
     np.testing.assert_array_equal(admitted, [1, 1])
     assert not np.asarray(error).any()
+    jax.effects_barrier()
+    assert bool(observed) == (shards == 2)
     np.testing.assert_array_equal(updated.threshold_b[:, :, 0], [[389, 1], [389, 1]])
     np.testing.assert_array_equal(updated.controls[:, 0, :2, 0], [[10, 0], [3, 0]])
     np.testing.assert_array_equal(updated.controls[:, 0, 6, 0], [0, 1])

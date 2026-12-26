@@ -7,6 +7,7 @@ on:
       - 'src/tpu_beam_search/beam_threshold.py'
       - 'src/tpu_beam_search/beam_stream3_preflight.py'
       - 'tests/test_beam_r8_pressure_drain.py'
+      - 'tests/test_beam_stream3_admission.py'
       - 'src/tpu_beam_search/beam_histogram_snapshot.py'
       - 'tests/test_beam_histogram_snapshot.py'
 permissions:
@@ -31,4 +32,5 @@ jobs:
           tests/test_beam_r8_pressure_drain.py::test_request2_bounded_siblings_match_general_drain_and_reject_invalid_controls
           tests/test_beam_histogram_snapshot.py::test_rank_union_stages_only_complete_prefixes_and_rejects_unsorted
           tests/test_beam_histogram_snapshot.py::test_distributed_pressure_cutoff_uses_winners_and_mesh_wide_fallback
+          tests/test_beam_stream3_admission.py::test_request2_on_one_rank_uses_the_other_ranks_exact_winners
           tests/test_beam_histogram_snapshot.py::test_exact_pressure_histogram_counts_duplicate_across_merge_tiles_once

@@ -495,8 +495,13 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
                         and not pin_write_buffer and not explicit_hbm_output
                         and canonical_bank_tail and compact_histograms)
     drain_dirty, drain_clean = _pressure_drains(bounded_pressure)
+    # Compact callers can select from the winning scores directly. The
+    # merge derives its staging span from bank and histogram widths. It
+    # votes across the mesh before choosing a collective sequence, so one
+    # oversized raw A/B prefix sends every rank through dense selection.
+    cdf_policy = os.environ.get('TPUBS_EXPERIMENTAL_PRESSURE_CDF')
     use_score_cdf = (not explicit_hbm_output
-                     and os.environ.get('TPUBS_EXPERIMENTAL_PRESSURE_CDF') == '1')
+                     and (compact_histograms if cdf_policy is None else cdf_policy == '1'))
     width = ((bins+127)//128)*128
     agree = make_s5_request_call(mesh,interpret=interpret)
     histogram_exchange = make_s5_histogram_call(
