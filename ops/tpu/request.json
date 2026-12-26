@@ -1,10 +1,24 @@
 {
-  "mode": "check",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [],
-  "compute_zones": [
-    "us-central1-c",
-    "us-central1-ai1a"
-  ]
+  "targets": [
+    "v6e1eu"
+  ],
+  "case": {
+    "beam": 1048576,
+    "depth": 111,
+    "row": 40,
+    "scramble": 20,
+    "seed": 20261122,
+    "profile": false,
+    "measure_full_layer": true,
+    "budget_seconds": 41400,
+    "verify_frontier": true,
+    "estimate_capacity": true,
+    "cache_replay": true
+  },
+  "previous_commit": "f3daef03921ec7b3d2b39ee166d886fcaf1c87a5",
+  "queue_minutes": 30,
+  "provisioning": "spot"
 }

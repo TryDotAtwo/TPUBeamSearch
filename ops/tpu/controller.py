@@ -333,7 +333,11 @@ def start():
     elif TARGET != "default":
         raise ValueError("A paired comparison requires the original target")
     model = request.get("provisioning", "flex-start")
+    create = VMS
     if model == "spot":
+        # v2 has a single tier. Alpha also sends a default provisioning
+        # model of STANDARD, which conflicts with the Spot tier.
+        create = ["gcloud", "compute", "tpus", "queued-resources"]
         scheduling = ["--spot"]
     elif model == "flex-start" and TARGET not in ("v6e4", "v6e1eu"):
         scheduling = ["--provisioning-model=flex-start", "--max-run-duration=1h"]
@@ -349,7 +353,7 @@ def start():
     render()
     with MARKER.open("x") as marker:
         marker.write(SHA)
-    subprocess.run([*VMS, "create", NAME, *FLAGS, "--node-id=" + NAME,
+    subprocess.run([*create, "create", NAME, *FLAGS, "--node-id=" + NAME,
                     "--accelerator-type=" + TYPE, "--runtime-version=" + RUNTIME,
                     "--service-account=gh-tpubs-worker@" + PROJECT + ".iam.gserviceaccount.com",
                     "--scopes=https://www.googleapis.com/auth/cloud-platform",
