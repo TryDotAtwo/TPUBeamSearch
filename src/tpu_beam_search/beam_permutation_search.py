@@ -333,7 +333,8 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                                s3_peer_batch_size=None, packed_frontier_moves=False,
                                solution_mode=None, collect_extra_depths=1,
                                max_collected_solutions=2000, solved_capacity=None,
-                               score_mode='parent_q', geometry_timings=(), expected_full_layers=None):
+                               score_mode='parent_q', geometry_timings=(), expected_full_layers=None,
+                               _delivery_evidence=None):
     """Bind a logical graph, scorer and static search plan to one local mesh.
 
     Row ``m`` of ``generators`` applies move ``m`` as ``state[generators[m]]``.
@@ -520,7 +521,18 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                 estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
                 device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
     collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
-    if not geometry_timings and expected_full_layers is None:
+    if _delivery_evidence is not None and not geometry_timings:
+        chunk = _delivery_evidence.select(
+            plan, max_steps, pinned=final_chunk_width is not None, structure=structure)
+        if chunk != plan.final_chunk_width:
+            # Re-enter ordinary admission with all semantic dimensions fixed.
+            plan = plan_permutation_search_geometry(
+                **(options | dict(parents_per_slot=plan.parents_per_slot,
+                                  shard_count=plan.shard_count,
+                                  rings_per_consume=plan.rings_per_consume,
+                                  final_chunk_width=chunk)),
+                weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+    elif not geometry_timings and expected_full_layers is None:
         axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width)
         preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
         if preferred is not plan:

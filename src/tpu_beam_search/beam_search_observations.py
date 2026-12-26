@@ -7,6 +7,7 @@ No extra TPU invocation and no synchronization inside a depth.
 """
 from dataclasses import dataclass
 from math import isfinite
+from statistics import fmean
 from threading import Lock
 from time import perf_counter
 from weakref import WeakKeyDictionary
@@ -100,18 +101,29 @@ def choose_observed(plan, target, max_steps, limits, pins):
             continue
         options.setdefault(axes, []).append((history, obs))
 
+    def cases(samples):
+        grouped = {}
+        for history, sample in samples:
+            # Group by the pre-search input. A different termination or
+            # ordered history invalidates the trial, including repeat runs.
+            grouped.setdefault(sample.key[4], []).append((history, sample))
+        return grouped
+
+    controls = cases(references)
     best, gain = plan, 0.0
     for samples in options.values():
+        trials = cases(samples)
+        if trials.keys() != controls.keys():
+            continue
         differences = []
-        for original, earlier in references:
-            matches = [(history, later) for history, later in samples if later.key == earlier.key]
-            if not matches:
+        for start, before in controls.items():
+            after = trials[start]
+            original, earlier = before[0]
+            if any(obs.key != earlier.key or not original.same_published_links(history)
+                   for history, obs in before[1:] + after):
                 break
-            # Only the complete link sequence can establish identical
-            # publications. Keep the same case weights for every layout.
-            if not all(original.same_published_links(history) for history, _ in matches):
-                break
-            differences.append(earlier.seconds - sum(obs.seconds for _, obs in matches) / len(matches))
+            differences.append(fmean(obs.seconds for _, obs in before)
+                               - fmean(obs.seconds for _, obs in after))
         else:
             posterior = paired_posterior(differences)
             if posterior.expected_gain_seconds > gain:

@@ -79,6 +79,7 @@ jobs:
           if [[ $(jq -r .workload ops/tpu/request.json) == portable ]]; then
             if [[ $(jq -r .mode ops/tpu/request.json) == prepare ]]; then
               "$python" ops/tpu/xprof_report.py "$RUNNER_TEMP/runtime" --check
+              export TPUBS_TRY_PACKAGE=1
             fi
             bash ops/tpu/check_cli.sh "$RUNNER_TEMP/runtime"
           else

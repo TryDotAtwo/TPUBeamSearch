@@ -1,0 +1,188 @@
+"""Private, passive evidence for the installed search.
+
+Only vary final materialization granularity. A change of S1 batch or S3
+ownership could change rounding or ties. This cache cannot authorize one.
+No links, states, logs or executable objects are written here.
+"""
+from collections import defaultdict
+from contextlib import closing
+from dataclasses import asdict
+import hashlib
+from importlib.metadata import PackageNotFoundError, files
+import json
+from math import isfinite
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+import numpy as np
+
+from .beam_decision import paired_posterior
+from .beam_final_exchange import MAX_VARIABLE_CHUNK
+from .beam_final_paged_delivery import MAX_DEFERRED_RESPONSE_ROWS
+
+
+def _key(obj):
+    data = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, timed, storage):
+    """Wheel RECORD + effective runtime, graph, scoring and device order.
+
+    An editable install without wheel file identities stays process-local.
+    Model identity is only supported for the CLI's fixed scorer implementations.
+    """
+    try:
+        records = files("tpu-beam-search")
+    except (PackageNotFoundError, OSError):
+        return None
+    code = sorted((str(entry), str(entry.hash.value)) for entry in records or ()
+                  if entry.parts and entry.parts[0] == "tpu_beam_search" and entry.hash is not None
+                  and entry.suffix in (".py", ".gz"))
+    if not any(name.endswith("/cli.py") for name, _ in code):
+        return None
+    hardware = [(d.platform, d.device_kind, tuple(map(int, getattr(d, "coords", ()))),
+                 getattr(d, "core_on_chip", None)) for d in mesh.devices.flat]
+    # Match the execution host too. Distinct CPU targets may share the
+    # same colliding JAX device_kind ("cpu") and number of devices.
+    try:
+        info = Path("/proc/cpuinfo").read_text().split("\n\n", 1)[0]
+        host = [line for line in info.splitlines() if line.startswith(
+            ("model name", "vendor_id", "flags", "Features", "CPU part"))]
+        quota = Path("/sys/fs/cgroup/cpu.max")
+        cpu = (host, len(os.sched_getaffinity(0)), quota.read_text() if quota.is_file() else None)
+    except (AttributeError, OSError, UnicodeError):
+        return None
+    if not host:
+        return None
+    flags = {k: v for k, v in os.environ.items() if
+             k.startswith(("TPUBS_EXPERIMENTAL_", "JAX_", "XLA_")) or k == "LIBTPU_INIT_ARGS"}
+    return _key([code, versions, sys.version_info[:2], hardware, cpu, flags,
+                 generators.tolist(), goal.tolist(), scorer, checkpoint, timed, storage])
+
+
+def _valid_width(width, limit):
+    return type(width) is int and 128 <= width <= limit and not (width & (width - 1))
+
+
+def _choose(rows, baseline, budget, limit):
+    """Pair by pre-existing inputs and cache regime before any statistics.
+
+    Give each observed request one vote, not one vote per invocation. Repeated
+    executions on the same input average within that input. A missing control,
+    different terminal result or different accepted link invalidates a pair.
+    A change must have positive expected gain under *each* observed startup
+    regime. Use their worst expected gain to rank alternatives, since the
+    actual cache hits for the next run are unknown at decision time.
+    """
+    by_width = defaultdict(dict)
+    blocked = set()
+    for width, case, regime, lo, hi, cost, low_peak, peak in rows:
+        if not _valid_width(width, limit):
+            continue
+        if (not lo or lo != hi or not isfinite(cost) or cost <= 0 or
+                (budget is not None and (low_peak <= 0 or peak > budget))):
+            blocked.add(width)
+            continue
+        by_width[width][case, regime] = (lo, cost)
+    reference = by_width.get(baseline)
+    decision = dict(method="structural", baseline=baseline, selected=baseline,
+                    comparable_alternatives=0, observed_reference_cases=len(reference or ()))
+    if not reference or baseline in blocked:
+        return decision
+    best = 0.
+    for width in sorted(by_width):
+        if width == baseline or width in blocked:
+            continue
+        trial = by_width[width]
+        if trial.keys() != reference.keys():
+            continue
+        gains = defaultdict(list)
+        for key, (links, cost) in reference.items():
+            other_links, other_cost = trial[key]
+            if links != other_links:
+                break
+            gains[key[1]].append(cost - other_cost)
+        else:
+            results = {k: paired_posterior(v) for k, v in gains.items()}
+            decision["comparable_alternatives"] += 1
+            gain = min(v.expected_gain_seconds for v in results.values())
+            if gain > best:
+                best = gain
+                decision.update(method="paired_ready_requests", selected=width,
+                                estimates={k: asdict(v) for k, v in results.items()})
+    return decision
+
+
+class DeliveryEvidence:
+    """A local cache on the execution host. A cache failure is not a search failure."""
+
+    def __init__(self, directory, target, *, storage_eligible=None):
+        self.path = Path(directory).absolute() / "delivery.sqlite"
+        self.target = target
+        self.storage_eligible = storage_eligible
+        self.scope = None
+        self.decision = dict(method="structural")
+
+    def select(self, plan, max_steps, *, pinned, structure=None):
+        baseline = plan.final_chunk_width
+        if self.target is None:
+            self.decision = dict(method="uncached_install", selected=baseline)
+            return baseline
+        if self.storage_eligible is not None and not self.storage_eligible(plan, structure):
+            self.decision = dict(method="unmatched_storage", selected=baseline)
+            return baseline
+        self.scope = _key([self.target, max_steps, plan.beam_width, plan.rank_count,
+                           plan.shard_count, plan.bank_capacity, plan.parents_per_slot,
+                           plan.rings_per_consume, plan.frontier_arena_count])
+        self.decision = dict(method="pinned" if pinned else "structural",
+                             baseline=baseline, selected=baseline)
+        try:
+            if pinned or not self.path.is_file():
+                return baseline
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                rows = db.execute("""
+                    SELECT width, problem, regime, MIN(outcome), MAX(outcome),
+                           AVG(seconds), MIN(peak), MAX(peak)
+                    FROM trials WHERE scope = ? GROUP BY width, problem, regime
+                """, (self.scope,)).fetchall()
+            # Keep the transfer ABI class fixed. Outside this envelope
+            # the runtime needs a different exchange or allocation strategy.
+            limit = MAX_VARIABLE_CHUNK
+            if plan.frontier_arena_count == 1:
+                limit = min(limit, MAX_DEFERRED_RESPONSE_ROWS // plan.rank_count)
+            self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes, limit)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            self.decision["cache_unavailable"] = True
+            return baseline
+        return self.decision["selected"]
+
+    def observe(self, plan, tasks, searches, seconds, devices, events):
+        if (self.scope is None or not searches or len(tasks) != len(searches) or
+                not isfinite(seconds) or seconds <= 0 or
+                any("verification" not in s or s["history_mode"] != "ram" or s["status"] not in
+                    ("depth_limit", "stop", "already_at_goal", "exhausted") for s in searches)):
+            return False
+        # Match ordered starts privately. A receipt is solely an equality
+        # check within a pair, never a feature used to predict throughput.
+        problem = _key([np.asarray(start).tolist() for _, start in tasks])
+        outcome = _key([(s["status"], s["paths"], s["counts"], s["verification"]["layers"])
+                        for s in searches])
+        hits = events.get("cache_hits", 0)
+        requests = events.get("compile_requests_use_cache", 0)
+        regime = "no_hits" if not hits else ("hits" if hits == requests else "mixed")
+        peaks = [d["allocator"].get("peak_bytes_in_use", 0) for d in devices]
+        peak = max(peaks) if len(peaks) == plan.rank_count and all(peaks) else 0
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS trials
+                    (scope TEXT, width INTEGER, problem TEXT, regime TEXT, outcome TEXT,
+                     seconds REAL, peak INTEGER)""")
+                db.execute("INSERT INTO trials VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (self.scope, plan.final_chunk_width, problem, regime, outcome, seconds, peak))
+            return True
+        except (OSError, sqlite3.Error):
+            return False

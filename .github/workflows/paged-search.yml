@@ -20,6 +20,7 @@ on:
       - 'src/tpu_beam_search/cli.py'
       - 'src/tpu_beam_search/beam_stream2_sparse.py'
       - 'src/tpu_beam_search/beam_decision.py'
+      - 'src/tpu_beam_search/beam_delivery_evidence.py'
       - 'src/tpu_beam_search/beam_depth_driver.py'
       - 'src/tpu_beam_search/beam_frontier_ring.py'
       - 'src/tpu_beam_search/beam_final_exchange.py'
@@ -49,6 +50,7 @@ jobs:
           tests/test_beam_permutation_search.py::test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve
           tests/test_beam_permutation_search.py::test_structural_work_counts_every_shard_and_exact_key_word_limit
           tests/test_beam_permutation_search.py::test_search_automatically_prices_only_matching_ready_requests
+          tests/test_beam_permutation_search.py::test_verified_delivery_cost_survives_process_and_requires_equal_evidence
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
           tests/test_beam_permutation_search.py::test_paired_cost_accounts_for_covariance_and_rules_out_expensive_pilots
           tests/test_beam_permutation_search.py::test_public_maximum_beam_requires_full_step_verification_before_preparation

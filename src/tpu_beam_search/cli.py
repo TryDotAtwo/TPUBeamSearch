@@ -18,6 +18,7 @@ import numpy as np
 from .beam_permutation_search import local_tpu_mesh, prepare_permutation_search
 from .beam_remote_exchange import packed_peer_wave
 from .beam_history_budget import plan_history
+from .beam_delivery_evidence import DeliveryEvidence, installed_target
 
 
 def _release(name):
@@ -104,9 +105,11 @@ def _parser():
     common.add_argument("--max-steps", required=True, type=int, help="total depth limit")
     common.add_argument("--cache-dir", type=Path, help="private persistent inputs and JAX cache")
     common.add_argument("--history-dir", type=Path, help="write accepted history to disk")
+    common.add_argument("--final-chunk", type=int,
+                        help="pin the final delivery width for a controlled comparison")
     common.add_argument("--timings", action="store_true", help="time each depth through history readiness")
     common.add_argument("--verify-frontier", action="store_true",
-                        help="audit all backpointers and replay all final rows of the last search")
+                        help="audit all backpointers and replay every accepted final row")
     common.add_argument("--trace-depth", type=int, help="trace this one attempted depth of the last task")
     common.add_argument("--trace-dir", type=Path, help="private XProf output for --trace-depth")
     common.add_argument("--output", type=Path, help="also save the JSON result")
@@ -163,9 +166,23 @@ def _run(args, events):
         scorer, weights = _hamming_q, _hamming_targets(moves, goal)
         options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
         result.update(scorer="hamming_q", distinct_hamming_targets=len(weights[0]))
+    target = None
+    if args.trace_depth is None and args.history_dir is None:
+        target = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
+                                  result.get("checkpoint"), timed=args.timings,
+                                  storage=("ram", len(tasks)))
+    evidence = DeliveryEvidence(root, target, storage_eligible=lambda plan, graph: plan_history(
+        plan, actions=len(names), depth=args.max_steps, cache_dir=root,
+        history_directory=args.history_dir, structure=graph).mode == "ram")
+    started_program = perf_counter()
+    before_program = events.counters.copy()
     session = prepare_permutation_search(
         moves, goal, scorer, weights, mesh=mesh, beam_width=args.beam,
-        max_steps=args.max_steps, solution_mode="first", **options)
+        max_steps=args.max_steps, solution_mode="first", final_chunk_width=args.final_chunk,
+        _delivery_evidence=evidence, **options)
+    program_seconds = perf_counter() - started_program
+    program_events = events.counters - before_program
+    result["delivery_selection"] = evidence.decision
     plan, structure = session.geometry, session.structure
     result.update(geometry=asdict(plan), setup_seconds=perf_counter() - started,
                   prepare_events=dict(events.counters),
@@ -244,8 +261,9 @@ def _run(args, events):
                 depth=int(outcome.published.depth), seconds=elapsed, layers=layers, paths=paths,
                 replayed=len(paths), events=dict(events.counters - before)))
             result["devices"] = _devices(mesh)
-            if (args.verify_frontier and index == len(tasks) - 1 and
-                    outcome.status not in ("error", "solved_overflow")):
+            program_seconds += elapsed
+            program_events.update(events.counters - before)
+            if args.verify_frontier and outcome.status not in ("error", "solved_overflow"):
                 check_started = perf_counter()
                 verified = session.verify_frontier(start, outcome.published)
                 verified["seconds"] = perf_counter() - check_started
@@ -256,6 +274,8 @@ def _run(args, events):
         if result["searches"][-1]["status"] in ("error", "solved_overflow"):
             result.update(status="failed", seconds=perf_counter() - started)
             return result
+    result["delivery_observation_saved"] = evidence.observe(
+        plan, tasks, result["searches"], program_seconds, result["devices"], program_events)
     result.update(status="complete", seconds=perf_counter() - started)
     return result
 

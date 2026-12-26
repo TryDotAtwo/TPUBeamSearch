@@ -176,6 +176,48 @@ def test_search_automatically_prices_only_matching_ready_requests(monkeypatch):
     assert prepare().geometry.final_chunk_width == base
 
 
+def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp_path):
+    from dataclasses import replace
+    from tpu_beam_search.beam_delivery_evidence import DeliveryEvidence
+
+    plan = plan_permutation_search_geometry(
+        rank_count=1, beam_width=512, move_count=2, state_width=16)
+    base = plan.final_chunk_width
+    assert base >= 256
+    def add(width, start, seconds, *, links="ordered", hits=0, peak=123, target="host"):
+        cache = DeliveryEvidence(tmp_path, target)
+        chosen = replace(plan, final_chunk_width=width)
+        assert cache.select(chosen, 3, pinned=True) == width
+        saved = dict(status="depth_limit", history_mode="ram", counts=[512], paths=[],
+                     verification={"layers": [links]})
+        return cache.observe(chosen, [("problem", start)], [saved], seconds,
+                             [{"allocator": {"peak_bytes_in_use": peak}}],
+                             dict(cache_hits=hits, compile_requests_use_cache=1))
+
+    assert add(base, [2, 1], 10.)
+    assert add(base // 2, [2, 1], 4.)
+    assert add(base // 2, [2, 1], 6.)  # a repeat is not a distinct input
+    assert add(base // 4, [2, 1], 1., links="wrong")
+    assert add(base, [1, 2], 1.)
+    def pick(geometry=plan, target="host"):
+        cache = DeliveryEvidence(tmp_path, target)
+        width = cache.select(geometry, 3, pinned=False)
+        return width, cache.decision
+
+    assert pick()[0] == base  # missing a case
+    assert add(base // 2, [1, 2], 2.)
+    assert add(base // 4, [1, 2], .5)
+    width, report = pick()
+    assert width == base // 2
+    assert report["estimates"]["no_hits"]["samples"] == 2
+    assert report["estimates"]["no_hits"]["expected_gain_seconds"] == 2.
+    assert pick(target="other")[0] == base
+    assert pick(replace(plan, device_memory_budget_bytes=122))[0] == base
+    assert add(base, [2, 1], 3., hits=1)
+    assert add(base // 2, [2, 1], 4., hits=1)
+    assert pick()[0] == base  # cannot transfer the win across a cache regime
+
+
 def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(monkeypatch):
     from dataclasses import replace
     from tpu_beam_search import GeometryTiming, beam_permutation_search as api
