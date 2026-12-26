@@ -2,6 +2,8 @@
 
 Pallas/JAX port and TPU validation of the MultiGPUBeamSearch pipeline.
 
+[Remote execution](docs/REMOTE_WORKFLOW.md#hosted-execution) uses GitHub Actions for Google Cloud TPU runs and publishes verified measurements to [Hugging Face](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results).
+
 The Kaggle notebook loads a packaged source tree and a pinned model loader.
 The [profile matrix](docs/TPU_SUPPORTED_PROFILES.md) records which search
 modes have been exercised on CPU, TPU or matched CUDA and TPU inputs.

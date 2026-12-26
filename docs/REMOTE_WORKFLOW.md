@@ -48,6 +48,12 @@ The first complete window uses the same physical locator and parent rows for bot
 
 [The hosted access check on 26 December](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51955065769) verified the GitHub identity with Google and the Hub. The controller listed TPU nodes, queued resources and objects in the private bucket. The Hub exchanged the workflow identity for a short-lived credential scoped to the results dataset. No static credential is required in GitHub. Run `check` through this workflow when the trusted branch, publisher or provider changes. An older `tpu-access.yml` check for repository variables cannot detect this setup.
 
+#### First complete control and history discrepancy
+
+The [first Flex-start comparison](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51955207590) ran on eight v5e chips. The wide-history control published 1,048,576 rows on each full depth, with a ready median of **470.525 ms** on depths 6–8. The candidate matched all ordered input bytes to depth 6. Its history differed, so the comparison failed. Google reported both the queued resource and the node absent after cleanup. [Archive recovery](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51957906004) wrote the [control only](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/09f25759fa4246a3832d44d0413663e298c846ab/cube555/r8-github/51955207590) and verified public readback without allocating another node.
+
+[Independent CPU enumeration](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51958608796) located the discrepancy at depth 1. The control matched all 30 ordered links from the scramble. The candidate published the same rank counts but a different canonical link digest. To isolate this boundary, use `verify_root: true` on a search with an underfilled first depth that fits one request epoch. The [root check](../ops/tpu/root_history.py) first checks both host history layouts, then sends independently constructed winner requests through the actual TPU stage, balance, publication and readback. It checks both the raw destination order and the logical child bytes before the large search. The full comparison checks every depth including the ramp.
+
 #### First connection
 
 Open [the regular project terminal](https://shell.cloud.google.com/?project=tpubeamsearch&show=terminal) as the owner. For both connections in one session, review the [installer](https://github.com/TryDotAtwo/TPUBeamSearch/blob/4309ba9dc3bae455b4d72aa403af268ccb99ba6e/ops/tpu/connect.py) and run it in that terminal.
