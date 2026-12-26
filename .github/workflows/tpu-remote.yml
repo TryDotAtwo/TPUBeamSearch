@@ -3,24 +3,83 @@ on:
   push:
     branches: ['codex/tpu-remote-20261226']
     paths:
-      - '.github/workflows/tpu-remote.yml'
       - 'ops/tpu/request.json'
+      - '.github/workflows/tpu-remote.yml'
 permissions: {}
+concurrency:
+  group: tpubeamsearch-remote-r8
+  cancel-in-progress: false
 jobs:
-  access:
+  inputs:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    outputs:
+      number: ${{ steps.settings.outputs.number }}
+      mode: ${{ steps.settings.outputs.mode }}
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Validate bootstrap and controller inputs
+      - name: Check pinned branch and launch request
+        id: settings
+        shell: bash
+        env:
+          NUMBER: ${{ vars.TPUBS_PROJECT_NUMBER }}
         run: |
           bash -n ops/tpu/bootstrap.sh
-          python -m compileall -q ops/tpu
-          python -c 'import os; assert os.environ["GITHUB_REPOSITORY_ID"] == "1348958763" and os.environ["GITHUB_REPOSITORY_OWNER_ID"] == "178610345"'
-      - name: Exchange GitHub identity for the results dataset
-        run: python ops/tpu/hf_identity.py
+          python3 -m compileall -q ops/tpu
+          test "$GITHUB_REPOSITORY_ID" = 1348958763
+          test "$GITHUB_REPOSITORY_OWNER_ID" = 178610345
+          n=$(jq -er '.project_number | strings' ops/tpu/request.json)
+          n=${n:-$NUMBER}
+          mode=$(jq -er '.mode | strings' ops/tpu/request.json)
+          [[ "$mode" == check || "$mode" == search ]]
+          [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" == check && -z "$n" ) ]]
+          echo "number=$n" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Resolve the notebook inputs and paired reference before renting
+        run: python3 ops/tpu/inputs.py "$RUNNER_TEMP/cube"
+  hub:
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exchange a GitHub ID for dataset-only access
+        run: python3 ops/tpu/hf_identity.py
+  cloud:
+    needs: inputs
+    if: needs.inputs.outputs.number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 65
+    env:
+      CLOUDSDK_CORE_PROJECT: tpubeamsearch
+      CLOUDSDK_CORE_DISABLE_PROMPTS: '1'
+      NUMBER: ${{ needs.inputs.outputs.number }}
+      ZONE: us-west4-a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/${{ needs.inputs.outputs.number }}/locations/global/workloadIdentityPools/tpubs-github-r8/providers/actions
+          service_account: gh-tpubs-control@tpubeamsearch.iam.gserviceaccount.com
+          project_id: tpubeamsearch
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          install_components: alpha
+      - name: Confirm TPU service and private result outbox
+        shell: bash
+        run: |
+          gcloud compute tpus tpu-vm list --zone="$ZONE" --format='value(state)' | sort | uniq -c
+          gcloud storage ls --buckets "gs://tpubs-r8-$NUMBER-results" >/dev/null
