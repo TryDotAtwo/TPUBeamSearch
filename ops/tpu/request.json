@@ -3,7 +3,8 @@
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v6e8asia"
+    "v5e4",
+    "v5e8"
   ],
   "case": {
     "beam": 1048576,
@@ -15,6 +16,5 @@
     "verify_frontier": true,
     "tune_gather": true
   },
-  "previous_commit": "de1caa948f15b8d31f4530d6a1157dfa9141bf0a",
-  "queue_minutes": 30
+  "previous_commit": "5be8727920ec99109a13baeeba64e69f82a5589c"
 }
