@@ -677,15 +677,24 @@ class RankHistoryStore:
                         digest.update(np.ascontiguousarray(pair[field], dtype=dtype))
         return digest.hexdigest()
 
-    def has_full_transition(self, beam_width):
-        """Whether a root-started history contains a committed full input and output."""
-        previous = 1
-        for counts in zip(*self._published_lengths(), strict=True):
+    def full_input_work(self, beam_width):
+        """Depth of the first full frontier and committed K-to-K transitions.
+
+        The published host lengths are sufficient, including for disk-backed
+        and compact history. A first fill can have zero subsequent transitions.
+        """
+        previous, completed = 1, 0
+        first = 0 if beam_width == 1 else None
+        for depth, counts in enumerate(zip(*self._published_lengths(), strict=True), 1):
             total = sum(counts)
-            if previous == total == beam_width:
-                return True
+            if first is None and total == beam_width:
+                first = depth
+            completed += int(previous == total == beam_width)
             previous = total
-        return False
+        return first, completed
+
+    def has_full_transition(self, beam_width):
+        return self.full_input_work(beam_width)[1] > 0
 
     def same_published_links(self, other):
         """Compare accepted parent and route records in bounded host chunks."""

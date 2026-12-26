@@ -20,7 +20,7 @@ import sys
 
 import numpy as np
 
-from .beam_decision import paired_posterior
+from .beam_decision import expected_product_range, paired_posterior
 from .beam_final_exchange import MAX_VARIABLE_CHUNK
 from .beam_final_paged_delivery import MAX_DEFERRED_RESPONSE_ROWS
 
@@ -295,6 +295,8 @@ class GatherEvidence:
 
     def __init__(self, directory, target, plan, horizon, *, baseline="words"):
         self.path = Path(directory).absolute() / "readers.sqlite"
+        self.work_path = Path(directory).absolute() / "delivery.sqlite"
+        self.horizon = horizon
         self.key = None
         self.plan = plan
         self.baseline = baseline
@@ -315,6 +317,52 @@ class GatherEvidence:
     def _scope(self, task, depth):
         return _key([self.key, task, depth])
 
+    def remember_work(self, task, start, search):
+        """Count terminal work conditional on reaching the first full input.
+
+        Stops on that input earn zero. A last-output fill without another
+        launch, a failed search or a different storage mode earns no sample.
+        """
+        depth = search.get("first_full_depth")
+        full = search.get("full_transitions")
+        if (not self.key or search.get("history_mode") != "ram"
+                or search.get("status") not in ("depth_limit", "stop", "exhausted")
+                or type(depth) is not int or not 0 <= depth < self.horizon
+                or type(full) is not int or not 0 <= full <= self.horizon - depth):
+            return False
+        problem = _key(np.asarray(start).tolist())
+        try:
+            self.work_path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.work_path, timeout=0)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS full_work (
+                    scope TEXT, problem TEXT, calls INTEGER, transitions INTEGER,
+                    PRIMARY KEY (scope, problem))""")
+                db.execute("""INSERT INTO full_work VALUES (?,?,1,?)
+                              ON CONFLICT(scope,problem) DO UPDATE SET
+                              calls=calls+1, transitions=transitions+excluded.transitions""",
+                           (self._scope(task, depth), problem, full))
+            return True
+        except (OSError, sqlite3.Error):
+            return False
+
+    def _exposures(self, scope, depth):
+        if not self.work_path.is_file():
+            return {}
+        with closing(sqlite3.connect(self.work_path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='full_work'").fetchone():
+                return {}
+            rows = db.execute("SELECT problem, calls, transitions FROM full_work WHERE scope=?",
+                              (scope,)).fetchall()
+        plan = self.plan
+        windows = plan.beam_width // (plan.rank_count * plan.parents_per_slot * plan.rings_per_consume)
+        by_start = {}
+        for problem, calls, transitions in rows:
+            if (type(calls) is not int or calls < 1 or type(transitions) is not int
+                    or not 0 <= transitions <= calls * (self.horizon - depth)):
+                raise ValueError("invalid terminal work history")
+            by_start[problem] = windows * transitions / calls
+        return by_start
+
     def select(self, task, depth):
         """Decide using just the prefix already published on this request."""
         if not self.key:
@@ -326,18 +374,40 @@ class GatherEvidence:
                 return False
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
                 rows = db.execute("""
-                    SELECT regime, AVG(net), MIN(peak), MAX(peak)
-                    FROM windows WHERE scope = ? GROUP BY regime, problem
+                    SELECT regime, problem, AVG(net), AVG(gain), AVG(build), MIN(peak), MAX(peak)
+                    FROM priced_windows WHERE scope = ? GROUP BY regime, problem
                 """, (self._scope(task, depth),)).fetchall()
             gains = defaultdict(list)
-            for regime, gain, low, high in rows:
-                if not isfinite(gain) or low <= 0 or (budget is not None and high > budget):
+            costs = defaultdict(dict)
+            for regime, problem, gain, per_window, build, low, high in rows:
+                if (not all(map(isfinite, (gain, per_window, build))) or build < 0
+                        or low <= 0 or (budget is not None and high > budget)):
                     return False
                 gains[regime].append(gain)
+                costs[regime][problem] = (per_window, build)
             if not gains:
                 return False
             estimates = {k: paired_posterior(v) for k, v in gains.items()}
             adopt = all(v.expected_gain_seconds > 0 for v in estimates.values())
+            work = self._exposures(self._scope(task, depth), depth)
+            if work:
+                # The calibrated inputs can overrepresent long searches.
+                # Preserve known pairing. With different empirical supports
+                # require the gain to survive even adverse dependence.
+                bounds = {}
+                for regime, measured in costs.items():
+                    if measured.keys() == work.keys():
+                        net = paired_posterior(work[key] * gain - build
+                                               for key, (gain, build) in measured.items())
+                        low = high = net.expected_gain_seconds
+                    else:
+                        low, high = expected_product_range(
+                            (gain for gain, _ in measured.values()), work.values())
+                        build_cost = sum(v[1] for v in measured.values()) / len(measured)
+                        low, high = low - build_cost, high - build_cost
+                    bounds[regime] = [low, high]
+                    adopt = adopt and low > 0
+                self.decision.update(terminal_cases=len(work), net_gain_range_seconds=bounds)
             self.decision.update(method="verified_window_projection",
                                  selected=self.alternative if adopt else self.baseline,
                                  estimates={k: asdict(v) for k, v in estimates.items()})
@@ -379,10 +449,10 @@ class GatherEvidence:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
-                db.execute("""CREATE TABLE IF NOT EXISTS windows
-                    (scope TEXT, problem TEXT, regime TEXT, net REAL, peak INTEGER)""")
-                db.execute("INSERT INTO windows VALUES (?, ?, ?, ?, ?)",
-                           (self._scope(task, depth), problem, regime, net, max(peaks)))
+                db.execute("""CREATE TABLE IF NOT EXISTS priced_windows
+                    (scope TEXT, problem TEXT, regime TEXT, net REAL, gain REAL, build REAL, peak INTEGER)""")
+                db.execute("INSERT INTO priced_windows VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (self._scope(task, depth), problem, regime, net, gain, build, max(peaks)))
             return True
         except (OSError, sqlite3.Error):
             return False

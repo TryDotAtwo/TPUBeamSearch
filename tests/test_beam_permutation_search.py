@@ -276,6 +276,18 @@ def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(t
     assert not second.select(0, 2) and not second.select(1, 1)
     assert not fresh(target="other").select(0, 1)
     assert not fresh(replace(base, device_memory_budget_bytes=123)).select(0, 1)
+    # Ordinary runs can invalidate a profitable but biased calibration.
+    # A full final output without another attempted layer gives no sample.
+    work = dict(status="depth_limit", history_mode="ram", first_full_depth=1, full_transitions=2)
+    assert not fresh().remember_work(0, [3], dict(work, first_full_depth=3, full_transitions=0))
+    assert not fresh().remember_work(0, [3], dict(work, status="error"))
+    assert fresh().remember_work(0, [1], work)
+    assert fresh().select(0, 1)
+    early = dict(work, status="stop", full_transitions=0)
+    assert fresh().remember_work(0, [2], early)
+    more = fresh()
+    assert not more.select(0, 1)
+    assert more.decision["net_gain_range_seconds"]["cold"] == [-1., -1.]
     stopped = dict(search, status="stop", verification=dict(layers=[dict(count=513)]))
     assert fresh().observe(0, [2], stopped, observed, devices)
     assert not fresh().select(0, 1)  # the early stop paid for a load but gained no full depth
@@ -1178,7 +1190,10 @@ def test_orbits_bound_growth_without_dropping_labelled_actions():
 
 
 def test_paired_cost_accounts_for_covariance_and_rules_out_expensive_pilots():
-    from tpu_beam_search.beam_decision import paired_posterior
+    from tpu_beam_search.beam_decision import expected_product_range, paired_posterior
+    # Uniform marginals of different sizes. With two reader gains (-1,3)
+    # and three workloads (0,1,5), the six equal masses yield -8/6 or 32/6.
+    assert expected_product_range([3, -1], [1, 0, 5]) == (-8 / 6, 32 / 6)
     # W is uniform on [0,1]. Gain = 3W - (1-W), mean 1 and variance 4/3.
     post = paired_posterior([3, -1])
     assert post.expected_gain_seconds == 1

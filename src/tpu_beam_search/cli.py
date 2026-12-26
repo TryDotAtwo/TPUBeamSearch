@@ -346,10 +346,12 @@ def _run(args, events):
             paths = [[names[int(i)] for i in s.path.moves] for s in solutions]
             if outcome.status == "already_at_goal":
                 paths = [[]]
+            first_full, transitions = outcome.published.history.full_input_work(args.beam)
             result["searches"].append(dict(
                 task=name, status=outcome.status, counts=list(map(int, outcome.published.counts)),
                 depth=int(outcome.published.depth), seconds=elapsed, layers=layers, paths=paths,
-                full_transition=outcome.published.history.has_full_transition(args.beam),
+                full_transition=transitions > 0, first_full_depth=first_full,
+                full_transitions=transitions,
                 replayed=len(paths), events=dict(events.counters - before)))
             result["devices"] = _devices(mesh)
             program_seconds += elapsed
@@ -370,6 +372,9 @@ def _run(args, events):
         index = choice["task_index"]
         result["gather_observation_saved"] = readers.observe(
             index, tasks[index][1], result["searches"][index], choice, result["devices"])
+    # The current request cannot train its own admission decision.
+    for index, ((_, start), search) in enumerate(zip(tasks, result["searches"], strict=True)):
+        readers.remember_work(index, start, search)
     result["capacity_observation_saved"] = capacity.observe(plan, result["searches"], result["devices"])
     result["delivery_observation_saved"] = not used_prior and evidence.observe(
         plan, tasks, result["searches"], program_seconds, result["devices"], program_events)
