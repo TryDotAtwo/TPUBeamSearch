@@ -205,6 +205,21 @@ def compute_inventory(zones):
             "IRONWOOD" in q["metric"]], flush=True)
 
 
+def family_limits():
+    """Report effective family dimensions, without treating a missing value as free quota."""
+    endpoint = (f"https://cloudquotas.googleapis.com/v1/projects/{NUMBER}/locations/global/"
+                "services/compute.googleapis.com/quotaInfos/TPUS-PER-TPU-FAMILY-per-project-region")
+    try:
+        info = get(endpoint)
+    except RuntimeError as exc:
+        print("TPU family limits unavailable", exc)
+        return
+    print("Quota dimensions", info.get("dimensions"), "fixed", info.get("isFixed"))
+    for item in info.get("dimensionsInfos", []):
+        print("Family quota", item.get("dimensions", {}),
+              item.get("details", {}).get("value"), item.get("applicableLocations", []))
+
+
 def compute_families():
     """Ask the whole project catalogue, independent of the zones we have used."""
     api = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/aggregated/machineTypes"
@@ -338,6 +353,8 @@ def check():
                 print("audit_root=true", file=stream)
         return
 
+    if request.get("mode") == "check" and request.get("family_limits"):
+        family_limits()
     if request.get("mode") == "check" and request.get("compute_families"):
         compute_families()
     if request.get("mode") == "check" and request.get("compute_zones"):

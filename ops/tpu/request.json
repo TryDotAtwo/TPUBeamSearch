@@ -1,9 +1,13 @@
 {
-  "mode": "inspect",
+  "mode": "check",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "tpu7x4"
-  ],
-  "run_id": 52017078826
+  "targets": [],
+  "family_limits": true,
+  "compute_zones": [
+    "europe-west2-a",
+    "us-east1-b",
+    "us-east5-a",
+    "us-south1-b"
+  ]
 }
