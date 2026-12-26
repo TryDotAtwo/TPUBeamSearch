@@ -3,10 +3,10 @@
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v6e1eu"
+    "v5p8east"
   ],
   "case": {
-    "beam": 1048576,
+    "beam": 8388609,
     "depth": 111,
     "row": 40,
     "scramble": 20,
@@ -16,9 +16,9 @@
     "budget_seconds": 41400,
     "verify_frontier": true,
     "estimate_capacity": true,
-    "cache_replay": true
+    "cache_replay": false
   },
-  "previous_commit": "b51226f4cf4bb14c348941a30aef8207046a794d",
+  "previous_commit": "19c13a49ba81faf9633fa9d02ce65e693011d430",
   "queue_minutes": 30,
   "provisioning": "spot"
 }
