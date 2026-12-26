@@ -1,20 +1,16 @@
 {
-  "mode": "search",
+  "mode": "check",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "v5e8"
-  ],
-  "case": {
-    "beam": 8388609,
-    "depth": 9,
-    "row": 40,
-    "scramble": 20,
-    "seed": 20261122,
-    "profile": true,
-    "verify_frontier": true,
-    "estimate_capacity": true
-  },
-  "previous_commit": "ce553a28f07d9058d6c89591c92288facf434785",
-  "queue_minutes": 30
+  "targets": [],
+  "zones": [
+    "us-east1-d",
+    "europe-west4-a",
+    "us-central1-b",
+    "us-central1-a",
+    "europe-west4-b",
+    "us-east5-b",
+    "southamerica-west1-a",
+    "us-central2-b"
+  ]
 }
