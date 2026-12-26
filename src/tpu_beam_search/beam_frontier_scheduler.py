@@ -57,7 +57,7 @@ class _ConsumerBlock(NamedTuple):
     owned_call: object | None = None
     tune_gather: object | None = None
     owned_without_jobs: object | None = None
-    activate_aligned: object | None = None
+    activate_alternative: object | None = None
 
 
 class ShardedFrontierCalls(NamedTuple):
@@ -239,7 +239,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                                 rings_per_consume=1, compact_immediate_solutions=False,
                                 implicit_window_ordinals=False, frontier_codec=None,
                                 decoded_state_width=160, ring_relative_payload=False,
-                                direct_word_features=False):
+                                direct_word_features=False, prefer_aligned_gather=False):
     """Build rank-local producer and collective consumer ``shard_map`` calls.
 
     ``frontier_counts`` is a replicated host-published vector. Each producer
@@ -307,7 +307,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
 
     produce_window = None
     tune_gather = None
-    activate_aligned = None
+    activate_alternative = None
     if score_one_slot is not None:
         relative_options = {'ring_relative_payload': True} if ring_relative_payload else {}
 
@@ -514,22 +514,22 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                 ))
 
             aligned_override = os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER')
-            gather_window = build_gather(aligned_override == '1')
+            aligned = prefer_aligned_gather if aligned_override is None else aligned_override == '1'
+            gather_window = build_gather(aligned)
 
             if word_features and aligned_override is None:
-                reference_gather = gather_window
-                aligned_gather = None
+                primary = 'aligned' if aligned else 'words'
+                readers = {primary: gather_window}
 
-                def aligned_reader():
-                    nonlocal aligned_gather
-                    if aligned_gather is None:
-                        aligned_gather = build_gather(True)
-                    return aligned_gather
+                def reader(name):
+                    if name not in readers:
+                        readers[name] = build_gather(name == 'aligned')
+                    return readers[name]
 
-                def activate_aligned():
+                def activate_alternative():
                     nonlocal gather_window
                     previous = gather_window
-                    gather_window = aligned_reader()
+                    gather_window = reader('words' if aligned else 'aligned')
 
                     def restore():
                         nonlocal gather_window
@@ -555,7 +555,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     began = perf_counter()
                     args = (frontier, jnp.asarray(counts, jnp.uint32),
                             jnp.asarray([0], jnp.uint32), jnp.uint32(width))
-                    choices = {'words': reference_gather, 'aligned': aligned_reader()}
+                    choices = {key: reader(key) for key in ('words', 'aligned')}
                     cases, build_seconds = {}, {}
                     for name, call in choices.items():
                         started = perf_counter()
@@ -579,11 +579,13 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     selected = 'aligned' if gain > 0 else 'words'
                     gather_window = choices[selected]
                     paid = perf_counter() - began
-                    return dict(selected=selected, timing=report,
+                    improvement = gain if not aligned else -gain
+                    return dict(selected=selected, baseline=primary, timing=report,
                                 checked_rows=ranks * width * parents_per_slot,
                                 build_seconds=build_seconds, tuning_seconds=paid,
                                 gain_per_window=asdict(posterior),
-                                gross_payback_windows=ceil(paid / gain) if gain > 0 else None)
+                                gross_payback_windows=(ceil(paid / improvement)
+                                                       if improvement > 0 else None))
 
             def assemble_window_local(inputs, score_slots, generators, central,
                                       zobrist, k1_table, suffix_words):
@@ -668,7 +670,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
             _, lean = _make_consumer_block(consumer, mesh, rings_per_consume, capture_jobs=False)
         consumer_block = _ConsumerBlock(
             rings_per_consume, producer, consumer, block_call, produce_window,
-            owned_block_call, tune_gather, lean, activate_aligned)
+            owned_block_call, tune_gather, lean, activate_alternative)
     return ShardedFrontierCalls(
         producer, consumer, ranks, capacity, parents_per_slot, slot_count,
         move_count, bucket_count, suffix_count,

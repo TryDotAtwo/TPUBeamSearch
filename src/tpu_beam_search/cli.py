@@ -72,11 +72,15 @@ def _tensorcore_info(mesh):
     from jax.experimental.pallas import tpu as pltpu
     try:
         info = pltpu.get_tpu_info()
-        return dict(cores_per_device=int(info.num_cores), per_tensorcore={
+        core = {
             key: int(getattr(info, key)) for key in (
                 "num_lanes", "num_sublanes", "mxu_column_size", "num_mxus",
                 "num_accumulators", "vmem_capacity_bytes", "smem_capacity_bytes",
-                "hbm_capacity_bytes", "mem_bw_bytes_per_second", "bf16_ops_per_second")})
+                "hbm_capacity_bytes", "mem_bw_bytes_per_second", "bf16_ops_per_second")}
+        # Some JAX target tables encode unavailable information as zero.
+        if not core["num_accumulators"]:
+            core["num_accumulators"] = None
+        return dict(cores_per_device=int(info.num_cores), per_tensorcore=core)
     except (AttributeError, ValueError, TypeError, RuntimeError):
         return None
 
@@ -235,7 +239,9 @@ def _run(args, events):
                             cache_dir=root, history_directory=args.history_dir, structure=structure)
 
     result["history_budget"] = asdict(history_budget())
-    readers = GatherEvidence(root, target, plan, args.max_steps)
+    result["frontier_reader"] = session.frontier_reader
+    result["reader_intermediate_bytes_per_rank"] = session.reader_intermediate_bytes_per_rank
+    readers = GatherEvidence(root, target, plan, args.max_steps, baseline=session.frontier_reader)
     used_prior = False
     if args.plan:
         result.update(status="prepared")

@@ -5,6 +5,43 @@ import jax.numpy as jnp
 from jax import lax
 
 
+def aligned_reader_bytes(plan, *, lanes, sublanes):
+    """Source arrays considered for the aligned reader on one rank.
+
+    Each 24-word row starts at a multiple of gcd(128, 24) = 8. Two
+    adjacent lines cover it. A tile of eight parents supplies a complete
+    vector register of source words. Budget both reads, their merge and
+    the broadcast offsets even when all four arrays coexist.
+    """
+    if ((sublanes, lanes) != (8, 128) or plan.parents_per_slot % sublanes
+            or plan.frontier_arena_count != 1 or plan.rings_per_consume <= 1
+            or plan.frontier_storage_bytes_per_row != 24 * 4):
+        return None
+    rows = plan.parents_per_slot * plan.rings_per_consume
+    intermediate = rows * lanes * 4 * 4
+    candidate = dict(plan.device_memory_phases).get('candidate_windows')
+    budget = plan.device_memory_budget_bytes
+    if candidate is None or budget is None or candidate + intermediate > budget:
+        return None
+    return intermediate
+
+
+def plan_word_reader(mesh, plan):
+    """Prefer two aligned vector reads to 24 indexed scalar reads.
+
+    The rank count, graph identity and device name do not select an
+    implementation. Unknown vector widths keep the ordinary word reader.
+    """
+    if any(device.platform != 'tpu' for device in mesh.devices.flat):
+        return None
+    from jax.experimental.pallas import tpu as pltpu
+    try:
+        hardware = pltpu.get_tpu_info()
+        return aligned_reader_bytes(plan, lanes=hardware.num_lanes, sublanes=hardware.num_sublanes)
+    except (AttributeError, ValueError, TypeError, RuntimeError):
+        return None
+
+
 def gather_paged_word_rows(arena, slots):
     """Return a 128-lane source and a modulo-128 word offset per physical slot."""
     if (arena.ndim != 3 or not arena.shape[0] or arena.shape[1:] != (24, 128)

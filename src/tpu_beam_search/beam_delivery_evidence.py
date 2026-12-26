@@ -199,13 +199,16 @@ class GatherEvidence:
     An explicit experiment is the only operation that buys a second reader.
     """
 
-    def __init__(self, directory, target, plan, horizon):
+    def __init__(self, directory, target, plan, horizon, *, baseline="words"):
         self.path = Path(directory).absolute() / "readers.sqlite"
         self.key = None
         self.plan = plan
-        self.decision = dict(method="configured", selected="words")
-        if target and plan.frontier_arena_count == 1 and plan.rings_per_consume > 1:
-            self.key = (target, horizon, plan.beam_width, plan.rank_count, plan.shard_count,
+        self.baseline = baseline
+        self.alternative = "words" if baseline == "aligned" else "aligned"
+        self.decision = dict(method="configured", selected=baseline)
+        if (target and baseline in ("aligned", "words") and plan.frontier_arena_count == 1
+                and plan.rings_per_consume > 1):
+            self.key = (target, baseline, horizon, plan.beam_width, plan.rank_count, plan.shard_count,
                         plan.bank_capacity, plan.parents_per_slot, plan.rings_per_consume,
                         plan.frontier_capacity, plan.final_chunk_width)
 
@@ -223,7 +226,7 @@ class GatherEvidence:
         if not self.key:
             return False
         budget = self.plan.device_memory_budget_bytes
-        self.decision = dict(method="no_match", selected="words", input_depth=depth)
+        self.decision = dict(method="no_match", selected=self.baseline, input_depth=depth)
         try:
             if not self.path.is_file():
                 return False
@@ -242,7 +245,7 @@ class GatherEvidence:
             estimates = {k: paired_posterior(v) for k, v in gains.items()}
             adopt = all(v.expected_gain_seconds > 0 for v in estimates.values())
             self.decision.update(method="verified_window_projection",
-                                 selected="aligned" if adopt else "words",
+                                 selected=self.alternative if adopt else self.baseline,
                                  estimates={k: asdict(v) for k, v in estimates.items()})
             return adopt
         except (OSError, ValueError, TypeError, sqlite3.Error):
@@ -263,8 +266,12 @@ class GatherEvidence:
             return False
         full = sum(a == b == plan.beam_width for a, b in zip(sizes[depth:], sizes[depth+1:]))
         windows = full * (plan.beam_width // rows)
-        build = choice["build_seconds"]["aligned"]
+        if choice.get("baseline", "words") != self.baseline:
+            return False
+        build = choice["build_seconds"][self.alternative]
         gain = choice["gain_per_window"]["expected_gain_seconds"]
+        if self.baseline == "aligned":
+            gain = -gain
         net = windows * gain - build
         peaks = [d["allocator"].get("peak_bytes_in_use") for d in devices]
         if (not isfinite(net) or build < 0 or len(peaks) != plan.rank_count

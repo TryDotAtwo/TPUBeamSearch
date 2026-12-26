@@ -398,6 +398,7 @@ def portable_result(receipt, destination):
     print("Verified search", TYPE, row["task"], row["paths"], "cold s", row["seconds"])
     print("Geometry", json.dumps(geometry), "peer wave", raw["peer_wave"])
     print("Graph", json.dumps(raw["graph"]))
+    print("Frontier reader", raw.get("frontier_reader"), raw.get("reader_intermediate_bytes_per_rank"))
     print("TensorCores", json.dumps(raw.get("tensorcores")), "work", json.dumps(raw.get("scorer_work")))
     if sample["task"] != f"scramble-{requested['scramble']}-seed-{requested['seed']}":
         raise ValueError("Unexpected saturation input")
@@ -418,7 +419,7 @@ def portable_result(receipt, destination):
         raise ValueError("No ready full untraced layer without a backend compilation or load")
     out = select(raw, "requested_beam max_steps versions checkpoint scorer geometry devices "
                       "graph peer_wave setup_seconds prepare_events seconds delivery_selection "
-                      "tensorcores scorer_work")
+                      "tensorcores scorer_work frontier_reader reader_intermediate_bytes_per_rank")
     out.update(status="passed", variant="search", run=NAME, source=SHA, accelerator=TYPE, chips=len(coords),
                zone=ZONE, warm_full_layer_sample_depths=[v["depth"] for v in steps],
                warm_full_layer_median_seconds=median(v["seconds"] for v in steps),
@@ -448,7 +449,7 @@ def portable_result(receipt, destination):
         print("Verified frontier", json.dumps(out["verification"]))
     if requested.get("tune_gather"):
         data = raw.get("gather_choice", {})
-        reader = select(data, "selected reason input_depth checked_rows tuning_seconds build_seconds "
+        reader = select(data, "selected baseline reason input_depth checked_rows tuning_seconds build_seconds "
                               "gain_per_window gross_payback_windows")
         timing = data.get("timing", {})
         if reader.get("selected") in ("words", "aligned"):

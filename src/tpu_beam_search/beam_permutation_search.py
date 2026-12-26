@@ -188,6 +188,8 @@ class PermutationSearchSession:
     _first_request: object = None
     structure: GraphStructure | None = None
     sparse_s2: bool = False
+    frontier_reader: str | None = None
+    reader_intermediate_bytes_per_rank: int = 0
 
     def tune_paged_gather(self, published):
         """Choose a reader for subsequent windows of this prepared session.
@@ -340,7 +342,7 @@ class PermutationSearchSession:
                                               input_depth=int(current.depth)))
                     else:
                         block = self._session.calls.frontier_calls.consumer_block
-                        activate = getattr(block, 'activate_aligned', None)
+                        activate = getattr(block, 'activate_alternative', None)
                         if activate is not None and _gather_prior(int(current.depth)):
                             restore = activate()
 
@@ -653,6 +655,9 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     weights = jax.device_put(weights, replicated)
     packed_move_plan = (None if host_move_plan is None else jax.device_put(host_move_plan, replicated))
 
+    reader = None
+    reader_bytes = None
+
     def score_logical_states(states, runtime_weights):
         return score_ring(states[:, :state_len], runtime_weights)
 
@@ -676,7 +681,16 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         # Only the validated arithmetic codec can provide all logical labels
         # directly. Raw low-level scorers keep their padded input ABI.
         direct_words = reuse_frontier and codec.arithmetic is not None
-        score_options = {'score_ring': score_logical_states, 'direct_word_features': direct_words}
+        if direct_words and rings_per_consume > 1 and parents_per_slot % 8 == 0:
+            from .beam_paged_word_gather import plan_word_reader
+            if os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES', '1') == '1':
+                reader_bytes = plan_word_reader(mesh, plan)
+                reader = 'aligned' if reader_bytes is not None else 'words'
+                override = os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER')
+                if override is not None:
+                    reader = 'aligned' if override == '1' else 'words'
+        score_options = {'score_ring': score_logical_states, 'direct_word_features': direct_words,
+                         'prefer_aligned_gather': reader == 'aligned'}
 
     shard_alignment = ranks * shard_count * 1024
     logical_shard = (beam_width + shard_alignment - 1) // shard_alignment * 1024
@@ -726,4 +740,5 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     first_request = (_observations.FirstRequest(prepare_started) if timing_target is not None
                      and max_steps else None)
     return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits, first,
-                                    timing_target, first_request, structure, sparse_s2)
+                                    timing_target, first_request, structure, sparse_s2, reader,
+                                    (reader_bytes or 0) if reader == 'aligned' else 0)

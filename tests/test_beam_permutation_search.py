@@ -248,6 +248,24 @@ def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(t
     assert fresh().observe(0, [2], stopped, observed, devices)
     assert not fresh().select(0, 1)  # the early stop paid for a load but gained no full depth
 
+    # A line-compatible TPU uses aligned reads during the ramp. Only the
+    # cost of switching away from that reader belongs in its next decision.
+    from tpu_beam_search.beam_paged_word_gather import aligned_reader_bytes
+    paid = GatherEvidence(tmp_path, "mesh", base, 3, baseline="aligned")
+    assert not paid.select(0, 1)
+    reversed_choice = dict(observed, selected="words", baseline="aligned",
+                           gain_per_window={"expected_gain_seconds": -1.},
+                           build_seconds={"words": 3., "aligned": 0.})
+    assert paid.observe(0, [1], search, reversed_choice, devices)
+    assert paid.select(0, 1) and paid.decision["selected"] == "words"
+    price = 256 * 4 * 128 * 4
+    cap = dict(base.device_memory_phases)["candidate_windows"] + price
+    allowed = replace(base, device_memory_budget_bytes=cap)
+    assert aligned_reader_bytes(allowed, lanes=128, sublanes=8) == price
+    assert aligned_reader_bytes(allowed, lanes=256, sublanes=8) is None
+    assert aligned_reader_bytes(replace(base, device_memory_budget_bytes=cap-1),
+                                lanes=128, sublanes=8) is None
+
 
 def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(monkeypatch):
     from dataclasses import replace
