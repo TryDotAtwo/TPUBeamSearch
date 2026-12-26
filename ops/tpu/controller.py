@@ -84,6 +84,42 @@ def fetch(name, *, launch=NAME, revision=SHA):
     return result
 
 
+def capacity_inventory(zones):
+    """Read advertised single-host types and regional quota without creating nodes."""
+    regions = set()
+    for zone in zones:
+        if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-[a-z]", zone):
+            raise ValueError("Expected a compute zone")
+        regions.add(zone.rsplit("-", 1)[0])
+        api = f"https://tpu.googleapis.com/v2/projects/{PROJECT}/locations/{zone}"
+        devices = get(api + "/acceleratorTypes?pageSize=1000")
+        names = sorted(a["type"] for a in devices.get("acceleratorTypes", [])
+                       if re.fullmatch(r"[a-z0-9]+-(?:1|4|8)", a["type"]))
+        versions = get(api + "/runtimeVersions?pageSize=1000")
+        images = [a["version"] for a in versions.get("runtimeVersions", [])
+                  if "alpha-tpu" in a["version"] or "ubuntu" in a["version"]]
+        print("Available types", zone, names, "images", images, flush=True)
+    url = (f"https://serviceusage.googleapis.com/v1beta1/projects/{NUMBER}/services/"
+           "tpu.googleapis.com/consumerQuotaMetrics?view=FULL&pageSize=200")
+    try:
+        page = ""
+        while True:
+            result = get(url + ("&pageToken=" + quote(page, safe="") if page else ""))
+            for metric in result.get("metrics", []):
+                for limit in metric.get("consumerQuotaLimits", []):
+                    if not any(x in metric.get("metric", "").lower() for x in ("v5", "v6", "flex", "preempt")):
+                        continue
+                    for bucket in limit.get("quotaBuckets", []):
+                        dims = bucket.get("dimensions", {})
+                        if dims.get("region") in regions or dims.get("zone") in zones or not dims:
+                            print("Quota", metric["metric"], dims, bucket.get("effectiveLimit"))
+            page = result.get("nextPageToken")
+            if not page:
+                break
+    except RuntimeError as exc:
+        print("Optional quota inventory unavailable", exc)
+
+
 def check():
     request = json.loads((BASE / "request.json").read_text())
     if request.get("mode") == "inspect":
@@ -119,6 +155,8 @@ def check():
                 print("audit_root=true", file=stream)
         return
 
+    if request.get("mode") == "check" and request.get("zones"):
+        capacity_inventory(request["zones"])
     # Objects.list is covered by storage.objectViewer. Bucket admin is unnecessary.
     get(OUTBOX + "?prefix=actions%2F&maxResults=1&fields=kind")
     get(TPU + "/nodes?pageSize=1&fields=nextPageToken")
