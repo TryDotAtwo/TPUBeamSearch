@@ -59,13 +59,22 @@ def _capture_threshold_prior(a,b,active,*,interpret):
             a,b,active)
 
 
-def _is_r8_pressure_plan(plan):
-    # The entry point supplies the live envelope (512 Cube555 parents x
-    # 30 moves), independently of the padded candidate transport pitch.
-    return (plan.rank_count == 8 and plan.shard_count == 16
-            and plan.bank_capacity == 131072 and plan.resident_reserve == 8192
-            and plan.candidate_capacity == 16384 and plan.max_live_candidates == 512 * 30
-            and plan.receive_capacity == 7 * 512 * 30)
+# _sort_s4_ordinals allocates 15 bits to the source ordinal and 3 bits
+# per rank. Larger payload fields are still checked by the sort itself
+# and use the full comparator. Both supported tile widths fit this span.
+_PRESSURE_SPAN = 1 << 15
+_PRESSURE_RANKS = 1 << 3
+
+
+def _bounded_pressure_plan(plan, clean_ready_threshold):
+    """Can a live prefix that fits the short sort itself request a refresh?"""
+    # A writable bank needs required_capacity free positions. At equality
+    # even a completely full short span still fits, so compiling both short
+    # branches cannot help the rank that requested pressure. A clean-ready
+    # sibling would also need ordinary service independent of the drain mode.
+    return (plan.bank_capacity is not None and plan.bank_capacity > _PRESSURE_SPAN
+            and plan.rank_count <= _PRESSURE_RANKS
+            and plan.free_after_reservation < _PRESSURE_SPAN < clean_ready_threshold)
 
 
 def _bounded_drain_fits(state, *, mode):
@@ -74,7 +83,8 @@ def _bounded_drain_fits(state, *, mode):
     clean, dirty = control[:, :2], control[:, 2:4]
     idle = jnp.all(control[:, 4:6] == 0) & jnp.all(control[:, 7] == 0)
     idle &= jnp.all(control[:, 6] <= 1)
-    in_range = jnp.all((clean <= 32768) & (dirty <= 32768) & (clean + dirty <= 32768))
+    in_range = jnp.all((clean <= _PRESSURE_SPAN) & (dirty <= _PRESSURE_SPAN)
+                       & (clean + dirty <= _PRESSURE_SPAN))
     jobs = dirty != 0
     if mode == 'clean':
         # The preceding exact A/B histogram has already checked the strict
@@ -154,15 +164,15 @@ def _drain_live_siblings(state, threshold, *, mode, bins, interpret,
                         lambda: merge_sorted_dirty(words, clean, threshold[0]), order)
                 hist = compact_score_histogram(records, sizes[:, 0], bins=bins)
                 kept = sizes[0, 0]
-            if width < 32768:
-                records = jnp.pad(records, ((0, 0), (0, 32768 - width)))
-                keys = jnp.pad(hist[:, :width], ((0, 0), (0, 32768 - width)))
+            if width < _PRESSURE_SPAN:
+                records = jnp.pad(records, ((0, 0), (0, _PRESSURE_SPAN - width)))
+                keys = jnp.pad(hist[:, :width], ((0, 0), (0, _PRESSURE_SPAN - width)))
                 hist = jnp.concatenate((keys, hist[:, width:]), axis=1)
             return records[None], hist[None], kept
 
         with jax.named_scope(f's4_request2_bounded_{mode}'):
-            rows, hist, kept = jax.lax.cond(total <= 16384,
-                lambda: prepare(16384), lambda: prepare(32768))
+            rows, hist, kept = jax.lax.cond(total <= _PRESSURE_SPAN // 2,
+                lambda: prepare(_PRESSURE_SPAN // 2), lambda: prepare(_PRESSURE_SPAN))
         descriptor = jnp.stack((shard.astype(jnp.uint32), slot.astype(jnp.uint32),
             version, total, jnp.uint32(1), jnp.uint32(0)))
         if certified_clean:
@@ -185,14 +195,15 @@ def _drain_live_siblings(state, threshold, *, mode, bins, interpret,
     return updated, jnp.zeros((1, 128), jnp.uint32)
 
 
-def _drain_r8_pressure(state, threshold, *, mode, bins, interpret,
+def _drain_bounded_pressure(state, threshold, *, mode, bins, interpret,
                        read_selected=False, certified_clean=False, **options):
     """Choose a local drain without changing any surrounding mesh votes."""
     def general():
         return _drain_pair_buffers(state, threshold, mode=mode, bins=bins,
                                    interpret=interpret, **options)
 
-    if state.a.shape != (16, 8, 131072):
+    if (state.a.shape[-1] <= _PRESSURE_SPAN
+            or options['clean_ready_threshold'] <= _PRESSURE_SPAN):
         return general()
     return jax.lax.cond(
         _bounded_drain_fits(state, mode=mode),
@@ -207,9 +218,9 @@ def _pressure_drains(bounded_pressure):
     if not bounded_pressure:
         return _drain_pair_buffers, _drain_pair_buffers
     if os.environ.get('TPUBS_EXPERIMENTAL_R8_DRAIN') == '1':
-        return (partial(_drain_r8_pressure, read_selected=True),
-                partial(_drain_r8_pressure, certified_clean=True))
-    return _drain_r8_pressure, _drain_r8_pressure
+        return (partial(_drain_bounded_pressure, read_selected=True),
+                partial(_drain_bounded_pressure, certified_clean=True))
+    return _drain_bounded_pressure, _drain_bounded_pressure
 
 
 def _drain_pair_buffers(state,threshold,*,bins,clean_ready_threshold,
@@ -474,13 +485,11 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
         required = required_capacity
     if not reserve_after_update and not force_request2:
         raise ValueError('reservation-free preflight requires an explicit request2 flush')
-    # Only the ordinary pressure refresh on the measured R8/P512 profile.
-    # The forced final flush, overridden credits, and all other shapes keep
-    # the general implementation. Jobs on this path are never clean-ready
-    # from occupancy alone, so eligibility depends only on the drain mode.
-    bounded_pressure = (_is_r8_pressure_plan(capacity_plan)
-                        and clean_ready_threshold > 32768 and dirty_trigger == 8192
-                        and period == 32 and required_capacity is None
+    # Pressure forces the selected dirty/clean jobs irrespective of the
+    # periodic counter and dirty trigger. Keep both mesh votes and the
+    # ordinary general path for overridden reserve and final flush.
+    bounded_pressure = (_bounded_pressure_plan(capacity_plan, clean_ready_threshold)
+                        and required_capacity is None
                         and not force_request2 and reserve_after_update
                         and not pin_write_buffer and not explicit_hbm_output
                         and canonical_bank_tail and compact_histograms)
