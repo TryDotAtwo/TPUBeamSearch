@@ -31,6 +31,7 @@ from benchmarks.beam_cube555_model_search_physical_gate import (
     compact_terminal_error_control_summary,
     load_competition_task,
     make_scrambled_task,
+    paired_history_sha256,
     sha256_file,
 )
 from benchmarks.layernorm_quality import load_puzzle
@@ -1378,6 +1379,14 @@ def run_scale(args, report, target, started):
                 "history_ready": True,
                 "backend_compile_seconds": list(compile_events),
             }
+            if args.paired_frontier_directory is not None and result.status == "published":
+                # The transfer wait and the ready-layer clock both ended above.
+                report["stage"] = "compare_paired_history"
+                sample["history_sha256"] = paired_history_sha256(current)
+                if (reference_layer is not None and "history_sha256" in reference_layer
+                        and sample["history_sha256"] != reference_layer["history_sha256"]):
+                    report["in_flight_layer"]["history_sha256"] = sample["history_sha256"]
+                    raise ValueError(f"ordered parent or route mismatch after depth {current.depth}")
             if paired_input is not None:
                 sample["paired_input"] = paired_input
                 if full:

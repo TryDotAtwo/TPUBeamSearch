@@ -1923,6 +1923,12 @@ def test_paired_frontier_history_replays_parent_from_original_rank():
 
     assert model_gate.audit_paired_frontier_links(published, rows, move[None]) == 4
     digests = model_gate.paired_publication_digests(published)
+    import hashlib
+    expected = hashlib.sha256(np.array([1, 2, 2], dtype="<u8").tobytes())
+    for parents, routes in [([1, 0], [65536, 0]), ([0, 0], [0, 65536])]:
+        expected.update(np.array(parents, dtype="<u8"))
+        expected.update(np.array(routes, dtype="<u4"))
+    assert digests["history_sha256"] == expected.hexdigest()
     assert model_gate.audit_paired_final_movement(published, birth_placement=False) == {
         "birth_to_target": [[1, 1], [1, 1]],
         "moved_children": 2, "minimum_required_moves": 0,

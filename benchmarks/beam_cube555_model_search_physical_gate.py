@@ -1242,18 +1242,26 @@ def summarize_paired_final_movement(birth_to_target, *, birth_placement):
             "minimum_required_moves": minimum}
 
 
+def paired_history_sha256(published):
+    """Compare the canonical parent64 and packed route in destination order."""
+    shape = np.asarray((published.depth, *published.counts), dtype="<u8").tobytes()
+    digest = hashlib.sha256(shape)
+    for rank, count in enumerate(published.counts):
+        parents, routes = published.history.read_many(
+            rank, published.depth - 1, np.arange(count, dtype=np.intp))
+        digest.update(np.ascontiguousarray(parents, dtype="<u8"))
+        digest.update(np.ascontiguousarray(routes, dtype="<u4"))
+    return digest.hexdigest()
+
+
 def paired_publication_digests(published):
     """Compare complete ordered state and history bytes outside the timed calls."""
     shape = np.asarray((published.depth, *published.counts), dtype="<u8").tobytes()
     frontier_digest = hashlib.sha256(shape)
-    history_digest = hashlib.sha256(shape)
     for rank, count in enumerate(published.counts):
         frontier_digest.update(np.ascontiguousarray(published.frontiers[rank][:count]))
-        parents, routes = published.history._layers[rank][published.depth - 1]
-        history_digest.update(np.asarray(parents, dtype="<u8"))
-        history_digest.update(np.asarray(routes, dtype="<u4"))
     return {"frontier_sha256": frontier_digest.hexdigest(),
-            "history_sha256": history_digest.hexdigest()}
+            "history_sha256": paired_history_sha256(published)}
 
 
 def compare_k1m_depth_reports(tpu, kaggle):
