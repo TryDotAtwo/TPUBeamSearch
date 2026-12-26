@@ -177,7 +177,9 @@ def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(mon
     assert select(6) == control.geometry
     assert select(10) == trial.geometry
     assert actual[-1] == (256, 2, 2, 256)
-    assert select(10, touch_bfs_radius=2) == control.geometry
+    # Radius changes the table and S2 memory bill. Compare with the same
+    # task without measurements from the direct-goal program.
+    assert select(10, touch_bfs_radius=2) == prepare(10, touch_bfs_radius=2).geometry
     assert prepare(10, (a, b)).geometry == control.geometry  # early stop is unresolved
     assert select(10, replace(b, layer_seconds=(2., 5.))) == control.geometry
     # Paired gains of 2 and -0.25 per layer cover the 5 s setup after

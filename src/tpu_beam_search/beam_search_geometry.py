@@ -14,6 +14,7 @@ from .beam_frontier_ring import MAX_RINGS_PER_CONSUME, validate_rings_per_consum
 from .beam_history import (
     compact_final_history_allowed, compact_final_history_parent_capacity, compact_paged_history_enabled,
 )
+from .beam_s4_commit import s4_sort_widths
 from .beam_s4_ready import clean_ready_threshold
 from .beam_stream3_capacity import (
     MAX_BANK_CAPACITY, MAX_CANDIDATE_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
@@ -206,7 +207,10 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     dirty = max(1, min(trigger, ready - _ceil_div(resident, 2)))
     per_shard = _ceil_div(live_rows * moves, shards)
     jobs = _ceil_div(per_shard, dirty)
-    width = next_power_of_two(min(bank, resident + min(per_shard, dirty)))
+    live_prefix = min(bank, resident + min(per_shard, dirty))
+    # Charge the actual static branch used by switch_s4_sort_width.
+    # Not every intervening power of two has a compiled network.
+    width = next(size for size in s4_sort_widths(bank) if size >= live_prefix)
     # A staged ordered merge has one pass per binary distance. This is a
     # proxy, not a model of the compiler's sort implementation or seconds.
     merge = jobs * shards * width * (width.bit_length() - 1)

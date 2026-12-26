@@ -723,14 +723,16 @@ def _rank11_stream3_order(words, keys, key_planes):
     sentinel = jnp.uint32(0xffffffff)
     high, route, score, lane = keys[3], keys[4], keys[5], keys[6]
     live = lane != sentinel
-    # BF16 Q clipped to [0,300] and scaled by 1024 produces integers
-    # representable in BF16. Keep 0..255 verbatim; 256 has code 0x4380.
-    # Fixed integer keys need not share this property (e.g. 256 vs 257).
+    # BF16 represents every integer below 256. Its positive codes from
+    # BF16(256) = 0x4380 upwards are monotone. An 11-bit rank ends at
+    # (0x4380 - 256) + 2047 = 0x4a7f, below 2**24, so the f32 conversion
+    # of *any accepted integer* is exact. Reject 257 and all other gaps.
     bits = jax.lax.bitcast_convert_type(score.astype(jnp.float32), jnp.uint32)
-    fits = (score <= 307200) & ((bits & 0xffff) == 0) & (lane < 15360)
-    rank = jnp.where(score < 256, score, (bits >> 16) - jnp.uint32(0x4280))
+    rank = jnp.where(score < 256, score, (bits >> 16) - jnp.uint32(0x4380 - 256))
     hi = (route << 25) | (high >> 7)
     lo = jnp.where(live, (high << 25) | (rank << 14) | lane, sentinel)
+    fits = (((bits & 0xffff) == 0) & (rank < (1 << 11)) & (route < (1 << 7))
+            & (lane < (1 << 14)) & (lo != sentinel))
     hi, lo = jax.lax.sort((hi, lo), num_keys=2, is_stable=False)
 
     # A live hi can be all ones. Only lo reserves that code for padding.
@@ -783,10 +785,12 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
     peers = (rank + jnp.arange(1, world_size, dtype=jnp.uint32)) % jnp.uint32(world_size)
     peer_buckets = peers + (peers < rank).astype(jnp.uint32)
     widths = _stream3_sort_widths(capacity)
-    # These implicit profiles can sort original lane IDs and explicit
-    # peer gaps instead of scattering once for admission and again for ICI.
-    native_pack = (implicit and not interpret and (capacity, world_size, shard_count) in (
-        (16384, 4, 64), (8192, 8, 16), (16384, 8, 16)))
+    # The gap sort needs a unique u32 below the padding sentinel per
+    # (owner, lane-or-gap). The response carries the original ordinal
+    # and owner in another u32. Neither bound depends on a puzzle profile.
+    native_pack = (implicit and not interpret and world_size > 1
+                   and world_size * (capacity + 128) <= 0xffffffff
+                   and (world_size << ordinal_bits) <= 0xffffffff)
 
     def add_route(keys):
         owner = hash128_owner(keys[:4], world_size)
@@ -892,8 +896,7 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
     if ordinal_key_bounds is None:
         return generic()
     bins, pitch = ordinal_key_bounds
-    if (native_pack and (capacity, world_size, shard_count, bins, pitch)
-            == (16384, 8, 16, 307201, 15360)
+    if (native_pack and buckets <= 1 << 7 and 0 < pitch <= capacity <= 1 << 14
             and os.environ.get('TPUBS_EXPERIMENTAL_S3_RANK11') == '1'):
         return generic(rank11=True)
     if not (0 < bins and 0 < pitch <= capacity and bins * pitch <= 0xffffffff):

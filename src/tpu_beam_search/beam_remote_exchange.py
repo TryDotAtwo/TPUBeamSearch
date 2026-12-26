@@ -31,6 +31,23 @@ def _chunk_prefix_tiles(tiles, width):
     return (tiles & jnp.uint32(0xffffffff ^ (2 * width - 1))).astype(jnp.int32)
 
 
+def packed_peer_wave(mesh):
+    """Nominate a peer wave from the populated physical coordinate axes.
+
+    On a rectangular mesh each varying axis offers at most two directions.
+    This is a concurrency bound for the first plan, not a bandwidth claim.
+    Without a coordinate map, use the serial transport. A peer count does
+    not identify the topology. Keep explicit measurements overridable.
+    """
+    points = [tuple(getattr(device, 'coords', ()) or ())
+              for device in mesh.devices.flat] if hasattr(mesh, 'devices') else []
+    if (not points or not points[0] or len(set(points)) != mesh.size
+            or any(len(point) != len(points[0]) for point in points)):
+        return 1
+    axes = sum(len(set(values)) > 1 for values in zip(*points))
+    return max(1, min(mesh.size - 1, 2 * axes))
+
+
 def make_variable_exchange_call(mesh, *, capacity=128, direct_snapshots=False, packed_source=False,
                                 clear_snapshot_tail=True, peer_batch_size=None, interpret=False):
     """Exchange counts and one snapshot per peer-offset epoch.
@@ -41,8 +58,8 @@ def make_variable_exchange_call(mesh, *, capacity=128, direct_snapshots=False, p
     segment at a 128-aligned column from lane one of the local count control
     and stores each incoming snapshot in source-rank order.
     The packed path can post several peers' DMA sends before draining them.
-    By default the four-rank path batches all peers; other mesh sizes use
-    one peer at a time. An explicit size can leave a short final wave.
+    The initial wave uses the mesh coordinates when available.
+    An explicit size can leave a short final wave.
     With ``clear_snapshot_tail=False``, only the received rounded prefix of
     each direct snapshot is defined.
     """
@@ -54,7 +71,7 @@ def make_variable_exchange_call(mesh, *, capacity=128, direct_snapshots=False, p
     if packed_source and not direct_snapshots:
         raise ValueError('packed source requires direct snapshots')
     epochs = ranks - 1
-    peer_batch = epochs if packed_source and ranks == 4 else 1
+    peer_batch = packed_peer_wave(mesh) if packed_source else 1
     if peer_batch_size is not None:
         if not packed_source or type(peer_batch_size) is not int or not 1 <= peer_batch_size <= epochs:
             raise ValueError('peer_batch_size requires packed exchange and must fit the peer count')
@@ -63,7 +80,7 @@ def make_variable_exchange_call(mesh, *, capacity=128, direct_snapshots=False, p
     # Ready/ack signals from different waves can arrive out of order. DMA
     # slots are reused only after all waits, and the next sender cannot issue
     # into them until the receiver signals ready for that exact peer offset.
-    per_peer_handshake = peer_batch_size is not None and peer_batch < epochs
+    per_peer_handshake = (peer_batch_size is not None or peer_batch > 1) and peer_batch < epochs
     handshake_slots = epochs if per_peer_handshake else slots
     waves = (epochs + peer_batch - 1) // peer_batch
     capacity_tiles = capacity // 128

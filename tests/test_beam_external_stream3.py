@@ -228,7 +228,11 @@ def test_directory_ordinal_key_matches_payload_order_and_falls_back(monkeypatch)
 
 
 def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypatch):
-    capacity, pitch, bins = 16384, 15360, 307201
+    # Fill all 14 lane bits. The largest exact BF16 code that still
+    # fits the 11-bit rank can collide with the *low* padding sentinel.
+    top_score = int(np.uint32(0x4a7f0000).view(np.float32))
+    capacity = pitch = 1 << 14
+    bins = top_score + 1
     maximum = 0xffffffff
     # Both route to owner 7, shard 15. For rank 2 this makes the packed
     # high comparison word all ones, even for a live record.
@@ -300,6 +304,9 @@ def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypa
         np.testing.assert_array_equal(wire[4, wire[3] == maximum], [5])
         np.testing.assert_array_equal(wire[4, wire[3] == 8], [98])
 
+    words[6, pitch - 1] = top_score
+    check(words, fallback=True)  # hi, rank and lane all end in ones
+    words[6, pitch - 1] = 307200
     mask[0, 3] = 1
     wire = check(words, fallback=True)
     np.testing.assert_array_equal(wire[4, wire[3] == maximum], [5, 3])
@@ -377,6 +384,7 @@ def test_directory_verified_hash_prefix_matches_exact_wire(word, value, collisio
     pytest.param(8, 16384, 64, None, id='8'),
     pytest.param(8, 8192, 16, 7680, id='implicit-256'),
     pytest.param(8, 16384, 16, 13440, id='implicit-448'),
+    pytest.param(3, 4096, 7, 3072, id='implicit-prime-routing'),
 ])
 def test_directory_wire_fills_aligned_span_of_narrow_sort(world, capacity, shards, pitch):
     span, rank = capacity // 8, 2
