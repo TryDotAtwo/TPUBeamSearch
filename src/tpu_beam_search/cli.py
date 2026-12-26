@@ -124,6 +124,8 @@ def _parser():
     common.add_argument("--final-chunk", type=int,
                         help="pin the final delivery width for a controlled comparison")
     common.add_argument("--timings", action="store_true", help="time each depth through history readiness")
+    common.add_argument("--tune-paged-gather", action="store_true",
+                        help="time and verify two readers on the first full input before its layer")
     common.add_argument("--verify-frontier", action="store_true",
                         help="audit all backpointers and replay every accepted final row")
     common.add_argument("--trace-depth", type=int, help="trace this one attempted depth of the last task")
@@ -192,7 +194,7 @@ def _run(args, events):
         options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
         result.update(scorer="hamming_q", distinct_hamming_targets=len(weights[0]))
     target = None
-    if args.trace_depth is None and args.history_dir is None:
+    if args.trace_depth is None and args.history_dir is None and not args.tune_paged_gather:
         target = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                   result.get("checkpoint"), timed=args.timings,
                                   storage=("ram", len(tasks)))
@@ -254,7 +256,18 @@ def _run(args, events):
             # Only emit scalar progress. Do not retain a JAX buffer.
             print(json.dumps(dict(task=name, layer=row)), file=sys.stderr, flush=True)
             layers.append(row)
-            if target == len(layers) + 1 and row["status"] == "published":
+            pending_reader = (args.tune_paged_gather and "gather_choice" not in result
+                              and sum(row["counts"]) == args.beam)
+            if target == len(layers) + 1 and row["status"] == "published" and not pending_reader:
+                start_trace()
+
+        def note_reader(data):
+            nonlocal last
+            # The request includes calibration. The next ready-layer interval
+            # excludes calibration and all compilation events it generated.
+            result["gather_choice"] = dict(data, task=name, events=dict(events.counters - last))
+            last = events.counters.copy()
+            if target == len(layers) + 1:
                 start_trace()
 
         budget = history_budget()
@@ -267,12 +280,15 @@ def _run(args, events):
         else:
             directory = nullcontext(args.history_dir)
         with directory as storage:
-            if target == 1:
+            if target == 1 and not (args.tune_paged_gather and "gather_choice" not in result
+                                    and args.beam == 1):
                 start_trace()
             began = perf_counter()
             try:
                 outcome, solutions = session.search(
-                    start, history_directory=storage, on_depth=observe if args.timings else None)
+                    start, history_directory=storage, on_depth=observe if args.timings else None,
+                    on_gather_choice=(note_reader if args.tune_paged_gather
+                                      and "gather_choice" not in result else None))
             finally:
                 if tracing:
                     jax.profiler.stop_trace()
@@ -316,6 +332,8 @@ def main():
         if args.plan or not 1 <= args.trace_depth <= args.max_steps:
             parser.error("--trace-depth must be within the search horizon")
         args.timings = True
+    if args.tune_paged_gather and (args.plan or getattr(args, "check_inputs", False)):
+        parser.error("--tune-paged-gather requires an actual search")
     if args.verify_frontier and (args.plan or getattr(args, "check_inputs", False)):
         parser.error("--verify-frontier requires an actual search")
     if args.task == "cube555":

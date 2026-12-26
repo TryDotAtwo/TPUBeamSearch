@@ -22,6 +22,7 @@ _S3_WIRE_ORDINALS = re.compile(r'(?:^|/)s3_wire_ordinals(?:/|$)')
 _S4_NATIVE_SCOPE = re.compile(
     r'(?:^|/)(s4_single_native_16k|s4_single_native_32k|s4_dirty_native_16k|s4_native_merge_2|s4_native_merge_4|s4_fresh_batch)(?:/|$)')
 _OP_PHASES = {
+    'orbit_word_decode': ('beam_cube555_word_features',),
     's4_merge': ('beam_s4_coranked_merge_tiles_sentinel', 'beam_s4_coranked_merge_batch'),
     's4_writeback': ('beam_s4_shard_writeback', 'beam_s4_records_hist_release'),
     's3_ici_exchange': ('beam_stream3_variable_count_exchange',),
@@ -130,7 +131,8 @@ def _op_metadata(data, metadata, stat_names):
         else:
             scope = 'unattributed'
         return display, 'bitonic', (scope, planes, width)
-    for scope in ("request2_r8_union_scores", "request2_r8_union_histogram",
+    for scope in ("orbit_aligned_read", "orbit_scalar_read",
+                  "request2_r8_union_scores", "request2_r8_union_histogram",
                   "request2_exact_score_cdf"):
         if scope in call.split('/'):
             return display, scope, None

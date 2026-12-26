@@ -845,7 +845,7 @@ def run_sharded_search(current, calls, pool, round_state,
                        zobrist, *, max_depth, beam, force, neutral,
                        parents_per_slot, slot_count, k1_table=None,
                        suffix_words=None, solution_collection=None, stop_on_depth_hit=False,
-                       on_depth=None):
+                       on_depth=None, before_depth=None):
     """Repeat complete depth transitions until stop, exhaustion, error, or cap.
 
     The caller supplies a compiled scorer in ``calls``, model weights, and the
@@ -865,6 +865,8 @@ def run_sharded_search(current, calls, pool, round_state,
     # Explicit session.run_depth(capture_jobs=True) still provides them.
     capture_jobs = False
     for _ in range(max_depth):
+        if before_depth is not None:
+            before_depth(current)
         if on_depth is not None:
             before = tuple(map(int, current.counts))
             started = perf_counter()
@@ -985,7 +987,7 @@ class ShardedSearchSession:
             RankHistoryStore(world_size=mesh.size) if history is None else history)
 
     def _run_depths(self, current, state, max_depth, *, solution_collection=None,
-                    stop_on_depth_hit=False, on_depth=None):
+                    stop_on_depth_hit=False, on_depth=None, before_depth=None):
         return run_sharded_search(
             current, self.calls, self.pool, state, self.final_state_template,
             self.weights, self.generators, self.central, self.zobrist,
@@ -993,10 +995,10 @@ class ShardedSearchSession:
             neutral=self.neutral, parents_per_slot=self.parents_per_slot,
             slot_count=self.slot_count, k1_table=self.k1_table,
             suffix_words=self.suffix_words, solution_collection=solution_collection,
-            stop_on_depth_hit=stop_on_depth_hit, on_depth=on_depth)
+            stop_on_depth_hit=stop_on_depth_hit, on_depth=on_depth, before_depth=before_depth)
 
     def _search_from_root(self, start, *, at_goal, history_directory=None, solution_collection=None,
-                          stop_on_depth_hit=False, on_depth=None):
+                          stop_on_depth_hit=False, on_depth=None, before_depth=None):
         from .beam_history import RankHistoryStore
 
         _, max_depth = self._step_budget
@@ -1012,7 +1014,7 @@ class ShardedSearchSession:
         # retain a full third frontier after the first publication.
         return self._run_depths(lambda: self._initial_depth(start, history=history), state, max_depth,
                                 solution_collection=solution_collection, stop_on_depth_hit=stop_on_depth_hit,
-                                on_depth=on_depth)
+                                on_depth=on_depth, before_depth=before_depth)
 
     def search(self, frontiers, frontier_counts, *, max_depth=None, history_directory=None):
         """Run a new search from rank-local frontier buffers.

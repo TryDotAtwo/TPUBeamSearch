@@ -18,6 +18,7 @@ TARGETS = {
     "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite", 4),
     "v5e8": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
     "v6e4asia": ("asia-northeast1-b", "v6e-4", "v2-alpha-tpuv6e", 4),
+    "v6e8asia": ("asia-northeast1-b", "v6e-8", "v2-alpha-tpuv6e", 8),
     # v5p is sold as TensorCores. The single-host 2x2x1 slice has
     # eight TensorCores and four chips. This is a provisioning contract.
     "v5p8east": ("us-east5-a", "v5p-8", "v2-alpha-tpuv5", 4),

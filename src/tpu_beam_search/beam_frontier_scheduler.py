@@ -37,11 +37,13 @@ def _gather_cube555_features(frontier, live_count, indices, arithmetic, *,
     if aligned and frontier.arena.shape[1:] == (24, 128):
         from .beam_paged_word_gather import gather_paged_word_rows
 
-        slots = jnp.take(frontier.locator, logical.reshape(-1), mode='clip')
-        sources, bases = gather_paged_word_rows(frontier.arena, slots)
+        with jax.named_scope('orbit_aligned_read'):
+            slots = jnp.take(frontier.locator, logical.reshape(-1), mode='clip')
+            sources, bases = gather_paged_word_rows(frontier.arena, slots)
         labels = _cube555_word_features(sources, arithmetic, bases=bases, interpret=interpret)
     else:
-        words = _gather_words(frontier, logical)
+        with jax.named_scope('orbit_scalar_read'):
+            words = _gather_words(frontier, logical)
         labels = _cube555_word_features(words.reshape((-1, 24)), arithmetic, interpret=interpret)
     return FrontierRingInputs(jnp.where(live.reshape((-1, 1)), labels, jnp.uint8(0)), *controls)
 

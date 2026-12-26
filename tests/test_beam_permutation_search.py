@@ -912,11 +912,15 @@ def test_paged_permutation_uses_real_action_ids_and_recovers_short_roots(tmp_pat
         return jnp.zeros((rows.shape[0], len(gen)), dtype=jnp.uint32)
 
     session = prepare_permutation_search(
-        gen, goal, scorer, (), mesh=mesh, beam_width=8, max_steps=3,
+        gen, goal, scorer, (), mesh=mesh, beam_width=5, max_steps=3,
         parents_per_slot=8, score_scale=1, score_max_q=1, sparse_s2=True,
         reuse_frontier=True, interpret=True)
-    result, solutions = session.search(start, history_directory=tmp_path)
+    choices = []
+    result, solutions = session.search(start, history_directory=tmp_path, on_gather_choice=choices.append)
     assert result.status == 'stop' and result.published.depth == 2
+    # Even though the beam filled, it cannot provide one complete window.
+    choice, = choices
+    assert choice['input_depth'] == 2 and choice['selected'] == 'configured'
     assert solutions and tuple(solutions[0].path.moves) == (31, 31, 31)
     assert solutions[0].replay.reached_goal
     accepted = result.published

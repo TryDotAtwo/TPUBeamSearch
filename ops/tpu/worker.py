@@ -81,6 +81,8 @@ def run(sha, bucket, launch):
                     "--timings", "--output", str(output)]
             if spec.get("verify_frontier"):
                 args.append("--verify-frontier")
+            if spec.get("tune_gather"):
+                args.append("--tune-paged-gather")
             env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
                        JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none")
             env.pop("PYTHONPATH", None)

@@ -446,6 +446,16 @@ def portable_result(receipt, destination):
         out["verification"]["layers"] = [
             select(layer, "depth count moved history_sha256") for layer in verified["layers"]]
         print("Verified frontier", json.dumps(out["verification"]))
+    if requested.get("tune_gather"):
+        data = raw.get("gather_choice", {})
+        reader = select(data, "selected reason input_depth checked_rows tuning_seconds build_seconds "
+                              "gain_per_window gross_payback_windows")
+        timing = data.get("timing", {})
+        if reader.get("selected") in ("words", "aligned"):
+            reader["order"] = timing["execution_order"]
+            reader["samples_ms"] = {k: timing["cases"][k]["samples_ms"] for k in ("words", "aligned")}
+        print("Gather", json.dumps(reader))
+        out["gather_choice"] = reader
     profile = receipt.get("profile", {})
     out["profile"] = select(profile, "status xplane_bytes ranks llo reason timeline_error")
     if profile:

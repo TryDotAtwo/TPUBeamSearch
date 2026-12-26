@@ -279,7 +279,8 @@ class PermutationSearchSession:
         return dict(final_rows=int(sum(published.counts)), logical_bytes_per_row=int(root.size),
                     checked_links=sum(item["count"] for item in checks), layers=checks)
 
-    def search(self, start, *, history_directory=None, on_depth=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
+    def search(self, start, *, history_directory=None, on_depth=None,
+               on_gather_choice=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
         """Return the ordinary search result and byte-verified logical paths.
 
         ``history_directory`` optionally retains accepted history in unique
@@ -288,7 +289,9 @@ class PermutationSearchSession:
         storage choice and does not change compiled search shapes.
         A callback in ``on_depth`` requests synchronized per-depth timings,
         including the pending history copy. Such runs are not training
-        observations for untouched searches.
+        observations for untouched searches. An explicit on_gather_choice callback
+        requests one paired reader calibration before the first saturated input.
+        Its build and verification are outside the layer timer and inside search.
         """
         if on_depth is not None and not callable(on_depth):
             raise TypeError("on_depth must be callable")
@@ -320,8 +323,21 @@ class PermutationSearchSession:
                 move_count=self._generators.shape[0], replay=replay)
         clock = self._first_request.take() if self._first_request is not None else None
         extra = {} if on_depth is None else {'on_depth': on_depth}
-        if on_depth is not None:
+        if on_depth is not None or on_gather_choice is not None:
             clock = None
+        if on_gather_choice is not None:
+            if not callable(on_gather_choice):
+                raise TypeError('on_gather_choice must be callable')
+            pending = True
+
+            def before_depth(current):
+                nonlocal pending
+                if pending and sum(current.counts) == self.geometry.beam_width:
+                    pending = False
+                    on_gather_choice(dict(self.tune_paged_gather(current),
+                                          input_depth=int(current.depth)))
+
+            extra['before_depth'] = before_depth
         result = self._session._search_from_root(
             start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
             solution_collection=collection, stop_on_depth_hit=self._first and self.geometry.rank_count > 1,
