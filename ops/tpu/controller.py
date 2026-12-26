@@ -214,8 +214,44 @@ def creation_status(operation):
           error.get("code", 0), "signals", reasons, flush=True)
 
 
+def billing_visibility():
+    """Read billing attachment and export metadata only. Never print identifiers."""
+    billing = f"https://cloudbilling.googleapis.com/v1/projects/{PROJECT}/billingInfo"
+    try:
+        info = get(billing)
+        print("Billing linked", bool(info.get("billingAccountName") and info.get("billingEnabled")))
+    except RuntimeError as exc:
+        print("Billing visibility unavailable", exc)
+    # Dataset/table listings incur no query cost. Count only standard billing
+    # exports visible inside this project. No rows, accounts or names in logs.
+    base = f"https://bigquery.googleapis.com/bigquery/v2/projects/{PROJECT}/datasets"
+
+    def pages(url, field):
+        token = ""
+        while True:
+            page = get(url + ("?pageToken=" + quote(token, safe="") if token else ""))
+            yield from page.get(field, ())
+            token = page.get("nextPageToken")
+            if not token:
+                break
+
+    try:
+        count = 0
+        for dataset in pages(base, "datasets"):
+            ref = dataset["datasetReference"]
+            if ref["projectId"] == PROJECT:
+                url = base + "/" + quote(ref["datasetId"], safe="") + "/tables"
+                count += sum(1 for t in pages(url, "tables") if t["tableReference"]["tableId"]
+                             .startswith(("gcp_billing_export_v1_", "gcp_billing_export_resource_v1_")))
+        print("Visible billing export tables", count)
+    except RuntimeError as exc:
+        print("Billing export metadata unavailable", exc)
+
+
 def check():
     request = json.loads((BASE / "request.json").read_text())
+    if request.get("mode") == "check" and request.get("billing_visibility") is True:
+        billing_visibility()
     if request.get("mode") == "stop":
         # Explicit withdrawal only. Resource names can only refer to first
         # attempts of this workflow in this project and selected TPU zone.
