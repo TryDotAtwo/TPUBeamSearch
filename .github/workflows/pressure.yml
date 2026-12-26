@@ -1,0 +1,29 @@
+name: Exact pressure histogram
+on:
+  push:
+    paths:
+      - '.github/workflows/pressure.yml'
+      - 'src/tpu_beam_search/beam_ab_union.py'
+      - 'src/tpu_beam_search/beam_histogram_snapshot.py'
+      - 'tests/test_beam_histogram_snapshot.py'
+permissions:
+  contents: read
+jobs:
+  pressure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      JAX_PLATFORMS: cpu
+      XLA_FLAGS: --xla_force_host_platform_device_count=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[test]' 'jax[cpu]==0.10.2'
+      - run: >-
+          python -m pytest -q -rs
+          tests/test_beam_histogram_snapshot.py::test_rank_union_stages_only_complete_prefixes_and_rejects_unsorted
+          tests/test_beam_histogram_snapshot.py::test_exact_pressure_histogram_counts_duplicate_across_merge_tiles_once

@@ -6,7 +6,7 @@ from jax import lax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from .beam_ab_union import bounded_bank_union
+from .beam_ab_union import bounded_bank_union, short_union_span
 from .beam_s4_histogram import score_histogram_width
 from .beam_stream3_capacity import (
     MAX_BANK_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
@@ -210,6 +210,22 @@ def compact_periodic_threshold(a, b, active, beam, prior, *, bins, axis_name=Non
     return _periodic_threshold_result(candidate, candidate < jnp.uint32(bins), prior)
 
 
+def _rank_union_span(shards, capacity, width):
+    """Bound score indices by one A/B shard and the removed histogram passes."""
+    # Each of the (shards - 1) intermediate histograms has width u32 entries.
+    # Keep at most one shard pair's worth of additional indices live. As in
+    # bounded_bank_union, merge widths must be powers of two >= one TPU tile.
+    limit = min(short_union_span(capacity), 2 * 8 * capacity // shards,
+                (shards - 1) * width // shards)
+    return 0 if limit < 128 else 1 << (limit.bit_length() - 1)
+
+
+def _scatter_union_scores(indices, width):
+    dest = indices.reshape(-1)
+    histogram = jnp.zeros((width,), jnp.uint32)
+    return histogram.at[dest].add((dest < width).astype(jnp.uint32), mode='drop')
+
+
 def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False,
                                      strict_sorted=False):
     """Exact score histogram of the Hash128 union of clean A/B prefixes.
@@ -284,13 +300,11 @@ def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False,
         result, _ = lax.scan(one_shard, initial, (a, b, controls))
         return result
 
-    if (strict_sorted and (shards, capacity, bins) == (16, 131072, 307201)
-            and os.environ.get('TPUBS_EXPERIMENTAL_R8_UNION') == '1'
-            and jax.sharding.get_abstract_mesh().shape.get('core') == 8):
+    span = _rank_union_span(shards, capacity, width)
+    if strict_sorted and span and os.environ.get('TPUBS_EXPERIMENTAL_R8_UNION') == '1':
         # Only the local histogram changes. Shards still certify and merge
         # their own Hash128 runs, then contribute their winning scores to
         # one rank-wide scatter. Each staging row holds indices, not bins.
-        span = 32768
         counts = controls[:, :2, 0]
         fits = jnp.all(counts <= span) & jnp.all(counts[:, 0] + counts[:, 1] <= span)
         omitted = jnp.int32(width)
@@ -321,10 +335,7 @@ def pallas_exact_bank_union_histogram(a,b,controls,*,bins,interpret=False,
             with jax.named_scope('request2_r8_union_scores'):
                 failed, indices = lax.scan(collect, jnp.bool_(False), (a, b, controls))
             with jax.named_scope('request2_r8_union_histogram'):
-                dest = indices.reshape(-1)
-                histogram = jnp.zeros((width,), jnp.uint32)
-                return histogram.at[dest].add((dest < width).astype(jnp.uint32),
-                                              mode='drop'), failed
+                return _scatter_union_scores(indices, width), failed
 
         local, fatal = lax.cond(fits, rank_histogram, per_shard)
     else:

@@ -405,3 +405,46 @@ def test_conservative_histogram_full_width_jaxpr_has_no_empty_vector_slices():
     expected = np.zeros((2,width),np.uint32)
     expected[0,[2,128,4095,8192,16383]] = [5,1,3,1,3]
     np.testing.assert_array_equal(actual,expected)
+
+
+def test_rank_union_stages_only_complete_prefixes_and_rejects_unsorted(monkeypatch):
+    from tpu_beam_search import beam_histogram_snapshot as h
+
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_UNION', '1')
+    seen = []
+    scatter = h._scatter_union_scores
+
+    def observe(indices, width):
+        jax.debug.callback(lambda n: seen.append(int(n)), indices.size)
+        return scatter(indices, width)
+
+    monkeypatch.setattr(h, '_scatter_union_scores', observe)
+    a = np.zeros((2, 8, 256), np.uint32)
+    b = np.zeros_like(a)
+    a[0, 0, :128] = np.arange(128)
+    a[0, 6, :128] = 257
+    b[0, 0, :129] = np.arange(127, 256)
+    b[0, 6, :129] = 512
+    b[0, 6, 0] = 1
+    a[1, 0, :2], a[1, 6, :2] = [256, 257], [257, 513]
+    c = np.zeros((2, 8, 128), np.uint32)
+    c[:, 0, 0] = [128, 2]
+    run = jax.jit(lambda x, y, z: h.pallas_exact_bank_union_histogram(
+        x, y, z, bins=513, strict_sorted=True, interpret=True))
+    # Hash 127 straddles a tile. With 257 raw inputs the distinct count is
+    # still 256, but the short merge must already have fallen back.
+    for n, expected in ((128, [512]), (129, [])):
+        seen.clear()
+        c[0, 1, 0] = n
+        hist, err = run(a, b, c)
+        want = np.zeros((2, 640), np.uint32)
+        want[0, [1, 257, 512]] = [1, 128, n - 1]
+        np.testing.assert_array_equal(hist, want)
+        assert not np.asarray(err).any()
+        jax.effects_barrier()
+        assert seen == expected
+
+    c[0, 1, 0] = 128
+    a[1, 0, :2] = [257, 256]
+    hist, err = run(a, b, c)
+    assert int(err[0, 0]) == 1 and not np.asarray(hist).any()

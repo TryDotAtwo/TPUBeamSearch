@@ -7,6 +7,11 @@ from .beam_external_sort import pallas_external_stream4_dedup
 from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, sort_s4_batch, sorted_union_score_mask
 
 
+def short_union_span(capacity):
+    """Largest ordinary short merge before full-bank and paired-bank passes."""
+    return min(capacity, 32768)
+
+
 def bounded_bank_union(a, b, amount_a, amount_b, cutoff, finish, *,
                        scores_only=False, interpret=False, assume_sorted=False,
                        on_unsorted=None, native_pair_32k=False):
@@ -23,7 +28,7 @@ def bounded_bank_union(a, b, amount_a, amount_b, cutoff, finish, *,
     if assume_sorted and on_unsorted is None:
         raise ValueError('sorted-only union requires an invalid-order result')
     capacity = a.shape[1]
-    span_base = min(capacity, 32768)
+    span_base = short_union_span(capacity)
     widths = tuple(dict.fromkeys((max(128, span_base // 32),
                                  max(128, span_base // 4), span_base,
                                  capacity, 2 * capacity)))
