@@ -5,6 +5,10 @@ on:
       - '.github/workflows/paged-search.yml'
       - 'src/tpu_beam_search/beam_*paged*.py'
       - 'src/tpu_beam_search/beam_history.py'
+      - 'src/tpu_beam_search/beam_frontier_scheduler.py'
+      - 'src/tpu_beam_search/beam_permutation_search.py'
+      - 'tests/test_beam_frontier_scheduler.py'
+      - 'benchmarks/beam_cube555_scale_physical_gate.py'
       - 'src/tpu_beam_search/beam_search_geometry.py'
       - 'tests/test_beam_*paged*.py'
       - 'tests/test_beam_permutation_search.py'
@@ -33,3 +37,8 @@ jobs:
           tests/test_beam_final_paged_arena.py::test_paged_delivery_validates_full_intervals_then_replays_only_balance
           tests/test_beam_checked_history_export.py::test_eight_rank_compact_history_preserves_owner_source_and_max_parent
           tests/test_beam_paged_publication.py::test_paged_recovery_restores_cross_rank_moves_after_arena_deletion
+          tests/test_beam_frontier_scheduler.py::test_cube555_word_features_match_paged_window_and_s2_tail
+          tests/test_beam_final_paged_arena.py::test_retirement_blocks_preserve_cross_block_parents_and_unwritten_pages
+          tests/test_beam_final_paged_arena.py::test_direct_balance_and_retirement_have_independent_layout_bounds
+          tests/test_beam_final_paged_arena.py::test_direct_balance_keeps_peer_order_across_chunks_and_suppresses_invalid_live
+          tests/test_beam_cube555_model_search_physical_gate.py::test_scale_timing_preserves_cold_prefix_and_extrapolates_only_missing_depths

@@ -189,7 +189,7 @@ def test_retirement_blocks_preserve_cross_block_parents_and_unwritten_pages():
     slots = jnp.arange(capacity, dtype=jnp.int32)
     old = old._replace(arena=old.arena[order], page_ids=jnp.argsort(order),
                        locator=jnp.argsort(order)[slots // 128] * 128 + slots % 128)
-    # Page 5 supplies children on both sides of a 256-row block boundary.
+    # Page 5 supplies children on both sides of a block boundary.
     n = 837
     parents = np.full(capacity, -1, np.int32)
     parents[:n] = np.repeat(np.arange(8) * 128 + 127, [0, 5, 85, 110, 0, 382, 126, 129])
@@ -201,7 +201,9 @@ def test_retirement_blocks_preserve_cross_block_parents_and_unwritten_pages():
                                             absolute_slots=absolute)
 
     baseline = materialize_paged_locals(old, prepare(targets, False), moves, packed_move_plan=plan)
-    run = jax.jit(lambda src, schedule: _materialize_slot_blocks(src, schedule, plan, block_rows=256))
+    # Three pages per block leave a final two-page tail. Its first
+    # parent is on the other side of an earlier block boundary.
+    run = jax.jit(lambda src, schedule: _materialize_slot_blocks(src, schedule, plan, block_rows=384))
     current = prepare(targets, True)
     assert not bool(current.error)
     result = run(old, current)
@@ -273,14 +275,21 @@ def test_paged_history_word_uses_safe_geometry_by_default(monkeypatch):
     assert not compact_paged_history_enabled(9, 30, 131072)
 
 
-def test_direct_balance_only_on_eight_rank_packed_profile():
-    from tpu_beam_search.beam_final_paged_delivery import _use_direct_response
+def test_direct_balance_and_retirement_have_independent_layout_bounds():
+    from types import SimpleNamespace
+    from tpu_beam_search.beam_final_paged_delivery import _retirement_block_rows, _use_direct_response
 
-    plan = object()
-    assert _use_direct_response(8, 131072, 4096, True, plan)
-    assert not _use_direct_response(4, 131072, 4096, True, plan)
-    assert not _use_direct_response(8, 262144, 4096, True, plan)
-    assert not _use_direct_response(8, 131072, 2048, True, plan)
+    plan = SimpleNamespace(operations=jax.ShapeDtypeStruct((30, 128, 2), jnp.uint32))
+    rows = 125056  # 977 pages, not divisible by 4096
+    arena = jax.ShapeDtypeStruct((rows // 128, 24, 128), jnp.uint32)
+    assert _retirement_block_rows(arena, rows, 30, plan, 4096) == 4096
+    big = 1 << 27
+    large = jax.ShapeDtypeStruct((big // 128, 24, 128), jnp.uint32)
+    assert not _retirement_block_rows(large, big, 30, plan, 4096)
+    assert _use_direct_response(8, rows, 4096, True, plan)
+    assert _use_direct_response(4, big, 2048, True, plan)
+    assert not _use_direct_response(8, rows, 384, True, plan)
+    assert not _use_direct_response(8, rows, 32768, True, plan)
     assert not _use_direct_response(8, 131072, 4096, False, plan)
     assert not _use_direct_response(8, 131072, 4096, True, None)
 
@@ -366,6 +375,14 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
     sharding = NamedSharding(mesh, P('core'))
     capacity = 256
     _, raw, generators, codec = _fixture(2 * capacity)
+    if compact:
+        # Use real within-orbit permutations that fit the register move plan.
+        moves = np.tile(np.arange(160, dtype=np.int32), (30, 1))
+        bases = codec.orbit_base_by_position
+        for index, row in enumerate(moves):
+            a, b = np.flatnonzero(bases == bases[index])[:2]
+            row[a], row[b] = b, a
+        generators = jnp.asarray(moves)
     raw = raw.reshape(2, capacity, 160)
     old_counts = np.array([130, 127], np.uint32)
     local_arenas = [create_paged_frontier(capacity, packed=pack_cube555_frontier(rank, codec))
@@ -408,10 +425,15 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
     assert int(prepared[5][1, 0, 0]) == 130
     move_plan = (jax.device_put(prepare_cube555_packed_move_plan(generators), NamedSharding(mesh, P()))
                  if packed_moves else None)
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_RETIRE', '1' if compact else '0')
     stage, apply = make_paged_final_delivery(mesh, capacity=capacity,
         final_chunk_width=256 if packed_moves else 128,
         move_count=30, include_balance_intervals=True, interpret=interpret, packed_move_plan=move_plan)
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_RETIRE', '0')
     stage_plan = stage(frontier, prepared, targets, old_counts)
+    if compact:
+        # The static descriptor ABI survives a switch change after construction.
+        assert int(stage_plan.schedule.lane_moves[0].max()) >= capacity * 29
     np.testing.assert_array_equal(stage_plan.error, [False, False])
     np.testing.assert_array_equal(stage_plan.local_count, [130, 127])
     np.testing.assert_array_equal(stage_plan.outgoing, [3, 0])

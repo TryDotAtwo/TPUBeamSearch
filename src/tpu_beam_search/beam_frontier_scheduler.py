@@ -1,5 +1,6 @@
 """Host scheduling for rank-sharded, donor-style candidate rings."""
 from contextvars import ContextVar
+from functools import partial
 import os
 from typing import NamedTuple
 
@@ -21,7 +22,7 @@ _consumer_window_observer = ContextVar('consumer_window_observer', default=None)
 
 
 def _gather_cube555_features(frontier, live_count, indices, arithmetic, *,
-                             parents_per_slot, ring_relative_payload, interpret):
+                             parents_per_slot, ring_relative_payload, interpret, aligned=False):
     """Gather one rank's single-slot window in the exact prefix's input shape."""
     from .beam_final_paged_arena import _gather_words
     from .beam_frontier_ring import _ring_controls
@@ -33,8 +34,7 @@ def _gather_cube555_features(frontier, live_count, indices, arithmetic, *,
     rows = starts[:, None] + jnp.arange(parents_per_slot, dtype=jnp.int32)
     live = (~failed[:, None]) & (rows < live_count[0].astype(jnp.int32))
     logical = jnp.where(live, rows, 0)
-    if (parents_per_slot == 512 and frontier.arena.shape[1:] == (24, 128)
-            and os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER') == '1'):
+    if aligned and frontier.arena.shape[1:] == (24, 128):
         from .beam_paged_word_gather import gather_paged_word_rows
 
         slots = jnp.take(frontier.locator, logical.reshape(-1), mode='clip')
@@ -53,6 +53,7 @@ class _ConsumerBlock(NamedTuple):
     call: object
     produce_window: object | None
     owned_call: object | None = None
+    tune_gather: object | None = None
 
 
 class ShardedFrontierCalls(NamedTuple):
@@ -296,6 +297,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
         lambda _: P(), suffix_words_example)
 
     produce_window = None
+    tune_gather = None
     if score_one_slot is not None:
         relative_options = {'ring_relative_payload': True} if ring_relative_payload else {}
 
@@ -472,7 +474,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                 pad_to_multiple(window_slots * parents_per_slot, 128)
                 < window_slots * pad_to_multiple(parents_per_slot, 128))
 
-            def gather_window_local(frontier, frontier_counts, first, count):
+            def gather_window_local(frontier, frontier_counts, first, count, *, aligned):
                 live = rank_local_count(frontier_counts)
                 if frontier_codec is None:
                     inputs = gather_frontier_window(
@@ -484,7 +486,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     if word_features:
                         inputs = _gather_cube555_features(
                             jax.tree.map(lambda x: x[0], frontier), live, first[0] + offsets,
-                            frontier_codec.arithmetic, parents_per_slot=parents_per_slot,
+                            frontier_codec.arithmetic, parents_per_slot=parents_per_slot, aligned=aligned,
                             ring_relative_payload=ring_relative_payload,
                             interpret=(isinstance(mesh, jax.sharding.Mesh)
                                        and mesh.devices.flat[0].platform == 'cpu'))
@@ -493,11 +495,52 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     inputs = gather_paged(frontier, live, first[0] + offsets)
                 return jax.tree.map(lambda value: value[None, ...], inputs)
 
-            gather_window = jax.jit(jax.shard_map(
-                gather_window_local, mesh=mesh,
-                in_specs=(frontier_specs, P(), P(), P()),
-                out_specs=window_specs, check_vma=False,
-            ))
+            def build_gather(aligned):
+                return jax.jit(jax.shard_map(
+                    partial(gather_window_local, aligned=aligned), mesh=mesh,
+                    in_specs=(frontier_specs, P(), P(), P()),
+                    out_specs=window_specs, check_vma=False,
+                ))
+
+            aligned_override = os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER')
+            gather_window = build_gather(aligned_override == '1')
+
+            if word_features and aligned_override is None:
+                reference_gather = gather_window
+
+                def tune_gather(frontier, counts, measure):
+                    """Calibrate one live window outside the ring loop, without donation."""
+                    nonlocal gather_window
+                    validate_frontier(frontier)
+                    if frontier.arena.shape[2:] != (24, 128):
+                        return dict(selected='configured', reason='unsupported_page_layout')
+                    if (len(counts) != ranks or any(
+                            type(n) is not int or not 0 <= n <= frontier.locator.shape[1]
+                            for n in counts)):
+                        raise ValueError('invalid published rank counts for gather calibration')
+                    if min(counts) < width * parents_per_slot:
+                        return dict(selected='configured', reason='no_complete_window')
+                    args = (frontier, jnp.asarray(counts, jnp.uint32),
+                            jnp.asarray([0], jnp.uint32), jnp.uint32(width))
+                    choices = {'words': reference_gather, 'aligned': build_gather(True)}
+                    cases = {name: (call.lower(*args).compile(), args) for name, call in choices.items()}
+                    # Compare the complete logical labels and S2 controls on device.
+                    # The host sees one boolean. No scorer, candidate pool or A/B work.
+                    def equal(x, y):
+                        matches = jax.tree.map(lambda a, b: jnp.all(a == b), x, y)
+                        return jnp.all(jnp.stack(jax.tree.leaves(matches)))
+
+                    if not bool(jax.device_get(jax.jit(equal)(
+                            cases['words'][0](*args), cases['aligned'][0](*args)))):
+                        raise ValueError('aligned gather changed labels or ring controls')
+                    report = measure(cases, warmups=1, repeats=2)
+                    times = report['cases']
+                    # Pay for both dispatch orders. Keep the reference if the
+                    # intervals overlap, including a tie or a first-call outlier.
+                    selected = ('aligned' if times['aligned']['max_ms'] < times['words']['min_ms']
+                                else 'words')
+                    gather_window = choices[selected]
+                    return dict(selected=selected, timing=report, checked_rows=ranks * width * parents_per_slot)
 
             def assemble_window_local(inputs, score_slots, generators, central,
                                       zobrist, k1_table, suffix_words):
@@ -576,7 +619,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
     if rings_per_consume > 1:
         block_call, owned_block_call = _make_consumer_block(consumer, mesh, rings_per_consume)
         consumer_block = _ConsumerBlock(
-            rings_per_consume, producer, consumer, block_call, produce_window, owned_block_call)
+            rings_per_consume, producer, consumer, block_call, produce_window, owned_block_call, tune_gather)
     return ShardedFrontierCalls(
         producer, consumer, ranks, capacity, parents_per_slot, slot_count,
         move_count, bucket_count, suffix_count,

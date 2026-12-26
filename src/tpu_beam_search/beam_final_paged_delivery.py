@@ -57,9 +57,20 @@ def _history_words(requests, rank):
 
 
 def _use_direct_response(ranks, capacity, chunk, include_balance_intervals, move_plan):
-    """Only the measured eight-rank packed96 delivery uses direct peer slots."""
-    return (ranks == 8 and PACKED_BYTES == 96 and capacity == 131072 and chunk == 4096
+    """Match the packed response wire and variable-tile exchange contracts."""
+    return (1 < ranks <= 128 and PACKED_BYTES == 96 and capacity > 0
+            and 128 <= chunk <= 16384 and not (chunk & (chunk - 1))
             and include_balance_intervals and move_plan is not None)
+
+
+def _retirement_block_rows(arena, capacity, move_count, move_plan, chunk):
+    """Choose a bounded batch of full 128-row pages, independent of peer routing."""
+    if (move_plan is None or arena.shape[1:] != (24, 128)
+            or move_count != move_plan.operations.shape[0] or move_plan.operations.shape[1] > 128
+            or capacity != arena.shape[0] * 128 or capacity * move_count > 1 << 31
+            or chunk < 128 or chunk % 128):
+        return 0
+    return min(capacity, chunk)
 
 
 def _response_slots(outgoing, remote, bad, ranks):
@@ -106,11 +117,15 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     """
     ranks = mesh.size
     compact = compact_paged_history_enabled(ranks, move_count, capacity)
-    # Bind both sides of the descriptor ABI before tracing either executable.
-    slot_blocks = (os.environ.get('TPUBS_EXPERIMENTAL_R8_RETIRE') == '1'
-                   and _use_direct_response(ranks, capacity, final_chunk_width,
-                                            include_balance_intervals, packed_move_plan)
-                   and move_count == 30 and packed_move_plan.operations.shape[1] <= 128)
+    # Freeze the switch at session creation. Both executables derive the
+    # descriptor format from the very same storage and static move table.
+    retire = os.environ.get('TPUBS_EXPERIMENTAL_R8_RETIRE') == '1'
+
+    def block_rows(frontier):
+        if not retire:
+            return 0
+        return _retirement_block_rows(frontier.arena, capacity, move_count, packed_move_plan,
+                                      final_chunk_width)
     ranked = P('core')
     frontier_specs = PagedFrontier(ranked, ranked, ranked)
     prepared_specs = (IndexedFinalPayload(ranked, ranked), ranked, None, ranked, ranked)
@@ -193,7 +208,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         moves = records[2] & jnp.uint32(255)
         parents, targets = records[:2]
         plan = prepare_paged_local_schedule(frontier, old_counts[rank], parents, moves, targets,
-            count, quota, move_count=move_count, absolute_slots=slot_blocks)
+            count, quota, move_count=move_count, absolute_slots=bool(block_rows(frontier)))
         indices = jnp.where(jnp.arange(capacity) < count, targets, jnp.uint32(capacity))
         history = (jnp.zeros((1, capacity), jnp.uint32) if compact
                    else jnp.full((3, capacity), _UNWRITTEN, jnp.uint32))
@@ -245,8 +260,9 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
 
         def write_local(value, enabled):
             schedule = plan.schedule._replace(error=plan.schedule.error | ~enabled)
-            if slot_blocks:
-                return _materialize_slot_blocks(value, schedule, move_plan)
+            rows = block_rows(value)
+            if rows:
+                return _materialize_slot_blocks(value, schedule, move_plan, block_rows=rows)
             return materialize_paged_locals(value, schedule, generators, packed_move_plan=move_plan)
 
         # Bound staging independently of K. A second span is scratch for
@@ -258,7 +274,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         defer = (deficit & (quota - plan.local_count <= span)) if span else None
         if direct:
             # Only the state and target need to survive local page retirement.
-            pending = jnp.zeros((25, 2 * span), jnp.uint32)
+            pending = jnp.zeros((25, 2 * span), jnp.uint32) if span else None
         else:
             pending = jnp.zeros((2 * span, 128), jnp.uint8) if span else None
         early = (deficit & ~defer) if span else deficit

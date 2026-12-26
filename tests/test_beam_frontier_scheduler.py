@@ -73,7 +73,9 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
                                      for x in (parents, scores, counts, bases, payload)])
             return ring._replace(batch=ring.batch._replace(words=words[None]))
 
-    def produce(enabled, *, disable=False, parents=448):
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_GATHER', raising=False)
+
+    def produce(enabled, *, disable=False, parents=448, tune=False):
         monkeypatch.delenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', raising=False)
         if disable:
             monkeypatch.setenv('TPUBS_EXPERIMENTAL_WORD_FEATURES', '0')
@@ -86,12 +88,21 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
             Capture(), mesh, state_specs=None, score_ring=score, parents_per_slot=parents,
             slot_count=1, move_count=30, weights_example=(), rings_per_consume=2,
             frontier_codec=codec, ring_relative_payload=True, direct_word_features=enabled)
+        if tune:
+            from benchmarks.diagnostic_timing import paired_interleaved_measure
+
+            calibrate = calls.consumer_block.tune_gather
+            assert calibrate(frontier, (1,), paired_interleaved_measure)['reason'] == 'no_complete_window'
+            choice = calibrate(frontier, (1024,), paired_interleaved_measure)
+            assert choice['checked_rows'] == 2 * parents
+            assert choice['timing']['execution_order'] == [['words', 'aligned'], ['aligned', 'words']]
+            assert choice['selected'] in {'words', 'aligned'}
         return calls.consumer_block.produce_window(
             frontier, jnp.uint32([553]), jnp.uint32([0]), jnp.uint32(2),
             (), jnp.int32(0), jnp.uint8(0), jnp.uint32(0), None, None)
 
     reference = produce(False)
-    for result in (produce(True), produce(True, disable=True)):
+    for result in (produce(True, tune=True), produce(True, disable=True)):
         for actual, expected in zip(jax.tree.leaves(result), jax.tree.leaves(reference), strict=True):
             np.testing.assert_array_equal(actual, expected)
 

@@ -739,6 +739,8 @@ def report_timing(report, full_layers, projection_depth):
         missing = depth - len(measured)
         available = not missing or warm_seconds is not None
         measured_seconds = sum(sample["seconds"] for sample in measured)
+        tuning = report.get("gather_tuning")
+        tuning_seconds = (tuning["seconds"] if tuning and depth >= tuning["before_depth"] else 0)
         history_bytes = ((sum(sample["published_count"] for sample in measured) + missing * beam)
                          * retention_bytes) if available else None
         return {
@@ -750,7 +752,7 @@ def report_timing(report, full_layers, projection_depth):
             "measured_ordinary_depths": len(measured),
             "measured_ordinary_seconds": measured_seconds,
             "extrapolated_full_layers": missing,
-            "wall_seconds": (report["setup_seconds"] + measured_seconds
+            "wall_seconds": (report["setup_seconds"] + tuning_seconds + measured_seconds
                              + missing * (warm_seconds or 0)) if available else None,
             "history_storage_scope": storage_scope,
             "retained_history_bytes_per_state": retention_bytes,
@@ -1263,6 +1265,23 @@ def run_scale(args, report, target, started):
                 break
             previous = current
             input_count = sum(previous.counts)
+            if (args.tune_paged_gather and input_count == args.beam
+                    and "gather_tuning" not in report):
+                from benchmarks.diagnostic_timing import paired_interleaved_measure
+
+                report["stage"] = "gather_tuning"
+                save_report(report, target)
+                block = session.calls.frontier_calls.consumer_block
+                tune = getattr(block, "tune_gather", None)
+                compile_events.clear()
+                before = perf_counter()
+                choice = (tune(current.storage, current.counts, paired_interleaved_measure)
+                          if tune else dict(selected="configured", reason="fixed_or_ineligible"))
+                report["gather_tuning"] = dict(choice, seconds=perf_counter() - before,
+                    before_depth=current.depth + 1, backend_compile_seconds=list(compile_events))
+                if perf_counter() - started >= args.deadline_seconds:
+                    status = "deadline_exceeded"
+                    break
             report["stage"] = "full_layer" if input_count == args.beam else "grow_frontier"
             report["in_flight_layer"] = {
                 "attempted_depth": previous.depth + 1,
@@ -1531,6 +1550,8 @@ def main(argv=None):
     parser.add_argument("--hbm-budget-bytes", type=positive_int)
     parser.add_argument("--reuse-frontier", action="store_true",
                         help="store the accepted frontier in one 96-byte paged arena")
+    parser.add_argument("--tune-paged-gather", action="store_true",
+                        help="compare exact reads on the first full input and reuse the winning JIT")
     parser.add_argument("--packed-frontier-moves", action="store_true",
                         help="apply moves directly to packed words during paged finalization")
     parser.add_argument("--profile-paged-phases", action="store_true",
@@ -1560,6 +1581,8 @@ def main(argv=None):
         parser.error("--scramble-seed must be nonnegative")
     if args.s3_peer_batch_size is not None and args.s3_peer_batch_size >= args.chips:
         parser.error("--s3-peer-batch-size must be smaller than --chips")
+    if args.tune_paged_gather and (not args.reuse_frontier or args.verify_paged_rollback):
+        parser.error("--tune-paged-gather requires an ordinary --reuse-frontier search")
     if args.packed_frontier_moves and not args.reuse_frontier:
         parser.error("--packed-frontier-moves requires --reuse-frontier")
     if args.profile_paged_phases and not args.reuse_frontier:

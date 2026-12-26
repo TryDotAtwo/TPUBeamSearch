@@ -354,10 +354,9 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         score_options = {'score_ring_by_ring': score_logical_children}
     else:
         # The public parent-Q adapter already slices away the storage tail.
-        # Keep other profiles and raw low-level scorers on their existing ABI.
-        direct_words = (reuse_frontier and state_len == 150 and move_count == 30
-                        and (ranks, beam_width, parents_per_slot, rings_per_consume)
-                        == (8, 1 << 20, 512, 16))
+        # Only the validated arithmetic codec can provide all logical labels
+        # directly. Raw low-level scorers keep their padded input ABI.
+        direct_words = reuse_frontier and codec.arithmetic is not None
         score_options = {'score_ring': score_logical_states, 'direct_word_features': direct_words}
 
     shard_alignment = ranks * shard_count * 1024

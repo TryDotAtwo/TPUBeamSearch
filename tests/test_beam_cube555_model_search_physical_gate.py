@@ -711,6 +711,16 @@ def test_scale_timing_preserves_cold_prefix_and_extrapolates_only_missing_depths
     assert report["projection"]["extrapolated_full_layers"] == 0
     assert report["projection"]["retained_host_history_payload_bytes"] == 336
 
+    # Tuning occurs before the full attempt. Include it once in wall time,
+    # never in synchronized layer samples or a shorter projected prefix.
+    report["gather_tuning"] = {"before_depth": 3, "seconds": 17}
+    report_timing(report, full_layers, 8)
+    assert report["projection"]["wall_seconds"] == 179
+    assert report["warm_full_layer_median_seconds"] == 5
+    report_timing(report, full_layers, 2)
+    assert report["projection"]["wall_seconds"] == 37
+    report.pop("gather_tuning")
+
     # Cold full coverage is still measured, but cannot predict a missing layer.
     report["layers"] = layers[:3]
     report_timing(report, [layers[2]], 3)

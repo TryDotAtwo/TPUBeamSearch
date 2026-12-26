@@ -302,7 +302,7 @@ def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows
     pages, page_size = _shape(frontier)
     capacity = pages * page_size
     if (page_size != 128 or block_rows < page_size or block_rows % page_size
-            or capacity % block_rows or schedule.lane_moves.size != capacity
+            or block_rows > capacity or schedule.lane_moves.size != capacity
             or packed_move_plan.operations.shape[1] > 128):
         raise ValueError('invalid Cube555 slot block or move table')
     live = jnp.where(schedule.error, 0, schedule.count)
@@ -311,7 +311,14 @@ def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows
 
     def materialize(block, arena):
         start = block * block_rows
-        descriptors = lax.dynamic_slice_in_dim(schedule.lane_moves, start, block_rows)
+        if capacity % block_rows:
+            # A dynamic_slice would shift the final block back and replay
+            # earlier parents. Never read a retired page through padded lanes.
+            position = start + lanes
+            descriptors = jnp.take(schedule.lane_moves, position, mode='clip')
+            descriptors = jnp.where(position < live, descriptors, descriptors[0])
+        else:
+            descriptors = lax.dynamic_slice_in_dim(schedule.lane_moves, start, block_rows)
         parents = gather_paged_words(arena, descriptors % capacity)
         children = lax.platform_dependent(
             parents, descriptors // capacity, packed_move_plan,
