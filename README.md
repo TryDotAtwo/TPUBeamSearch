@@ -15,11 +15,12 @@ modes have been exercised on CPU, TPU or matched CUDA and TPU inputs.
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
 | Trained short searches | Two T4 and two TPU ranks each solved all 12 inputs on the [fixed quality panel](benchmarks/beam_cube555_trained_quality_panel.py). All 24 paths replayed, 12 lengths matched and 8 move sequences matched. Three inputs are original rows and nine use fixed prefixes. |
-| Participant speed comparison | On eight v5e chips at K=1,048,576, the [source-line reader](docs/REMOTE_WORKFLOW.md#one-source-line-reader-for-local-and-surplus-children) took 437.78 ms per full layer (median of three). The archived participant took 858.41 ms on the same inputs with different selection and history rules. This gives 1.96×. The 2× target is 429.20 ms. The older 2.30× result used four chips and wide160. |
+| Participant speed comparison | On eight v5e at K=1,048,576 the [exact pressure change](docs/REMOTE_WORKFLOW.md#exact-threshold-from-staged-winners) reduced the ready median from 438.897 to **420.529 ms** on depths 6–8. This is **2.041×** relative to the archived participant median of 858.408 ms. Selection and history differ. The participant was timed on December 14. The December 26 paired run compared two TPUBeamSearch versions. |
 | Ordered history and block retirement | [Paired ready latency](docs/REMOTE_WORKFLOW.md#page-retirement-and-pressure-on-the-compact-layout) decreased from 465.122 to 458.973 ms with the four-byte history held fixed. Ordered link digests cover all 5,690,049 entries at depths 1–9. The two processes shared a compilation cache. |
 | Precompiled notebook | On eight Google Cloud v5e chips the [shipped notebook](notebooks/cube555_tpu_beam_q.ipynb) loaded the S32 executable and recorded 72/72 fresh-process cache hits with zero new compilations. Row 40 took 30.26 s in search and 63.02 s for the fresh process. Replay reached the goal via `f1,-f3,f0,d0`. |
 
-The current priority is ordinary full-layer speed and notebook delivery. The
+The measured search used the ordinary public path. The precompiled notebook
+has its own pinned source and cache. The
 [port ledger](docs/TPU_PORT_LEDGER.md) preserves the exact source, hardware,
 input and validation scope of each result. A local change does not inherit a
 physical acceptance from an older bundle.

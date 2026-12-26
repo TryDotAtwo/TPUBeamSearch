@@ -17,6 +17,7 @@ search, CNOT backend or general combination of the rows is certified here.
 | Hamming, dense K1 | [2 v5e](TPU_PORT_LEDGER.md?plain=1#L8959) and [4 v5e](TPU_PORT_LEDGER.md?plain=1#L9436) | Two ranks published two layers and replayed six solutions. Four ranks reused one session across two starts with cross-rank history and six three-move paths per start. Both used radius one and a total budget of three. |
 | Trained Q, dense K1 | [4 v5e](TPU_PORT_LEDGER.md?plain=1#L9299) | Cube555 row 40, radius two, four total moves. All six paths with two forward and two suffix moves reached the 150-byte goal. |
 | Explicit K2 then K1 | [2 v5e](TPU_PORT_LEDGER.md?plain=1#L9252) | Rank 1 hit, both ranks stopped and `(3,2,1,0)` replayed over 160 storage bytes. This uses the low-level `max_depth` entry with a K2 table. Public `max_steps` supports immediate goals and K1 only. |
+| Compact history and exact pressure | [8 v5e](REMOTE_WORKFLOW.md#exact-threshold-from-staged-winners) | Trained K=1,048,576. Four request-2 events in the diagnostic depth. All 5,690,049 ordered parent and route links matched the histogram control. Full input bytes and sampled cross-rank replay agreed. |
 | Paged Cube555, packed96 | [8 v5e](TPU_PORT_LEDGER.md?plain=1#L9629) | Full history and bytes checked for a 100M → 100M layer. The [521,142,272 → 521,142,272 run](TPU_PORT_LEDGER.md?plain=1#L11481) checked one sampled eight-link path. It establishes a working width for that build only. |
 
 With [public K1](../README.md?plain=1#L343) the effective radius is
