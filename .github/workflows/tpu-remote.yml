@@ -6,9 +6,6 @@ on:
       - 'ops/tpu/request.json'
       - '.github/workflows/tpu-remote.yml'
 permissions: {}
-concurrency:
-  group: tpubeamsearch-remote-r8
-  cancel-in-progress: false
 jobs:
   inputs:
     runs-on: ubuntu-latest
@@ -36,8 +33,8 @@ jobs:
           n=$(jq -er '.project_number | strings' ops/tpu/request.json)
           n=${n:-$NUMBER}
           mode=$(jq -er '.mode | strings' ops/tpu/request.json)
-          [[ "$mode" == prepare || "$mode" == check || "$mode" == search ]]
-          [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" != search && -z "$n" ) ]]
+          [[ "$mode" == prepare || "$mode" == check || "$mode" == inspect || "$mode" == search ]]
+          [[ "$n" =~ ^[1-9][0-9]+$ || ( "$mode" != search && "$mode" != inspect && -z "$n" ) ]]
           if [[ "$mode" == search ]]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
             test "$(jq -er '.previous_commit | strings' ops/tpu/request.json)" = "$BEFORE"
@@ -55,7 +52,7 @@ jobs:
         if: steps.settings.outputs.mode == 'prepare'
         run: python3 -B ops/tpu/test_flow.py
       - name: Load the pinned model and parse both scale commands on hosted Linux
-        if: steps.settings.outputs.mode != 'check'
+        if: steps.settings.outputs.mode == 'prepare' || steps.settings.outputs.mode == 'search'
         env:
           JAX_PLATFORMS: cpu
           PYTHONPATH: src:.
@@ -84,6 +81,10 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    # Read-only status requests can run while the one paid job owns the TPU.
+    concurrency:
+      group: ${{ needs.inputs.outputs.mode == 'search' && 'tpubeamsearch-remote-r8' || format('tpubeamsearch-read-{0}', github.run_id) }}
+      cancel-in-progress: false
     timeout-minutes: 85
     env:
       CLOUDSDK_CORE_PROJECT: tpubeamsearch

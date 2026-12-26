@@ -68,8 +68,8 @@ def get(url, *, optional=False):
     raise RuntimeError("Google API unavailable")
 
 
-def state(kind):
-    item = get(f"{TPU}/{kind}/{NAME}?fields=state", optional=True)
+def state(kind, name=NAME):
+    item = get(f"{TPU}/{kind}/{name}?fields=state", optional=True)
     if item is None:
         return None
     value = item.get("state", "UNKNOWN")
@@ -85,6 +85,21 @@ def fetch(name):
 
 
 def check():
+    request = json.loads((BASE / "request.json").read_text())
+    if request.get("mode") == "inspect":
+        run = request.get("run_id")
+        if type(run) is not int or run <= 0:
+            raise ValueError("Expected a positive GitHub run ID")
+        name = f"tpubs-gh-{run}-1"
+        print(name, "queue", state("queuedResources", name) or "NOT_FOUND",
+              "node", state("nodes", name) or "NOT_FOUND", flush=True)
+        prefix = f"actions/{name}/"
+        objects = get(f"{OUTBOX}?prefix={quote(prefix, safe='')}&fields=items(name)")
+        seen = {obj["name"] for obj in objects.get("items", [])}
+        for item in ("started", "control", "result"):
+            print(item, "received" if prefix + item + ".json" in seen else "absent")
+        return
+
     # Objects.list is covered by storage.objectViewer. Bucket admin is unnecessary.
     get(OUTBOX + "?prefix=actions%2F&maxResults=1&fields=kind")
     get(TPU + "/nodes?pageSize=1&fields=nextPageToken")

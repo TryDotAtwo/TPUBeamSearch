@@ -44,6 +44,10 @@ The first complete window uses the same physical locator and parent rows for bot
 
 [TPUBeamSearch remote](../.github/workflows/tpu-remote.yml) runs from `codex/tpu-remote-20261226`. Source and job control stay on GitHub. The worker fetches the notebook release by its pinned URL and checks the model, puzzle and loader. A private Google Cloud Storage bucket temporarily holds driver reports. Only the two filtered JSON files can reach the public [results dataset](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results). No personal computer, SSH key or service-account key file is required.
 
+#### Current access
+
+[The hosted access check on 26 December](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51955065769) verified the GitHub identity with Google and the Hub. The controller listed TPU nodes, queued resources and objects in the private bucket. The Hub exchanged the workflow identity for a short-lived credential scoped to the results dataset. No static credential is required in GitHub. Run `check` through this workflow when the trusted branch, publisher or provider changes. An older `tpu-access.yml` check for repository variables cannot detect this setup.
+
 #### First connection
 
 Open [the regular project terminal](https://shell.cloud.google.com/?project=tpubeamsearch&show=terminal) as the owner. For both connections in one session, review the [installer](https://github.com/TryDotAtwo/TPUBeamSearch/blob/4309ba9dc3bae455b4d72aa403af268ccb99ba6e/ops/tpu/connect.py) and run it in that terminal.
@@ -73,6 +77,7 @@ Change [request.json](../ops/tpu/request.json) by pushing to the trusted branch.
 |---|---|
 | `prepare` | Run the startup renderer, offline recovery checks, the pinned model loader and real CLI argument parsing on GitHub Linux. Provider jobs are skipped. |
 | `check` | Exchange a GitHub ID for Hub access. If the Google project number is present, test federated login, TPU inventory and access to the results bucket independently. No allocation. |
+| `inspect` | Supply the numeric `run_id` of a submitted search and the Google project number. Read the queue and VM states and check for startup, control and terminal objects during or after the run. This mode never submits or deletes resources. The presence of a terminal object alone does not indicate success. |
 | `search` | Supply a Google project number and `previous_commit` equal to the branch tip **before** this push. Only the first attempt of that push can submit the request. Check available grant and quota before submission. |
 
 The [controller](../ops/tpu/controller.py) requests one v5litepod-8 in us-west4-a using [Flex-start](https://docs.cloud.google.com/tpu/docs/request-using-flex-start). Queue validity is 10 minutes and maximum provisioned time is one hour. Each search has a 1,500-second in-process deadline and an outer timeout. The watchdog and worker setup consume part of the same hour. The provider duration limit is a time bound. It does not establish credit coverage. The cleanup step forces deletion of the run-specific queued resource and checks both queue and VM at Google. On an interrupted controller, check `tpubs-gh-<run_id>-1` in both inventories before another submission.
