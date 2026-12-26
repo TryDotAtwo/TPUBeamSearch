@@ -933,6 +933,56 @@ def test_paged_permutation_uses_real_action_ids_and_recovers_short_roots(tmp_pat
     np.testing.assert_array_equal(rebuilt.read_rank(0, np.arange(5)), rows)
 
 
+def test_move_stable_equalities_reduce_corrections_without_merging_scores():
+    from math import factorial
+    from tpu_beam_search.beam_graph_structure import analyse_permutations
+    from tpu_beam_search.beam_stream2_sparse import prepare_sparse_hash_inputs, pallas_sparse_hash_goal
+
+    # Two synchronised cycles. The third named move also swaps the two
+    # copies. Its child matches the first move, but it has a separate score.
+    order = np.arange(16, dtype=np.int32).reshape(2, 8)
+    left = np.roll(order, 1, axis=1)
+    g = np.stack([left, np.roll(order, -1, axis=1), left[::-1]]).reshape(3, 16)
+    goal = np.tile(np.array([255, 129, 0, 4, 7, 8, 13, 127], np.uint8), 2)
+    graph = analyse_permutations(g, goal, state_width=16)
+    assert graph.equal_positions and graph.fold_equal
+    assert graph.state_upper_bound == factorial(8)
+    assert graph.delta_positions == 16 and graph.effective_actions == 2
+    invalid = goal.copy()
+    invalid[[0, 1]] = invalid[[1, 0]]
+    assert len(graph.orbits) == 1
+    with pytest.raises(ValueError, match='positions must agree'):
+        graph.check_start(invalid, goal)
+    # Same alphabets and position count, one independent shift splits all pairs.
+    broken = g.copy()
+    broken[2, :8] = order[0]
+    broken[2, 8:] = left[1]
+    independent = analyse_permutations(broken, goal, state_width=16)
+    assert not independent.equal_positions and independent.state_upper_bound == factorial(8) ** 2
+
+    table = np.random.default_rng(13).integers(2**32, size=(4, 16, 256), dtype=np.uint32)
+    keys = table.reshape(4, -1)
+    raw = prepare_sparse_hash_inputs(g, goal, keys)
+    plan = prepare_sparse_hash_inputs(g, goal, keys, _checked_equal=graph.equal_positions)
+    assert sum(b.sources.size for b in raw.buckets) == 48
+    assert sum(b.sources.size for b in plan.buckets) == 16
+    assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
+    assert plan.move_count == 3 and plan.restore_order.tolist() == [0, 1, 0]
+    # Cover the full orbit, including exact hits, high labels and inactive lanes.
+    parents = np.stack([goal[np.roll(order, n, axis=1)].ravel() for n in range(8)] + [invalid])
+    hashes, hit, live = map(np.asarray, pallas_sparse_hash_goal(
+        jnp.asarray(parents), plan, jnp.uint32([8]), interpret=True))
+    np.testing.assert_array_equal(np.flatnonzero(live), np.arange(24))
+    for i, state in enumerate(parents[:8]):
+        graph.check_start(state, goal)
+        for move, row in enumerate(g):
+            child, slot = state[row], 3 * i + move
+            expected = np.bitwise_xor.reduce(table[:, np.arange(16), child], axis=1)
+            np.testing.assert_array_equal(hashes[:, slot], expected)
+            assert hit[0, slot] == np.array_equal(child, goal)
+    assert not hashes[:, 24:].any() and not hit[:, 24:].any()
+
+
 def test_orbits_bound_growth_without_dropping_labelled_actions():
     from tpu_beam_search.beam_graph_structure import analyse_permutations
     from tpu_beam_search.beam_search_geometry import _full_layer_limit

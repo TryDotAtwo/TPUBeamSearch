@@ -219,6 +219,9 @@ def _run(args, events):
                              distinct_action_bound=structure.effective_actions,
                              s2_corrections=structure.effective_actions if session.sparse_s2 else None,
                              fixed_orbit_positions=len(structure.fixed_positions),
+                             coupled_positions=sum(len(g) - 1 for g in structure.equal_positions),
+                             s2_folded=bool(session.sparse_s2 and structure.fold_equal),
+                             s2_delta_positions=structure.delta_positions if session.sparse_s2 else None,
                              s2_position_work=structure.s2_positions(
                                  160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
                                  plan.parents_per_slot, plan.rings_per_consume),

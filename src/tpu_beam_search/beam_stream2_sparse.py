@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 
-from .beam_graph_structure import correction_groups
+from .beam_graph_structure import _representatives, correction_groups
 from .beam_stream2 import _fold_position_rows, _gather_class_keys
 from .tpu_layout import pad_to_multiple
 
@@ -23,6 +23,7 @@ class SparseHashPlan(NamedTuple):
     goal: jax.Array | np.ndarray
     buckets: tuple[_MoveBucket, ...]
     restore_order: jax.Array | np.ndarray | None
+    compare_positions: jax.Array | np.ndarray | None = None
 
     @property
     def move_count(self):
@@ -31,7 +32,7 @@ class SparseHashPlan(NamedTuple):
         return sum(bucket.sources.shape[0] for bucket in self.buckets)
 
 
-def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=()):
+def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), _checked_equal=()):
     """Prepare host arrays from the session's immutable permutation and hash inputs."""
     moves, goal, zobrist = map(np.asarray, (generators, goal, zobrist))
     if (moves.ndim != 2 or moves.dtype != np.int32 or min(moves.shape) <= 0
@@ -48,7 +49,7 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=()):
         raise ValueError('sparse S2 requires full storage permutations')
     # The input move names the source of each destination. The inverse
     # permutation names the new position of each existing parent value.
-    moves, groups, restore_order = correction_groups(moves, _checked_fixed)
+    moves, groups, restore_order = correction_groups(moves, _checked_fixed, _checked_equal)
     destinations = np.argsort(moves, axis=1)
     changed = destinations != positions
     padded_width = pad_to_multiple(width, 8)
@@ -56,6 +57,16 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=()):
     base = np.pad(zobrist.reshape(4, width, classes),
                   ((0, 0), (0, padded_width - width), (0, padded_classes - classes)))
     base = base.reshape(4, padded_width, padded_classes // 128, 128).transpose(1, 2, 0, 3)
+
+    # The parent hash still includes each original position. Delta keys
+    # combine all their contributions before the first device invocation.
+    corrections = base
+    compare = None
+    if _checked_equal:
+        corrections = base.copy()
+        for group in _checked_equal:
+            corrections[group[0]] = np.bitwise_xor.reduce(base[list(group)], axis=0)
+        compare = (_representatives(width, _checked_equal) == positions).astype(np.uint8)
 
     buckets = []
     for move_ids, support in groups:
@@ -67,12 +78,12 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=()):
             source = positions[changed[move]]
             dest = destinations[move, source]
             live = slice(0, len(source))
-            deltas[slot, live] = base[dest] ^ base[source]
+            deltas[slot, live] = corrections[dest] ^ corrections[source]
             sources[slot, live] = source
             goal_changes[slot, live] = (goal[source].astype(np.uint32)
                                         | (goal[dest].astype(np.uint32) << 8))
         buckets.append(_MoveBucket(deltas, sources, goal_changes))
-    return SparseHashPlan(np.ascontiguousarray(base), goal, tuple(buckets), restore_order)
+    return SparseHashPlan(np.ascontiguousarray(base), goal, tuple(buckets), restore_order, compare)
 
 
 def _hash_columns(values):
@@ -103,14 +114,22 @@ def pallas_sparse_hash_goal(parents, plan: SparseHashPlan, count, *, interpret=F
     capacity = pad_to_multiple(batch * moves, parent_tile)
     padded = jnp.pad(parents, ((0, physical_batch - batch), (0, storage_width - width)))
     tiles = padded.reshape(groups, parent_tile, storage_width).transpose(0, 2, 1)
-    goal = jnp.pad(plan.goal, (0, storage_width - width))[:, None]
+    goal = plan.goal
+    if plan.compare_positions is not None:
+        # Count misses once per class, as do the per-move corrections.
+        # 256 is outside the uint8 label alphabet, including label 255.
+        goal = jnp.where(plan.compare_positions != 0, goal.astype(jnp.uint32), jnp.uint32(256))
+    goal = jnp.pad(goal, (0, storage_width - width))[:, None]
 
     def parent_kernel(rows, table, target, hashes, misses):
         values = rows[0]
         columns, upper = _hash_columns(values)
         hashes[0] = _position_hashes(table, columns, upper)
-        mismatch = (values != target[...]).astype(jnp.int32)
-        misses[0, 0] = _fold_position_rows(mismatch, jnp.add)
+        if plan.compare_positions is None:
+            mismatch = values != target[...]
+        else:
+            mismatch = (values.astype(jnp.uint32) != target[...]) & (target[...] < 256)
+        misses[0, 0] = _fold_position_rows(mismatch.astype(jnp.int32), jnp.add)
 
     def parent_spec(width):
         return pl.BlockSpec((1, width, parent_tile), lambda group: (group, 0, 0))

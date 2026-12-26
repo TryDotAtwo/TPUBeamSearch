@@ -1118,7 +1118,7 @@ def prepare_sharded_search_session(calls, *, ring_count,
                                    k1_table=None, suffix_words=None, sparse_s2=False,
                                    max_steps=None, touch_bfs_radius=0,
                                    k1_neighborhood=None, touch_bfs_max_entries=1_048_576,
-                                   frontier_codec=None, _checked_fixed=()):
+                                   frontier_codec=None, _checked_fixed=(), _checked_equal=()):
     """Bind compiled search calls, scratch templates, and model inputs.
 
     Build ``calls`` with :func:`make_sharded_search_calls` after preparing the
@@ -1220,7 +1220,8 @@ def prepare_sharded_search_session(calls, *, ring_count,
         from .beam_stream2_sparse import prepare_sparse_hash_inputs
 
         hash_inputs = prepare_sparse_hash_inputs(
-            *jax.device_get((generators, central, zobrist)), _checked_fixed=_checked_fixed)
+            *jax.device_get((generators, central, zobrist)),
+            _checked_fixed=_checked_fixed, _checked_equal=_checked_equal)
         zobrist = jax.device_put(hash_inputs, NamedSharding(mesh, P()))
 
     pool = CandidateOuterRingPool(
@@ -1232,4 +1233,4 @@ def prepare_sharded_search_session(calls, *, ring_count,
         force=force, neutral=neutral, parents_per_slot=parents_per_slot,
         slot_count=slot_count, k1_table=k1_table, suffix_words=suffix_words,
         step_budget=step_budget, k1_neighborhood=k1_neighborhood, frontier_codec=frontier_codec,
-        checked_root_only=bool(sparse_s2 and _checked_fixed))
+        checked_root_only=bool(sparse_s2 and (_checked_fixed or _checked_equal)))

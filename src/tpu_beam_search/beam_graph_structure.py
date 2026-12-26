@@ -6,7 +6,42 @@ from math import factorial
 import numpy as np
 
 
-def correction_groups(generators, fixed_positions=()):
+def _position_classes(generators, goal):
+    """Coarsest refinement of equal goal labels stable under every move.
+
+    Successors must agree for each *named* move. A move maps each final
+    class to one class. Surjectivity on a finite set makes this induced
+    map a permutation, so inverse words preserve the same equalities.
+    """
+    if np.unique(goal).size == len(goal):
+        return ()
+    _, classes = np.unique(goal, return_inverse=True)
+    classes = classes.reshape(-1)
+    while True:
+        signatures = np.column_stack((classes, classes[generators].T))
+        # Class ID is the leading sort field. No splits means the same IDs.
+        _, refined = np.unique(signatures, axis=0, return_inverse=True)
+        refined = refined.reshape(-1)
+        if np.array_equal(classes, refined):
+            break
+        classes = refined
+    groups = []
+    for group in range(int(classes.max()) + 1):
+        members = np.flatnonzero(classes == group)
+        # An invariant class is already covered by the fixed orbit check.
+        if len(members) > 1 and np.any(classes[generators[:, members[0]]] != group):
+            groups.append(tuple(map(int, members)))
+    return tuple(groups)
+
+
+def _representatives(size, equal_positions):
+    representatives = np.arange(size, dtype=np.int32)
+    for group in equal_positions:
+        representatives[list(group)] = group[0]
+    return representatives
+
+
+def correction_groups(generators, fixed_positions=(), equal_positions=()):
     """Factor the S2 corrections. Always restore the original action slots.
 
     A root checked on every position orbit keeps each monochromatic orbit
@@ -18,6 +53,12 @@ def correction_groups(generators, fixed_positions=()):
         rows = rows.copy()
         fixed = np.asarray(fixed_positions, dtype=np.intp)
         rows[:, fixed] = fixed
+    if equal_positions:
+        reps = _representatives(rows.shape[1], equal_positions)
+        rows = reps[rows]
+        # Keep the physical ABI. Only representative slots change.
+        secondary = np.flatnonzero(reps != np.arange(len(reps)))
+        rows[:, secondary] = secondary
     # First-occurrence order avoids introducing a gather for an identity map.
     names, first, labels = {}, [], []
     for i, row in enumerate(rows):
@@ -62,12 +103,18 @@ class GraphStructure:
     delta_bytes: int
     reorder: bool
     fixed_positions: tuple[int, ...] = ()
+    equal_positions: tuple[tuple[int, ...], ...] = ()
+    fold_equal: bool = False
 
     def check_start(self, start, goal):
         for orbit in self.orbits:
             index = list(orbit)
             if not np.array_equal(np.sort(start[index]), np.sort(goal[index])):
                 raise ValueError(f'start cannot reach the goal: label multiset differs in orbit {orbit}')
+
+        for group in self.equal_positions:
+            if not np.all(start[list(group)] == start[group[0]]):
+                raise ValueError(f'start cannot reach the goal: positions must agree in {group}')
 
     def s2_positions(self, state_width, parents, window):
         # The scheduler can combine partial 128-parent groups across a window.
@@ -84,6 +131,9 @@ def analyse_permutations(generators, goal, *, state_width):
     unvisited = set(range(n))
     orbits, fixed = [], []
     upper = 1
+    equal = _position_classes(generators, goal)
+    reps = _representatives(n, equal)
+    counted = set()
     while unvisited:
         seed = min(unvisited)
         unvisited.remove(seed)
@@ -95,12 +145,17 @@ def analyse_permutations(generators, goal, *, state_width):
                     orbit.append(i)
         orbit.sort()
         orbits.append(tuple(orbit))
-        counts = Counter(goal[orbit].tolist())
-        ways = factorial(len(orbit))
-        for count in counts.values():
-            ways //= factorial(count)
-        upper *= ways
-        if ways == 1 and len(orbit) > 1:
+        # Each image is a whole orbit of the quotient action. Coincident
+        # image orbits contribute only once, even across disjoint copies.
+        projected = tuple(sorted(set(reps[orbit].tolist())))
+        counts = Counter(goal[list(projected)].tolist())
+        if projected not in counted:
+            counted.add(projected)
+            ways = factorial(len(projected))
+            for count in counts.values():
+                ways //= factorial(count)
+            upper *= ways
+        if len(counts) == 1 and len(orbit) > 1:
             # A singleton already maps to itself in all permutations.
             fixed.extend(orbit)
     # Products of orbit multinomials are upper bounds. A generator may
@@ -108,11 +163,22 @@ def analyse_permutations(generators, goal, *, state_width):
     supports = tuple(map(int, np.count_nonzero(generators != np.arange(n), axis=1)))
     distinct, groups, restore = correction_groups(generators, fixed)
     deltas = sum(len(ids) * width for ids, width in groups)
+    fold_equal = False
+    if equal:
+        projected, reduced, order = correction_groups(generators, fixed, equal)
+        work = sum(len(ids) * width for ids, width in reduced)
+        # Only pay for the representative comparison mask when an actual
+        # group of padded correction lanes disappears.
+        if work < deltas:
+            distinct, deltas, restore = projected, work, order
+            fold_equal = True
     classes = ((int(goal.max()) + 1 + 127) // 128) * 128
     # uint32 Hash128 keys plus source and goal-change words, optional
     # restoration of the original move order, and the uint8 padded goal.
     size = (state_width + deltas) * classes * 4 * 4 + deltas * 8 + state_width
     if restore is not None:
         size += restore.nbytes
+    if fold_equal:
+        size += state_width  # One byte of comparison mask per physical position.
     return GraphStructure(tuple(orbits), supports, len(distinct), upper, deltas, size,
-                          restore is not None, tuple(fixed))
+                          restore is not None, tuple(fixed), equal, fold_equal)
