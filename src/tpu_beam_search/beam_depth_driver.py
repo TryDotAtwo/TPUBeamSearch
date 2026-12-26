@@ -665,6 +665,16 @@ def _finish_paged_beam_depth(current, state, jobs, calls, final_call, generators
             current.storage, plan, prepared, targets, old_counts, generators)
         jax.block_until_ready((storage, history, failed))
         if np.any(jax.device_get(failed)):
+            observe = getattr(final_call, 'observe_rejected_balance', None)
+            if observe is not None:
+                # Inspect only the already rejected output, before deleting
+                # the donated result. Recovery must not depend on this hook.
+                try:
+                    observe(counts, history, storage.locator)
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        'Rejected balance summary unavailable (%s)', type(exc).__name__)
             jax.tree.map(lambda value: value.delete(), (storage, history))
             recovered = recover_paged_depth(current, generators, calls.mesh)
             return stop_on_error(recovered, error_tile(failed))

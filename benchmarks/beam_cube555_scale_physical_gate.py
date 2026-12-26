@@ -1209,6 +1209,23 @@ def run_scale(args, report, target, started):
     compact_history = (compact_paged_history_enabled(
         search.geometry.rank_count, len(puzzle.moves), search.geometry.frontier_capacity)
         if args.reuse_frontier else session.final_state_template.history.shape[2] == 1)
+    if args.reuse_frontier and args.paired_frontier_directory is not None:
+        def rejected_balance(quotas, raw, locator):
+            # Never save puzzle or model payloads here. The successful path
+            # never enters this hook or transfers another array.
+            counts = np.asarray(quotas)[:, None]
+            words = np.asarray(raw)[:, -1, :]
+            written = ((words & np.uint32(1 << 31)) != 0 if compact_history
+                       else words != np.uint32(0xffffffff))
+            live = np.arange(words.shape[1])[None, :] < counts
+            located = np.asarray(locator) >= 0
+            report["rejected_balance"] = {
+                key: mask.sum(axis=1).tolist() for key, mask in (
+                    ("target", live), ("missing_history", live & ~written),
+                    ("excess_history", ~live & written), ("missing_row", live & ~located),
+                    ("row_without_history", live & located & ~written),
+                    ("history_without_row", live & written & ~located))}
+        session.calls.final_depth_call.observe_rejected_balance = rejected_balance
     transport_bytes = 4 if compact_history else 12
     retention_bytes = (5 if args.history_directory is not None and transport_bytes == 12
                        and packed_disk_history_allowed(search.geometry.rank_count, len(puzzle.moves),

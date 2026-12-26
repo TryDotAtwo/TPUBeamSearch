@@ -80,6 +80,11 @@ def show_outcome(name, raw):
               int(layer["input_count"]), int(layer["published_count"]),
               "committed", layer["status"] == "published", "wall ms",
               round(float(layer["seconds"]) * 1000, 3))
+    missing = raw.get("rejected_balance", {})
+    for key in ("target", "missing_history", "excess_history", "missing_row",
+                "row_without_history", "history_without_row"):
+        if key in missing:
+            print(name, "rejected", key, list(map(int, missing[key])))
     controls = raw.get("terminal_controls", {})
     for key in ("round_error_by_rank", "round_stop_by_rank"):
         if key in controls:

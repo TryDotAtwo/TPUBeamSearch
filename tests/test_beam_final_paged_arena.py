@@ -432,8 +432,10 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
     monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_RETIRE', '0')
     stage_plan = stage(frontier, prepared, targets, old_counts)
     if compact:
-        # The static descriptor ABI survives a switch change after construction.
-        assert int(stage_plan.schedule.lane_moves[0].max()) >= capacity * 29
+        # Block retirement encodes an absolute slot. Ordinary retirement
+        # encodes the lane in one physical page, even with compact history.
+        stride = capacity if packed_moves else capacity // frontier.page_ids.shape[1]
+        assert int(stage_plan.schedule.lane_moves[0].max()) // stride == 29
     np.testing.assert_array_equal(stage_plan.error, [False, False])
     np.testing.assert_array_equal(stage_plan.local_count, [130, 127])
     np.testing.assert_array_equal(stage_plan.outgoing, [3, 0])
