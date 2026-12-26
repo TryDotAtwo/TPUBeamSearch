@@ -1,7 +1,7 @@
 {
-  "mode": "search",
+  "mode": "inspect",
   "project_number": "464602775770",
-  "previous_commit": "1921d32dd96046030b3d4b6ca413e36a2417c81a",
-  "verify_root": false,
-  "comparison": "line_moves"
+  "run_id": 51976165362,
+  "source": "75063c12aecc60ead9347c5b851af9ee2e4d7093",
+  "show_timings": true
 }

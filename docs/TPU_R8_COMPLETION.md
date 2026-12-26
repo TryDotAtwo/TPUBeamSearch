@@ -6,7 +6,7 @@ measured 531.814 ms. Direct input features measured 520.264 ms, leaving
 91.060 ms to remove. The older four-chip result uses a different frontier
 layout. It cannot isolate strong scaling.
 
-**Outcome.** The best accepted variant measured **458.854 ms**, a
+**15 December outcome.** The best accepted variant measured **458.854 ms**, a
 13.7% reduction from 531.814 ms and **1.871×** the participant throughput.
 The 2× goal remains open by **29.650 ms**. The diagnostic ninth depth
 reached 428.278 ms, outside the three paired inputs used for acceptance.
@@ -15,7 +15,7 @@ reached 428.278 ms, outside the three paired inputs used for acceptance.
 
 [The complete link comparison](REMOTE_WORKFLOW.md#isolating-the-depth-5-rejection) passed on a fresh eight-chip allocation with the fixed word reader. It covers all ordered parent and route links at depths 1–9, full input bytes at depths 6–9 and sampled replay. The new compact writer reduced the paired median from 474.774 to 464.642 ms. Its comparison to the retained participant gives 1.847×. The earlier 458.854 ms record used sampled history. Keep the two records separate.
 
-[The subsequent paired test](REMOTE_WORKFLOW.md#page-retirement-and-pressure-on-the-compact-layout) reduced the median from 465.122 to 458.973 ms using absolute slot descriptors and block retirement. On all eight ranks the depth 9 trace found four pressure retries with 56.924 ms total duration, including about 33.1 ms in exact A/B union. The next comparison changes only score accumulation after the exact per-shard merge. Each resident record retains its eight words. Each published history link retains one packed word.
+[The subsequent paired test](REMOTE_WORKFLOW.md#page-retirement-and-pressure-on-the-compact-layout) reduced the median from 465.122 to 458.973 ms using absolute slot descriptors and block retirement. On all eight ranks the depth 9 trace found four pressure retries with 56.924 ms total duration, including about 33.1 ms in exact A/B union. [Changing only score accumulation after the exact per-shard merge](REMOTE_WORKFLOW.md#exact-score-accumulation-and-measured-balance-work) then reduced the median from 458.025 to 456.090 ms. This leaves 26.886 ms to remove at eight chips. Each resident record retains its eight words. Each published history link retains one packed word.
 
 ## Comparison contract
 
@@ -100,7 +100,7 @@ claim is needed for the eight-chip latency target.
   [ledger](TPU_PORT_LEDGER.md#2026-12-15--eight-rank-p512-profile-and-paired-changes)
   records timing, bounds and observed failures.
 
-## Retained changes and next measurement
+## Historical decisions before the December 26 comparisons
 
 Retain direct input features, stable response slots and the bounded S4
 drain. The drain reduced all three layers by 56.92–58.34 ms against
