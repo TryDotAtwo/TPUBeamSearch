@@ -1,23 +1,7 @@
 {
-  "mode": "search",
+  "mode": "prepare",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "v5e1"
-  ],
-  "case": {
-    "beam": 1048576,
-    "depth": 111,
-    "row": 40,
-    "scramble": 20,
-    "seed": 20261122,
-    "profile": false,
-    "measure_full_layer": true,
-    "budget_seconds": 41400,
-    "verify_frontier": true,
-    "estimate_capacity": true,
-    "cache_replay": true
-  },
-  "previous_commit": "2b12cdbfbee3f7e418884431896189c0af5dbd76",
-  "queue_minutes": 30
+  "targets": [],
+  "source": "2b12cdbfbee3f7e418884431896189c0af5dbd76"
 }
