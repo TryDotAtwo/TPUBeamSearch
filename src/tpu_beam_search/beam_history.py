@@ -644,6 +644,35 @@ class RankHistoryStore:
             raise ValueError('history publication must include every rank')
         return records_by_rank, target_counts
 
+    def _published_lengths(self):
+        return tuple(tuple(layer._count if isinstance(layer, (_PackedDeviceHistory, _DiskHistoryLayer))
+                           else len(layer[0]) for layer in ranks) for ranks in self._layers)
+
+    def has_full_transition(self, beam_width):
+        """Whether a root-started history contains a committed full input and output."""
+        previous = 1
+        for counts in zip(*self._published_lengths(), strict=True):
+            total = sum(counts)
+            if previous == total == beam_width:
+                return True
+            previous = total
+        return False
+
+    def same_published_links(self, other):
+        """Compare accepted parent and route records in bounded host chunks."""
+        lengths = self._published_lengths()
+        if lengths != other._published_lengths():
+            return False
+        for rank, depths in enumerate(lengths):
+            for depth, count in enumerate(depths):
+                for first in range(0, count, _DISK_CHUNK_ROWS):
+                    ids = np.arange(first, min(first + _DISK_CHUNK_ROWS, count), dtype=np.intp)
+                    ours = self.read_many(rank, depth, ids)
+                    theirs = other.read_many(rank, depth, ids)
+                    if not all(np.array_equal(a, b) for a, b in zip(ours, theirs, strict=True)):
+                        return False
+        return True
+
     def _stored_layer(self, rank, layer):
         layers = self._rank(rank)
         if not isinstance(layer,int) or not 0 <= layer < len(layers):

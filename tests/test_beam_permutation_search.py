@@ -75,6 +75,68 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
         plan(1_000_000, hbm_budget_bytes=budget, parents_per_slot=512, shard_count=16)
 
 
+def test_search_automatically_prices_only_matching_ready_requests(monkeypatch):
+    from tpu_beam_search import beam_permutation_search as api
+    from tpu_beam_search import beam_search_observations as observations
+    from tpu_beam_search.beam_final_publication import PublishedBeamDepth
+    from tpu_beam_search.beam_history import RankHistoryStore, HistoryEntry
+
+    # Keep both ordinary public calls and real history/replay. Supply
+    # deterministic time at the two expensive execution boundaries.
+    now = [0.]
+    cost = [1., 7.]
+    change_link = [False]
+    built = []
+    monkeypatch.setattr(observations, 'perf_counter', lambda: now[0])
+    def prepare_calls(mesh, **options):
+        built.append(options['final_chunk_width'])
+        now[0] += cost[0]
+        return object()
+
+    class Driver:
+        frontier_codec = k1_neighborhood = None
+        def _search_from_root(self, start, **kw):
+            history = RankHistoryStore(world_size=1)
+            for depth in range(2):
+                rows = [(0, HistoryEntry(0, int(change_link[0] and depth == 0))),
+                        (1, HistoryEntry(depth, 1))]
+                history.append_rank_layer(0, rows, target_count=2)
+            now[0] += cost[1]
+            return BeamSearchResult(PublishedBeamDepth(2, (), (2,), history), None,
+                                    'depth_limit', 2, api.SolvedExtraction((), (0,), (False,)))
+
+    monkeypatch.setattr(api, 'make_sharded_search_calls', prepare_calls)
+    monkeypatch.setattr(api, 'prepare_sharded_search_session', lambda *a, **kw: Driver())
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    score = lambda states, weights: jnp.zeros((states.shape[0], 2))
+    def prepare(**options):
+        return prepare_permutation_search(
+            [[1, 0, 2], [0, 2, 1]], [0, 1, 2], score, (), mesh=mesh, beam_width=2,
+            max_steps=2, score_scale=1, score_max_q=2, **options)
+
+    root = [2, 1, 0]
+    control = prepare()
+    base = control.geometry.final_chunk_width
+    reference, _ = control.search(root)
+    assert prepare().geometry.final_chunk_width == base
+    cost[:] = [9., 1.]
+    expensive, _ = prepare(final_chunk_width=2 * base).search(root)
+    assert prepare().geometry.final_chunk_width == base  # faster search, higher total
+    cost[:] = [1., 1.]
+    change_link[0] = True
+    incorrect, _ = prepare(final_chunk_width=4 * base).search(root)
+    assert prepare().geometry.final_chunk_width == base  # same counts, wrong earlier link
+    change_link[0] = False
+    different, _ = prepare(final_chunk_width=8 * base).search([1, 0, 2])
+    assert prepare().geometry.final_chunk_width == base
+    cheaper, _ = prepare(final_chunk_width=16 * base).search(root)
+    assert prepare().geometry.final_chunk_width == built[-1] == 16 * base
+    assert prepare(final_chunk_width=base).geometry.final_chunk_width == base
+    # Only callers own the actual data. No retained history means no live pair.
+    del cheaper
+    assert prepare().geometry.final_chunk_width == base
+
+
 def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(monkeypatch):
     from dataclasses import replace
     from tpu_beam_search import GeometryTiming, beam_permutation_search as api

@@ -1,6 +1,6 @@
 """Prepare ordinary logical permutation graphs for the Pallas search driver."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from weakref import ref
 
@@ -8,6 +8,7 @@ import jax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
+from . import beam_search_observations as _observations
 from .beam_depth_driver import (
     BeamSearchResult,
     ReplayedSolution,
@@ -162,6 +163,7 @@ class PermutationSearchSession:
     _collect_limits: tuple[int, int] | None = None
     _first: bool = False
     geometry_timing_target: object = None
+    _first_request: object = None
 
     def tune_paged_gather(self, published):
         """Choose a reader for subsequent windows of this prepared session.
@@ -182,6 +184,8 @@ class PermutationSearchSession:
             raise ValueError('expected paged frontier with the prepared mesh and capacity')
         if sum(published.counts) != self.geometry.beam_width:
             return dict(selected='configured', reason='frontier_not_full')
+        if self._first_request is not None:
+            self._first_request.take()  # A live calibration changes the prepared reader.
         return tune(storage, published.counts, paired_interleaved_measure)
 
     def search(self, start, *, history_directory=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
@@ -216,13 +220,16 @@ class PermutationSearchSession:
             collection = _BoundedSolutionCollection(
                 extra_depths=extra_depths, max_solutions=max_solutions, rank_count=self.geometry.rank_count,
                 move_count=self._generators.shape[0], replay=replay)
+        clock = self._first_request.take() if self._first_request is not None else None
         result = self._session._search_from_root(
             start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
             solution_collection=collection, stop_on_depth_hit=self._first and self.geometry.rank_count > 1)
         if self._first:
             result = _select_first_hit(result, self._session.k1_neighborhood)
-        return result, (replay(result) if collection is None or result.status == 'already_at_goal'
-                        else collection.solutions)
+        solutions = (replay(result) if collection is None or result.status == 'already_at_goal'
+                     else collection.solutions)
+        _observations.remember(self, clock, start, result, solutions)
+        return result, solutions
 
 
 def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, beam_width,
@@ -260,6 +267,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     bounded collect it applies per depth. Explicit solution modes default
     to 1024 entries per rank. With ``solution_mode=None`` the default is 128.
     Unspecified geometry is sized from the beam, mesh and local/peer reserve.
+    Fresh preparations can reuse matched complete requests on this process,
+    while the corresponding in-memory result histories are alive. Only a
+    faster option with identical ordered links can replace the calculated
+    shape. Explicit axis choices take precedence. No extra search is issued.
     Optional GeometryTiming observations are ordered control first and scoped
     by session.geometry_timing_target. Use matched, verified full layers for
     the same inputs. expected_full_layers may describe observed reuse within
@@ -271,6 +282,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     consumes its storage; the committed history remains available for recovery.
     ``packed_frontier_moves`` applies moves directly to packed words in this arena.
     """
+    prepare_started = _observations.perf_counter()
     if type(beam_width) is str and beam_width == 'max':
         raise ValueError(
             "beam_width='max' requires full-step capacity verification; "
@@ -339,10 +351,13 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     bins = max_key + 1
 
     state_width = (state_len + 4 + 15) // 16 * 16
-    if hbm_budget_bytes is None and all(device.platform == 'tpu' for device in mesh.devices.flat):
+    if hbm_budget_bytes is not None and (type(hbm_budget_bytes) is not int or hbm_budget_bytes < 1):
+        raise ValueError('hbm_budget_bytes must be a positive integer')
+    if all(device.platform == 'tpu' for device in mesh.devices.flat):
         stats = [device.memory_stats() or {} for device in mesh.devices.flat]
         limits = [int(device['bytes_limit']) for device in stats if device.get('bytes_limit')]
-        hbm_budget_bytes = min(limits) if len(limits) == mesh.size else None
+        if limits:
+            hbm_budget_bytes = min(*limits, hbm_budget_bytes) if hbm_budget_bytes else min(limits)
     forward_depth, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
     timing_target = _geometry_target(
         mesh, generators, goal, score_ring, weights,
@@ -358,6 +373,12 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         hbm_budget_bytes=hbm_budget_bytes,
         weights_bytes=sum(getattr(leaf, 'nbytes', 0) for leaf in jax.tree.leaves(weights)),
         reuse_frontier=reuse_frontier)
+    collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
+    if not geometry_timings and expected_full_layers is None:
+        axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width)
+        preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
+        if preferred is not plan:
+            plan = replace(preferred, device_memory_budget_bytes=hbm_budget_bytes)
     ranks = plan.rank_count
     shard_count = plan.shard_count
     parents_per_slot = plan.parents_per_slot
@@ -460,6 +481,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         touch_bfs_radius=touch_bfs_radius, k1_neighborhood=neighborhood,
         touch_bfs_max_entries=touch_bfs_max_entries, sparse_s2=sparse_s2, frontier_codec=codec)
     generators.flags.writeable = goal.flags.writeable = False
-    collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
+    first_request = (_observations.FirstRequest(prepare_started) if timing_target is not None
+                     and max_steps else None)
     return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits, first,
-                                    timing_target)
+                                    timing_target, first_request)
