@@ -1,5 +1,18 @@
 {
-  "mode": "prepare",
-  "project_number": "",
-  "workload": "portable"
+  "mode": "search",
+  "project_number": "464602775770",
+  "workload": "portable",
+  "targets": [
+    "v5e4",
+    "v6e4"
+  ],
+  "case": {
+    "beam": 1048576,
+    "depth": 9,
+    "row": 40,
+    "scramble": 20,
+    "seed": 20261122,
+    "profile": true
+  },
+  "previous_commit": "97bc95adc2c625bca97fb2a9a5e0fa303d3f6727"
 }
