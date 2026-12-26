@@ -224,7 +224,7 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
 
 def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     from dataclasses import replace
-    from tpu_beam_search.beam_delivery_evidence import FullInputEvidence
+    from tpu_beam_search.beam_delivery_evidence import FullInputEvidence, project_remaining, ready_transition
 
     plan = plan_permutation_search_geometry(
         rank_count=1, beam_width=512, move_count=2, state_width=16)
@@ -238,6 +238,16 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     row['layers'] = [dict(step, seconds=100., events={'backend_events': 1}),
                      step, dict(step, traced=True, seconds=50.)]
     assert evidence.observe(plan, [row], devices)
+    assert [ready_transition(layer, 512) for layer in row['layers']] == [False, True, False]
+    assert not ready_transition(dict(step, input_counts=[511]), 512)
+    sampled = dict(row, depth=3, status="sample_limit", layers=[dict(step, depth=3)])
+    forecast = project_remaining(sampled, beam=512, horizon=8, elapsed=103., budget=112.)
+    assert forecast["total_seconds"] == 113. and forecast["margin_seconds"] == -1.
+    assert forecast["remaining_seconds_per_depth"] == 1.8
+    assert project_remaining(dict(sampled, status="stop"), beam=512, horizon=8,
+                             elapsed=103.)["status"] == "early_terminal"
+    assert project_remaining(dict(row, depth=3), beam=512, horizon=8,
+                             elapsed=103.)["status"] == "no_ready_transition"
     larger = replace(plan, beam_width=1024)
     assert evidence.observe(larger, [dict(row, verification={}, layers=[])], devices)
     report = FullInputEvidence(tmp_path, 'program').report(

@@ -79,6 +79,10 @@ def run(sha, bucket, launch):
                     "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
                     "--seed", str(spec["seed"]), "--cache-dir", str(work),
                     "--timings", "--output", str(output)]
+            if spec.get("measure_full_layer"):
+                args.append("--measure-full-layer")
+                if "budget_seconds" in spec:
+                    args.extend(["--forecast-budget-seconds", str(spec["budget_seconds"])])
             if spec.get("verify_frontier"):
                 args.append("--verify-frontier")
             if spec.get("tune_gather"):
@@ -101,6 +105,7 @@ def run(sha, bucket, launch):
                 args.extend(["--trace-dir", str(root / "trace"), "--trace-depth", str(spec["depth"])])
             try:
                 step("installed", args, 2400, env=env, cwd=root)
+                receipt["worker_through_search_seconds"] = time.monotonic() - started
             finally:
                 if output.is_file():
                     receipt["search"] = json.loads(output.read_text())

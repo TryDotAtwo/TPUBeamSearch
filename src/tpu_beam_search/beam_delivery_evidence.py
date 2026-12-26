@@ -91,6 +91,43 @@ def _layout(plan):
             plan.rings_per_consume, plan.final_chunk_width, plan.frontier_arena_count)
 
 
+def ready_transition(layer, beam):
+    """Synchronised publication with both endpoints full and no compile/load."""
+    return (layer["status"] == "published" and not layer["traced"]
+            and not layer["events"].get("backend_events")
+            and sum(layer["input_counts"]) == sum(layer["counts"]) == beam
+            and isfinite(layer["seconds"]) and layer["seconds"] > 0)
+
+
+def project_remaining(search, *, beam, horizon, elapsed, budget=None):
+    """Extend this invocation only, with the most recent ready K -> K.
+
+    The prefix is a single clock interval from CLI startup after imports.
+    It already includes startup, previous tasks, loads and the sample. The
+    estimate assumes this task stays saturated with no early solution.
+    """
+    out = dict(horizon=horizon, measured_depth=search["depth"], elapsed_seconds=elapsed,
+               budget_seconds=budget, status="no_ready_transition")
+    if search["status"] in ("stop", "already_at_goal", "exhausted"):
+        out["status"] = "early_terminal"
+        return out
+    if search["status"] != "sample_limit" or not search["layers"]:
+        return out
+    last = search["layers"][-1]
+    if not ready_transition(last, beam) or last["depth"] != search["depth"]:
+        return out
+    remaining = horizon - search["depth"]
+    if remaining < 0:
+        raise ValueError("measured depth exceeds the requested horizon")
+    projected = elapsed + remaining * last["seconds"]
+    out.update(status="projected" if remaining else "measured", missing_depths=remaining,
+               sample_seconds=last["seconds"], total_seconds=projected)
+    if budget is not None:
+        out.update(margin_seconds=budget - projected,
+                   remaining_seconds_per_depth=(budget - elapsed) / remaining if remaining else None)
+    return out
+
+
 class FullInputEvidence:
     """Retain previously attained widths separately from projected capacity.
 
@@ -143,14 +180,11 @@ class FullInputEvidence:
         observations = []
         for search in searches:
             if (not search.get("full_transition") or search.get("status")
-                    not in ("depth_limit", "stop", "exhausted")):
+                    not in ("depth_limit", "stop", "exhausted", "sample_limit")):
                 continue
             replay = search.get("verification", {}).get("final_rows") == k
             seconds = [layer["seconds"] for layer in search.get("layers", ())
-                       if (layer["status"] == "published" and not layer["traced"]
-                           and not layer["events"].get("backend_events")
-                           and sum(layer["input_counts"]) == sum(layer["counts"]) == k
-                           and isfinite(layer["seconds"]) and layer["seconds"] > 0)]
+                       if ready_transition(layer, k)]
             observations.append((self.program, *_layout(plan),
                                  search["history_mode"], int(replay), peak,
                                  median(seconds) if seconds else None, len(seconds)))

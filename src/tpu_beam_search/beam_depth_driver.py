@@ -841,6 +841,11 @@ def run_sharded_beam_depth(current, calls, pool, round_state,
     return BeamDepthResult(published, state, jobs, status, final_diagnostics)
 
 
+# The CLI samples only after publication and history readiness. Ordinary
+# callbacks can return anything else without changing the search horizon.
+_SAMPLE_READY = object()
+
+
 def run_sharded_search(current, calls, pool, round_state,
                        final_state_template, weights, generators, central,
                        zobrist, *, max_depth, beam, force, neutral,
@@ -865,6 +870,7 @@ def run_sharded_search(current, calls, pool, round_state,
     # arrays for a wide depth costs rings * shards * 2 * 128 words per rank.
     # Explicit session.run_depth(capture_jobs=True) still provides them.
     capture_jobs = False
+    sampled = False
     for _ in range(max_depth):
         if before_depth is not None:
             before_depth(current)
@@ -889,9 +895,14 @@ def run_sharded_search(current, calls, pool, round_state,
             wait = perf_counter()
             current.history.wait_for_transfers()
             end = perf_counter()
-            on_depth(dict(depth=int(current.depth), status=result.status,
-                          input_counts=before, counts=tuple(map(int, current.counts)),
-                          seconds=end - started, history_wait_seconds=end - wait))
+            signal = on_depth(dict(
+                depth=int(current.depth), status=result.status, input_counts=before,
+                counts=tuple(map(int, current.counts)), seconds=end - started,
+                history_wait_seconds=end - wait))
+            if (signal is _SAMPLE_READY and result.status == 'published'
+                    and solution_collection is None):
+                sampled = True
+                break
         if solution_collection is not None:
             solution_collection.finish_depth(result.status)
             if result.status == 'published':
@@ -917,7 +928,9 @@ def run_sharded_search(current, calls, pool, round_state,
     solved = extract_solved_records(
         round_state, max_solution_depth=current.depth,
         move_count=generators.shape[0])
-    status = 'solved_overflow' if any(solved.overflow_by_rank) else 'depth_limit'
+    status = 'sample_limit' if sampled else 'depth_limit'
+    if any(solved.overflow_by_rank):
+        status = 'solved_overflow'
     return BeamSearchResult(current, round_state, status,
                             current.depth - initial_depth, solved)
 

@@ -19,10 +19,12 @@ import numpy as np
 from .beam_permutation_search import (
     _validated_start, estimate_permutation_capacity, local_tpu_mesh, prepare_permutation_search,
 )
+from .beam_depth_driver import _SAMPLE_READY
 from .beam_remote_exchange import packed_peer_wave
 from .beam_history_budget import plan_history
 from .beam_delivery_evidence import (
     DeliveryEvidence, FullInputEvidence, GatherEvidence, delivery_target, installed_target,
+    project_remaining, ready_transition,
 )
 
 
@@ -175,6 +177,11 @@ def _parser():
     common.add_argument("--hbm-budget-bytes", type=int,
                         help="per-rank ceiling including weights, capped by available device memory")
     common.add_argument("--max-steps", required=True, type=int, help="total depth limit")
+    common.add_argument("--measure-full-layer", action="store_true",
+                        help="stop each search at the first ready K to K without a compile/load "
+                             "and project the remaining steps, or report an earlier terminal outcome")
+    common.add_argument("--forecast-budget-seconds", type=float,
+                        help="report time left at the projected horizon, without enforcing a timeout")
     common.add_argument("--cache-dir", type=Path, help="private persistent inputs and JAX cache")
     common.add_argument("--cache-stats", action="store_true",
                         help="report persistent JAX key hits and misses separately from backend loads")
@@ -344,6 +351,8 @@ def _run(args, events):
             layers.append(row)
             if row["status"] == "published":
                 attempt["depth"] = len(layers)
+            if args.measure_full_layer and ready_transition(row, args.beam):
+                return _SAMPLE_READY
             pending_reader = (args.tune_paged_gather and "gather_choice" not in result
                               and sum(row["counts"]) == args.beam)
             if target == len(layers) + 1 and row["status"] == "published" and not pending_reader:
@@ -409,6 +418,10 @@ def _run(args, events):
                 full_transition=transitions > 0, first_full_depth=first_full,
                 full_transitions=transitions,
                 replayed=len(paths), events=dict(events.counters - before)))
+            if args.measure_full_layer:
+                result["searches"][-1]["forecast"] = project_remaining(
+                    result["searches"][-1], beam=args.beam, horizon=args.max_steps,
+                    elapsed=perf_counter() - started, budget=args.forecast_budget_seconds)
             result["devices"] = _devices(mesh)
             program_seconds += elapsed
             program_events.update(events.counters - before)
@@ -452,6 +465,15 @@ def main():
         parser.error("--cpu requires --hbm-budget-bytes for capacity estimation")
     if (args.beam != "max" and args.beam <= 0) or args.max_steps < 0:
         parser.error("--beam must be positive and --max-steps nonnegative")
+    if args.forecast_budget_seconds is not None and (
+            not args.measure_full_layer or not np.isfinite(args.forecast_budget_seconds)
+            or args.forecast_budget_seconds <= 0):
+        parser.error("--forecast-budget-seconds requires --measure-full-layer and a positive finite duration")
+    if args.measure_full_layer:
+        if (args.plan or getattr(args, "check_inputs", False)
+                or args.trace_dir or args.tune_paged_gather):
+            parser.error("--measure-full-layer requires an ordinary search without tracing or calibration")
+        args.timings = True
     if bool(args.trace_dir) != (args.trace_depth is not None):
         parser.error("use --trace-dir with --trace-depth")
     if args.trace_dir:

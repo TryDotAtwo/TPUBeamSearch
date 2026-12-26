@@ -436,6 +436,18 @@ def portable_result(receipt, destination):
                 out["useful_dense_fraction_of_peak"] = useful / peak
     out["searches"] = [select(case, "task status counts depth seconds layers paths replayed events")
                        for case in (row, sample)]
+    if requested.get("measure_full_layer"):
+        forecast = sample["forecast"]
+        if (len(steps) != 1 or sample["status"] != "sample_limit" or
+                forecast.get("missing_depths") != requested["depth"] - sample["depth"]
+                or forecast.get("sample_seconds") != steps[0]["seconds"]
+                or steps[0]["depth"] != sample["depth"]):
+            raise ValueError("Expected a single synchronised full transition at the sampling boundary")
+        out["forecast"] = dict(forecast)
+        out["forecast"]["worker_through_search_seconds"] = receipt["worker_through_search_seconds"]
+        out["forecast"]["from_worker_start_seconds"] = (
+            receipt["worker_through_search_seconds"] + forecast["missing_depths"] * forecast["sample_seconds"])
+        print("Full input projection", json.dumps(out["forecast"]))
     if requested.get("verify_frontier"):
         verified = sample["verification"]
         if (verified["final_rows"] != k or verified["logical_bytes_per_row"] != 150 or
