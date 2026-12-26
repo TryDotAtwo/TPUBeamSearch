@@ -8,20 +8,19 @@ mkdir -p "$root/installed"
 cd "$root/installed"
 unset PYTHONPATH
 cube=(cube555 --row 40 --beam 1000 --max-steps 4 --cache-dir "$root/data" --check-inputs)
+cli=("$root/venv/bin/tpubeam")
 if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
-    # Run the published script from outside the checkout with isolated dependencies.
-    "$root/tools/bin/uv" run "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/tpubeam.py" \
-        "${cube[@]}" --output cube.json
-    jq -e '.status == "inputs_verified"' cube.json >/dev/null
-else
-    "$root/venv/bin/tpubeam" "${cube[@]}"
+    # Use the published script and the same isolated dependencies on every invocation.
+    cli=("$root/tools/bin/uv" run "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/tpubeam.py")
 fi
+"${cli[@]}" "${cube[@]}" --output cube.json
+jq -e '.status == "inputs_verified"' cube.json >/dev/null
 cat > graph.json <<'JSON'
 {"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}
 JSON
-"$root/venv/bin/tpubeam" solve graph.json --beam 4 --max-steps 2 --cpu --timings --verify-frontier \
+"${cli[@]}" solve graph.json --beam 4 --max-steps 2 --cpu --timings --verify-frontier \
     --cache-dir "$root/data" --output result.json
-"$root/venv/bin/tpubeam" solve graph.json --beam 4 --max-steps 2 --cpu --timings --plan \
+"${cli[@]}" solve graph.json --beam 4 --max-steps 2 --cpu --timings --plan \
     --cache-dir "$root/data" --output plan.json
 "$root/venv/bin/python" - <<'PY'
 import json

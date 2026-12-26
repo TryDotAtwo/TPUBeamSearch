@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
 # dependencies = [
-#     "tpu-beam-search[tpu,cube555] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/9f08b54fecfe9ee6d64143aae747dfc4476962af.tar.gz",
+#     "tpu-beam-search[tpu,cube555] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/e42aac0892ca041d6389f0ed55ad240fdfd56e67.tar.gz",
 #     "torch==2.8.0+cpu",
 #     "numpy==2.5.5",
 # ]
