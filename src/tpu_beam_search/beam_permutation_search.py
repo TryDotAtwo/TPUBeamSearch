@@ -1,6 +1,8 @@
 """Prepare ordinary logical permutation graphs for the Pallas search driver."""
 
 from dataclasses import dataclass
+import os
+from weakref import ref
 
 import jax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -27,6 +29,31 @@ from .beam_search_geometry import (
 from .beam_s4_histogram import score_histogram_width
 from .beam_s4_ready import clean_ready_threshold
 from .stream1_reference import apply_all_moves
+
+
+class _ModelRef:
+    """Compare live model objects without retaining another copy of their buffers."""
+
+    def __init__(self, obj):
+        self.ref = ref(obj)
+
+    def __eq__(self, other):
+        return isinstance(other, _ModelRef) and self.ref() is not None and self.ref() is other.ref()
+
+
+def _geometry_target(mesh, generators, goal, score_ring, weights, options):
+    # Timings are process-local and tied to the loaded program and model.
+    # Be conservative when a custom scorer or a mutable leaf cannot be bound.
+    leaves, tree = jax.tree.flatten(weights)
+    if any(not isinstance(leaf, jax.Array) for leaf in leaves):
+        return None
+    try:
+        model = (_ModelRef(score_ring), tree, tuple(map(_ModelRef, leaves)))
+    except TypeError:
+        return None
+    switches = sorted((k, v) for k, v in os.environ.items() if k.startswith("TPUBS_EXPERIMENTAL_"))
+    return (tuple(mesh.devices.flat), model, generators.tobytes(), goal.tobytes(),
+            options, tuple(switches))
 
 
 def _byte_state(values, name):
@@ -134,6 +161,7 @@ class PermutationSearchSession:
     geometry: PermutationSearchGeometry
     _collect_limits: tuple[int, int] | None = None
     _first: bool = False
+    geometry_timing_target: object = None
 
     def tune_paged_gather(self, published):
         """Choose a reader for subsequent windows of this prepared session.
@@ -207,7 +235,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
                                s3_peer_batch_size=None, packed_frontier_moves=False,
                                solution_mode=None, collect_extra_depths=1,
                                max_collected_solutions=2000, solved_capacity=None,
-                               score_mode='parent_q'):
+                               score_mode='parent_q', geometry_timings=(), expected_full_layers=None):
     """Bind a logical graph, scorer and static search plan to one local mesh.
 
     Row ``m`` of ``generators`` applies move ``m`` as ``state[generators[m]]``.
@@ -232,6 +260,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     bounded collect it applies per depth. Explicit solution modes default
     to 1024 entries per rank. With ``solution_mode=None`` the default is 128.
     Unspecified geometry is sized from the beam, mesh and local/peer reserve.
+    Optional GeometryTiming observations are ordered control first and scoped
+    by session.geometry_timing_target. Use matched, verified full layers for
+    the same inputs. expected_full_layers may describe observed reuse within
+    the next search. Without it, pricing covers zero through the growth limit.
     An optional per-device HBM budget checks the known buffers before allocation.
     ``s3_peer_batch_size`` optionally sets the number of remote peers per S3 wave.
     ``reuse_frontier`` enables one owned packed Cube555 arena. Gather rows from
@@ -311,7 +343,15 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         stats = [device.memory_stats() or {} for device in mesh.devices.flat]
         limits = [int(device['bytes_limit']) for device in stats if device.get('bytes_limit')]
         hbm_budget_bytes = min(limits) if len(limits) == mesh.size else None
+    forward_depth, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
+    timing_target = _geometry_target(
+        mesh, generators, goal, score_ring, weights,
+        (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
+         stop_on_found, solution_mode, solved_capacity, s3_peer_batch_size, reuse_frontier,
+         packed_frontier_moves, interpret))
     plan = plan_permutation_search_geometry(
+        geometry_timings=geometry_timings, timing_target=timing_target,
+        forward_depth=forward_depth, expected_full_layers=expected_full_layers,
         rank_count=mesh.size, beam_width=beam_width, move_count=move_count,
         state_width=state_width, parents_per_slot=parents_per_slot, shard_count=shard_count,
         rings_per_consume=rings_per_consume, final_chunk_width=final_chunk_width,
@@ -324,7 +364,6 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
     rings_per_consume = plan.rings_per_consume
     bank_capacity = plan.bank_capacity
 
-    _, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
     if type(touch_bfs_max_entries) is not int or not 0 < touch_bfs_max_entries < 1 << 64:
         raise ValueError('touch_bfs_max_entries must be a positive uint64 integer')
     if sparse_s2 and radius:
@@ -422,4 +461,5 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh, b
         touch_bfs_max_entries=touch_bfs_max_entries, sparse_s2=sparse_s2, frontier_codec=codec)
     generators.flags.writeable = goal.flags.writeable = False
     collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
-    return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits, first)
+    return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits, first,
+                                    timing_target)

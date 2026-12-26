@@ -1,19 +1,22 @@
 """Host-side sizing for the ordinary permutation search."""
 
 from dataclasses import dataclass
-from math import gcd
+from math import gcd, isfinite
+from statistics import fmean
 
 from .beam_cube555_frontier_codec import CUBE555_PACKED_BYTES
 from .beam_final_depth import uses_split_paged_selection_geometry
 from .beam_final_materialization_round import _ROW_DMA_FRONTIER_LIMIT, use_indexed_final_rows
 from .beam_final_response import final_response_history_offset
-from .beam_frontier_ring import validate_rings_per_consume
+from .beam_final_exchange import MAX_VARIABLE_CHUNK
+from .beam_final_paged_delivery import MAX_DEFERRED_RESPONSE_ROWS
+from .beam_frontier_ring import MAX_RINGS_PER_CONSUME, validate_rings_per_consume
 from .beam_history import (
     compact_final_history_allowed, compact_final_history_parent_capacity, compact_paged_history_enabled,
 )
 from .beam_s4_ready import clean_ready_threshold
 from .beam_stream3_capacity import (
-    MAX_BANK_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
+    MAX_BANK_CAPACITY, MAX_CANDIDATE_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
     make_stream3_capacity_plan,
 )
 
@@ -159,57 +162,68 @@ def _maximum_named_beam_width(*, rank_count, move_count, state_width, minimum_pa
     return min(_MAX_BEAM_WIDTH, best_tiles * rank_count * 128)
 
 
-def _large_geometry_cost(*, ranks, beam, frontier, moves, shards, bank, parents, resident):
-    """Rank feasible shapes by estimated per-depth lane work on one chip."""
-    rings = _ceil_div(frontier, parents)
-    live_per_ring = parents * moves
-    pitch = next_power_of_two(live_per_ring)
-    # Each S3 ring exchanges a count tile with every peer. The S3 directory
-    # uses one entry per owner/shard and S4 groups up to four ready shards.
-    peer_tiles = ranks - 1
-    directory_tiles = _ceil_div(ranks * shards, 128)
-    ready_groups = _ceil_div(shards, 4)
-    ring_work = rings * (pitch + 128 * (peer_tiles + directory_tiles + ready_groups))
-    # The ordinary S4 dirty trigger is at least the 1024-aligned logical
-    # shard size, but a nearly full bank can become ready sooner. Estimate
-    # using a balanced A/B split and an unpruned wave of candidates.
-    dirty_trigger = max(_ceil_div(resident, 1024) * 1024,
-                        1 << (max(resident, live_per_ring).bit_length() - 2))
-    ready = clean_ready_threshold(capacity=bank, logical_shards=shards,
-                                  stream3_batch=live_per_ring)
-    dirty = max(1, min(dirty_trigger, ready - resident // 2))
-    jobs = shards * _ceil_div(_ceil_div(frontier * moves, shards), dirty)
-    merge_width = next_power_of_two(min(bank, resident + dirty))
-    merge_tiles = _ceil_div(merge_width, 128)
-    s4_work = jobs * (merge_width + merge_tiles * merge_tiles.bit_length())
-    final_scan = 2 * shards * bank
-    delivery = next_power_of_two(min(beam, final_scan))
-    # Non-power-of-two routing hashes use serial remainder, and large
-    # directories fall back to repartitioning the received owner segments.
-    slow_route = int(bool(shards & (shards - 1))) + int(ranks * shards > 512)
-    # These lane counts are a heuristic, not measured per-depth seconds.
-    return (slow_route, ring_work + s4_work + final_scan + delivery,
-            _resident_bytes(shards, bank), rings)
+def _window_size(rings):
+    """Fewest supported launches, then least padding at that launch count."""
+    launches = _ceil_div(rings, MAX_RINGS_PER_CONSUME)
+    return _ceil_div(rings, launches)
 
 
-def _paged_eight_rank_cost(work, *, shards, bank, parents):
-    """Prefer the v5e-8 bulk layouts before comparing estimated lane work.
+def _chunk_size(frontier, ranks, reuse_frontier):
+    # The ordinary variable-span wire admits power-of-two chunks. A balanced
+    # destination gets about frontier/ranks requests per source. Larger skew
+    # is streamed over additional epochs, never dropped or used as a cap.
+    limit = MAX_VARIABLE_CHUNK
+    if reuse_frontier:
+        # Keep the incoming wave eligible for deferred response staging.
+        per_peer = MAX_DEFERRED_RESPONSE_ROWS // ranks
+        limit = min(limit, 1 << (per_peer.bit_length() - 1))
+    return max(128, min(limit, next_power_of_two(_ceil_div(frontier, ranks))))
 
-    The packed runs in TPU_PORT_LEDGER used 256 parents with 512K siblings
-    and then 1M siblings on 64 shards. A 2M sibling on 32 shards extended
-    capacity; 4M failed at consumer load. The estimator counts lanes but
-    cannot price that program/scratch jump. Do not extrapolate across it
-    just because fewer shards reduce the directory work.
+
+def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window, resident):
+    """Uncalibrated lane passes, solely for ordering unmeasured legal shapes.
+
+    Include the last padded scorer window, S3 fan-out and directory tiles,
+    bit-serial shard routing, the clean+dirty working set and the final scan.
+    The balanced, unpruned traffic assumption never authorizes an append.
     """
-    slow_route, *lane_cost = work
-    beyond_measured_banks = max(0, bank - (1 << 21))
-    # S32/B512K and S64/B1M are established families. Allow S32/B1M
-    # between them, but avoid assigning the same total A/B storage to
-    # fewer, much wider sibling sorts. Keep the 2M tier available when a
-    # full P256 ring no longer fits. The ordinary reserve still decides fit.
-    ordinary_bank = (1 << 20) if shards >= 32 else (1 << 19)
-    return (beyond_measured_banks, slow_route, abs(parents - 256),
-            bank > ordinary_bank, *lane_cost)
+    rings = _ceil_div(live_rows, parents)
+    windows = _ceil_div(rings, window)
+    slots = windows * window * parents
+    live = parents * moves
+    pitch = next_power_of_two(live)
+    directory = _ceil_div(ranks * shards, 128)
+    ready_groups = _ceil_div(shards, 4)
+    # beam_hash._mod walks all bits of the 64-bit distribution for
+    # non-power-of-two moduli. The mask path only visits each lane once.
+    route_passes = 64 if shards & (shards - 1) else 1
+    route = rings * (pitch * route_passes + 128 * (ranks - 1 + directory + ready_groups))
+    # Both the producer and the consumer have a partial final window.
+    candidate = slots * moves + rings * pitch + route
+    logical = _ceil_div(beam, ranks * shards * 1024) * 1024
+    trigger = max(logical, 1 << (max(logical, live).bit_length() - 2))
+    ready = clean_ready_threshold(capacity=bank, logical_shards=shards, stream3_batch=live)
+    dirty = max(1, min(trigger, ready - _ceil_div(resident, 2)))
+    per_shard = _ceil_div(live_rows * moves, shards)
+    jobs = _ceil_div(per_shard, dirty)
+    width = next_power_of_two(min(bank, resident + min(per_shard, dirty)))
+    # A staged ordered merge has one pass per binary distance. This is a
+    # proxy, not a model of the compiler's sort implementation or seconds.
+    merge = jobs * shards * width * (width.bit_length() - 1)
+    scan = 2 * shards * bank
+    delivery = next_power_of_two(min(beam, scan))
+    return candidate + merge + scan + delivery, windows, slots, rings
+
+
+def _full_layer_limit(beam, moves, depth):
+    """Optimistic count of full *inputs* starting from one root."""
+    count = 1
+    if moves == 1 and beam > 1:
+        return 0
+    while depth and count < beam:
+        count *= moves
+        depth -= 1
+    return depth
 
 
 @dataclass(frozen=True)
@@ -234,10 +248,73 @@ class PermutationSearchGeometry:
     device_memory_phases: tuple[tuple[str, int], ...] = ()
 
 
+@dataclass(frozen=True)
+class GeometryTiming:
+    """Matched, target-local ready timings for one previously admitted plan.
+
+    Supply one comparison at a time, control first. Each observation is an
+    untraced, compilation-free synchronized K -> K sample, ordered by input.
+    Its identity covers the same live score keys, ordered states and history
+    through replay. Charge the next use's non-steady costs once, including
+    compilation/load, calibration, ramp and any paid change of plan. Do not
+    charge a sunk compile again when its executable is already resident.
+    """
+    geometry: PermutationSearchGeometry
+    startup_seconds: float
+    layer_seconds: tuple[float, ...]
+    sample_ids: tuple
+    peak_bytes_by_rank: tuple[int, ...]
+    target: object
+
+
+def _measured_choice(timings, *, target, viable, forward_depth, moves, beam, exposure):
+    """Use paired evidence only. Never launch a speculative compilation here."""
+    if not timings or target is None or forward_depth is None:
+        return None
+    limit = _full_layer_limit(beam, moves, forward_depth)
+    if not limit:
+        return None
+    # With unknown early termination, demand dominance for every horizon,
+    # including a search stopping before saturation. Paired differences
+    # are affine, so their two endpoints suffice. A caller with measured
+    # exposure can instead supply its expectation conditional on this task.
+    horizons = (0, limit) if exposure is None else (min(limit, exposure),)
+    if horizons[-1] == 0:
+        return None
+    def eligible(t):
+        return (t.target == target and t.sample_ids and all(t.sample_ids)
+                and len(t.sample_ids) == len(t.layer_seconds)
+                and isfinite(t.startup_seconds) and t.startup_seconds >= 0
+                and all(isfinite(x) and x > 0 for x in t.layer_seconds)
+                and len(t.peak_bytes_by_rank) == t.geometry.rank_count
+                and all(type(x) is int and x > 0 for x in t.peak_bytes_by_rank)
+                and viable(t))
+
+    reference = timings[0]
+    if not eligible(reference):
+        return None
+    # With no defensible prior over different input mixes, do not promote
+    # a plan whose advantage disappears under reweighting the matched rows.
+    # Rank robust improvements by empirical expected total cost.
+    chosen = reference
+    def cost(t):
+        return t.startup_seconds + horizons[-1] * fmean(t.layer_seconds)
+    for trial in timings[1:]:
+        if (trial.sample_ids != reference.sample_ids or not eligible(trial)
+                or cost(trial) >= cost(chosen)):
+            continue
+        if all(trial.startup_seconds + n * later <= reference.startup_seconds + n * earlier
+               for n in horizons
+               for later, earlier in zip(trial.layer_seconds, reference.layer_seconds, strict=True)):
+            chosen = trial
+    return chosen.geometry
+
+
 def plan_permutation_search_geometry(
         *, rank_count, beam_width, move_count, state_width, parents_per_slot=None,
         shard_count=None, rings_per_consume=None, final_chunk_width=None,
-        hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False):
+        hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False,
+        geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -269,7 +346,7 @@ def plan_permutation_search_geometry(
     alignment = 128 // gcd(128, move_count)
     if parents_per_slot is not None and (type(parents_per_slot) is not int
             or parents_per_slot < alignment or parents_per_slot % alignment
-            or parents_per_slot * move_count > 16384):
+            or parents_per_slot * move_count > MAX_CANDIDATE_CAPACITY):
         raise ValueError('parents_per_slot * move_count must be a multiple of 128 in [128, 16384]')
     if shard_count is not None and (type(shard_count) is not int or not 1 <= shard_count <= MAX_LOGICAL_SHARDS):
         raise ValueError(f'shard_count must be in [1, {MAX_LOGICAL_SHARDS}]')
@@ -293,121 +370,95 @@ def plan_permutation_search_geometry(
             f'beam {beam_width} needs at least {frontier_bytes + weights_bytes:,} bytes per '
             f'rank for {layout} and weights, budget {hbm_budget_bytes:,}')
 
-    if shard_count is None:
-        initial_shards = min(64, (frontier_capacity + 4095) // 4096)
-        shard_options = (initial_shards, *range(initial_shards - 1, 0, -1),
-                         *range(initial_shards + 1, MAX_LOGICAL_SHARDS + 1))
-    else:
-        shard_options = (shard_count,)
+    if final_chunk_width is not None and (
+            type(final_chunk_width) is not int or final_chunk_width < 128
+            or final_chunk_width & (final_chunk_width - 1)):
+        raise ValueError('final_chunk_width must be a power of two of at least 128')
+    if forward_depth is not None and (type(forward_depth) is not int or forward_depth < 0):
+        raise ValueError('forward_depth must be a nonnegative integer')
+    if expected_full_layers is not None and (
+            type(expected_full_layers) not in (int, float)
+            or not isfinite(expected_full_layers) or expected_full_layers < 0):
+        raise ValueError('expected_full_layers must be finite and nonnegative')
 
-    # Only rank alternative shards for the large, single-arena Cube555
-    # profile. The planner is arithmetic-only; this is a v5e-derived prior,
-    # not a claim that the caller's device or executable has been measured.
-    paged_bulk = (reuse_frontier and rank_count == 8 and shard_count is None
-                  and shard_options[0] == 64 and rings_per_consume in (None, 16)
-                  and final_chunk_width in (None, 4096))
-
-    large = local_beam >= 4096
+    shard_options = range(1, MAX_LOGICAL_SHARDS + 1) if shard_count is None else (shard_count,)
+    # The last legal ring is set by the pitch and row alignment. For the
+    # structural fallback discard widths beyond a single complete input.
+    # Manual and measured widths can still request larger padded shapes.
+    last_parent = MAX_CANDIDATE_CAPACITY // move_count // alignment * alignment
+    largest_useful = min(last_parent, _ceil_div(local_beam, alignment) * alignment)
+    parents_options = (range(alignment, largest_useful + 1, alignment)
+                       if parents_per_slot is None else (parents_per_slot,))
+    chunk = final_chunk_width or _chunk_size(frontier_capacity, rank_count, reuse_frontier)
     wave_per_parent = rank_count * move_count
-    target_parents = 448 if large else (min(local_beam, 128) + alignment - 1) // alignment * alignment
-    target_parents = min(target_parents, 16384 // move_count)
-    preferred_parents = min(128, target_parents) // alignment * alignment
-    if parents_per_slot is not None:
-        preferred_parents = target_parents = parents_per_slot
-
-    best = None
-    best_cost = None
     phase_refusal = None
+    peaks = {}
 
-    def phase_fits(shards, bank):
+    def admitted(shards, parents):
         nonlocal phase_refusal
-        phases = _device_array_phases(
-            rank_count=rank_count, move_count=move_count, state_width=state_width,
-            frontier_capacity=frontier_capacity, beam_width=beam_width,
-            shards=shards, bank=bank, weights_bytes=weights_bytes,
-            reuse_frontier=reuse_frontier)
-        peak = max(phases, key=lambda phase: phase[1])
+        resident = _ceil_div(frontier_capacity, shards)
+        bank = next_power_of_two(resident + wave_per_parent * parents)
+        if bank > _record_bank_limit(rank_count, shards):
+            return None
+        if (reuse_frontier and uses_split_paged_selection_geometry(shards, bank, beam_width)
+                and min(beam_width, 2 * shards * bank) > 1 << 30):
+            return None
+        if (shards, bank) not in peaks:
+            phases = _device_array_phases(
+                rank_count=rank_count, move_count=move_count, state_width=state_width,
+                frontier_capacity=frontier_capacity, beam_width=beam_width,
+                shards=shards, bank=bank, weights_bytes=weights_bytes,
+                reuse_frontier=reuse_frontier)
+            peaks[shards, bank] = max(phases, key=lambda phase: phase[1])
+        peak = peaks[shards, bank]
         if hbm_budget_bytes is not None and peak[1] > hbm_budget_bytes:
             if phase_refusal is None or peak[1] < phase_refusal[1]:
                 phase_refusal = peak
+            return None
+        return resident, bank, peak[1]
+
+    def viable(timing):
+        plan = timing.geometry
+        if (plan.rank_count != rank_count or plan.beam_width != beam_width
+                or plan.frontier_capacity != frontier_capacity
+                or plan.frontier_arena_count != arena_count
+                or plan.frontier_storage_bytes_per_row != storage_width
+                or plan.shard_count not in shard_options
+                or plan.parents_per_slot not in range(alignment, last_parent + 1, alignment)
+                or plan.max_live_candidates != plan.parents_per_slot * move_count
+                or not 1 <= plan.rings_per_consume <= MAX_RINGS_PER_CONSUME
+                or plan.final_chunk_width < 128 or plan.final_chunk_width & (plan.final_chunk_width - 1)
+                or parents_per_slot not in (None, plan.parents_per_slot)
+                or rings_per_consume not in (None, plan.rings_per_consume)
+                or final_chunk_width not in (None, plan.final_chunk_width)
+                or (hbm_budget_bytes is not None and max(timing.peak_bytes_by_rank) > hbm_budget_bytes)):
             return False
-        return True
+        bounds = admitted(plan.shard_count, plan.parents_per_slot)
+        return bounds is not None and bounds[:2] == (plan.resident_reserve, plan.bank_capacity)
 
-    def work(count, capacity, parents, reserve):
-        return _large_geometry_cost(
-            ranks=rank_count, beam=beam_width, frontier=frontier_capacity,
-            moves=move_count, shards=count, bank=capacity, parents=parents,
-            resident=reserve)
-
-    for shards in shard_options:
-        resident = (frontier_capacity + shards - 1) // shards
-        max_bank = _record_bank_limit(rank_count, shards)
-        if hbm_budget_bytes is not None:
-            available = hbm_budget_bytes - fixed_bytes
-            bytes_per_bank_entry = _resident_bytes(shards, 1) - _resident_bytes(shards, 0)
-            max_bank = min(max_bank, (available - _resident_bytes(shards, 0)) // bytes_per_bank_entry)
-        minimum_bank = next_power_of_two(resident + wave_per_parent * minimum_parents)
-        if minimum_bank > max_bank:
-            continue
-        preferred_bank = next_power_of_two(resident + wave_per_parent * preferred_parents)
-        physical_limit = 1 << (max_bank.bit_length() - 1)
-        bank_limit = min(physical_limit, max(preferred_bank, 65536) if large else preferred_bank)
-        largest = min(target_parents, (bank_limit - resident) // wave_per_parent)
-        parents = largest // alignment * alignment
-        bank = next_power_of_two(resident + wave_per_parent * parents)
-        if (shards == shard_options[0] and (shard_count is not None or bank <= 65536)
-                and phase_fits(shards, bank)):
-            best = shards, resident, parents, bank
-            # For paged Cube555, two directory tiles can leave less than
-            # one lane tile free after reserving an unpruned eight-rank wave.
-            # Compare one directory tile at the same ring size before
-            # accepting that small-bank shortcut. Keep manual axes intact.
-            if (reuse_frontier and 128 % rank_count == 0 and not maximum_requested
-                    and shard_count is None and parents_per_slot is None
-                    and 128 < rank_count * shards <= 256
-                    and bank - resident - wave_per_parent * parents < 128):
-                compact = 128 // rank_count
-                rows = _ceil_div(frontier_capacity, compact)
-                needed = rows + wave_per_parent * parents
-                deeper = next_power_of_two(needed)
-                # The compact directory is already power-of-two. Require
-                # its lane work to fit even without a slow-route penalty.
-                if (needed + 128 <= deeper <= _record_bank_limit(rank_count, compact)
-                        and phase_fits(compact, deeper)):
-                    # The measured deeper-bank tradeoff exchanges padded work
-                    # for fewer launches. At the same S2 pitch, widen only if
-                    # both window count and the number of scored slots improve
-                    # or stay flat. Do not key the choice to a benchmark K.
-                    window = rings_per_consume or (16 if large else 1)
-                    candidate = parents
-                    if rows + wave_per_parent * target_parents + 128 <= deeper:
-                        candidate = target_parents
-                    pitch = next_power_of_two(candidate * move_count)
-                    upper = min(pitch // move_count, (deeper - rows) // wave_per_parent)
-                    windows = _ceil_div(frontier_capacity, window * candidate)
-                    for wider in range(upper // alignment * alignment, candidate, -alignment):
-                        batches = _ceil_div(frontier_capacity, window * wider)
-                        if batches < windows and batches * wider <= windows * candidate:
-                            candidate = wider
-                            break
-                    baseline = work(shards, bank, parents, resident)[1]
-                    # Compare the equal-ring directory change as well as the
-                    # actual wider candidate. Either can justify a deeper bank.
-                    if min(work(compact, deeper, p, rows)[1]
-                           for p in (parents, candidate)) <= baseline:
-                        best = compact, rows, candidate, deeper
-            break
-        largest = min(target_parents, (physical_limit - resident) // wave_per_parent)
-        for parents in range(minimum_parents, largest + 1, alignment):
-            bank = next_power_of_two(resident + wave_per_parent * parents)
-            if not phase_fits(shards, bank):
-                continue
-            cost = work(shards, bank, parents, resident)
-            if paged_bulk:
-                cost = _paged_eight_rank_cost(cost, shards=shards, bank=bank, parents=parents)
-            if best_cost is None or cost < best_cost:
-                best = shards, resident, parents, bank
-                best_cost = cost
+    chosen = _measured_choice(
+        geometry_timings, target=timing_target, viable=viable, forward_depth=forward_depth,
+        moves=move_count, beam=beam_width, exposure=expected_full_layers)
+    best = None
+    best_cost = None
+    if chosen is not None:
+        best = (chosen.shard_count, chosen.resident_reserve, chosen.parents_per_slot,
+                chosen.bank_capacity, chosen.rings_per_consume, chosen.final_chunk_width)
+    else:
+        for shards in shard_options:
+            for parents in parents_options:
+                bounds = admitted(shards, parents)
+                if bounds is None:
+                    continue
+                resident, bank, peak = bounds
+                window = rings_per_consume or _window_size(_ceil_div(local_beam, parents))
+                work = _layout_work(
+                    ranks=rank_count, beam=beam_width, live_rows=local_beam, moves=move_count,
+                    shards=shards, bank=bank, parents=parents, window=window, resident=resident)
+                cost = (*work, peak, shards, parents)
+                if best_cost is None or cost < best_cost:
+                    best = shards, resident, parents, bank, window, chunk
+                    best_cost = cost
     if best is None:
         budget = '' if hbm_budget_bytes is None else f' within {hbm_budget_bytes:,} bytes per rank'
         reason = (
@@ -437,31 +488,14 @@ def plan_permutation_search_geometry(
                            f'(pinned axes: {pinned}; automatic axes: {automatic}; '
                            'excludes XLA scratch and execution peaks)')
         raise ValueError(reason)
-    shard_count, resident_reserve, planned_parents, bank_capacity = best
-    # The large-bank measurements favor fewer launches when the resident
-    # prefix dominates the bank. Use space for a second unpruned wave as a
-    # preference for widening, never as a requirement for a legal search.
-    # Request 2 remains responsible for actual live skew in either layout.
-    if (paged_bulk and not maximum_requested and parents_per_slot is None
-            and bank_capacity // 2 < resident_reserve
-            and planned_parents < target_parents
-            and resident_reserve + 2 * wave_per_parent * target_parents <= bank_capacity):
-        planned_parents = target_parents
-    parents_per_slot = planned_parents
+    (shard_count, resident_reserve, parents_per_slot, bank_capacity,
+     rings_per_consume, final_chunk_width) = best
     max_live = parents_per_slot * move_count
     candidate_capacity = next_power_of_two(max_live)
     stream3 = make_stream3_capacity_plan(
         rank_count=rank_count, shard_count=shard_count, candidate_capacity=candidate_capacity,
         max_live_candidates=max_live, bank_capacity=bank_capacity,
         resident_reserve=resident_reserve)
-
-    if rings_per_consume is None:
-        rings_per_consume = 16 if large else 1
-    if final_chunk_width is None:
-        final_chunk_width = 4096 if large else 128
-    if (type(final_chunk_width) is not int or final_chunk_width < 128
-            or final_chunk_width & (final_chunk_width - 1)):
-        raise ValueError('final_chunk_width must be a power of two of at least 128')
 
     core_bytes = fixed_bytes + _resident_bytes(shard_count, bank_capacity)
     phases = _device_array_phases(

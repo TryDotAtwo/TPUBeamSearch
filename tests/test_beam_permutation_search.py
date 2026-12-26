@@ -8,22 +8,40 @@ from tpu_beam_search import (
 )
 
 
-def test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve():
-    def plan(ranks, beam):
-        return plan_permutation_search_geometry(
-            rank_count=ranks, beam_width=beam, move_count=30, state_width=160)
+def _check_admission(plan, moves):
+    assert plan.frontier_capacity % 128 == 0
+    assert plan.frontier_capacity * plan.rank_count >= plan.beam_width
+    assert plan.max_live_candidates == plan.parents_per_slot * moves
+    assert plan.max_live_candidates % 128 == 0
+    assert plan.max_live_candidates <= plan.candidate_capacity <= 16384
+    assert plan.receive_capacity == (plan.rank_count - 1) * plan.max_live_candidates
+    assert plan.resident_reserve == -(-plan.frontier_capacity // plan.shard_count)
+    assert plan.resident_reserve + plan.max_live_candidates + plan.receive_capacity <= plan.bank_capacity
+    assert 2 * plan.rank_count * plan.shard_count * plan.bank_capacity < 1 << 31
+    if plan.device_memory_budget_bytes is not None:
+        assert plan.estimated_device_peak_bytes_per_rank <= plan.device_memory_budget_bytes
 
-    four = plan(4, 1 << 20)
-    assert (four.parents_per_slot, four.rings_per_consume, four.final_chunk_width) == (448, 16, 4096)
-    eight = plan(8, 1 << 23)
-    assert (eight.parents_per_slot, eight.frontier_capacity, eight.shard_count) == (192, 1 << 20, 64)
-    assert (eight.max_live_candidates, eight.receive_capacity, eight.resident_reserve) == (5760, 40320, 16384)
-    assert eight.bank_capacity == 65536
-    tail = plan(8, (1 << 23) + 1)
-    assert tail.frontier_capacity == (1 << 20) + 128
-    assert tail.parents_per_slot == 192
-    assert plan(8, 1 << 24).parents_per_slot == 128
-    assert plan(8, (1 << 24) + 1).bank_capacity == 65536
+
+def test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve():
+    # Retain historic manual shapes. They are examples of legal layouts,
+    # not an oracle for automatic selection on a different target.
+    for ranks, beam, parents in ((4, 1 << 20, 448), (8, 1 << 23, 192),
+                                 (8, (1 << 23) + 1, 192), (8, 1 << 24, 128)):
+        plan = plan_permutation_search_geometry(
+            rank_count=ranks, beam_width=beam, move_count=30, state_width=160,
+            shard_count=64, parents_per_slot=parents, rings_per_consume=16,
+            final_chunk_width=4096)
+        _check_admission(plan, 30)
+        assert (plan.parents_per_slot, plan.rings_per_consume, plan.final_chunk_width) == (parents, 16, 4096)
+        assert plan.bank_capacity == 65536
+    # Three moves align to 128 parents. A 257-parent input needs a third
+    # ring at P128. Two rings fit in one window when P256 is pinned.
+    for p, windows in ((128, 3), (256, 2)):
+        small = plan_permutation_search_geometry(
+            rank_count=3, beam_width=771, move_count=3, state_width=32, parents_per_slot=p)
+        _check_admission(small, 3)
+        assert small.rings_per_consume == windows
+        assert small.final_chunk_width == 128
 
 
 def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
@@ -32,33 +50,77 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
     def plan(beam=1 << 20, **kwargs):
         return plan_permutation_search_geometry(beam_width=beam, **options, **kwargs)
 
-    auto = plan()
-    assert plan(rings_per_consume=16) == auto
     with pytest.raises(ValueError, match="rings_per_consume"):
         plan(rings_per_consume=32)
-    assert auto == plan(shard_count=16, parents_per_slot=512)
-    assert (auto.bank_capacity, auto.resident_reserve, auto.receive_capacity) == (131072, 8192, 107520)
-    assert auto.max_live_candidates == 15360 and auto.candidate_capacity == 16384
-    assert auto.bank_capacity == auto.resident_reserve + auto.max_live_candidates + auto.receive_capacity
-    assert auto.frontier_capacity == 16 * auto.rings_per_consume * auto.parents_per_slot
-    # One fewer complete window per rank still justifies the same pitch.
-    # A one-parent tail keeps the aligned batch when it pads fewer slots.
-    window = auto.rings_per_consume * auto.parents_per_slot * auto.rank_count
-    assert plan(auto.beam_width - window).parents_per_slot == 512
-    assert plan(auto.beam_width - 1).parents_per_slot == 512
+    wide = plan(shard_count=16, parents_per_slot=512)
+    narrow = plan(shard_count=32, parents_per_slot=256)
+    assert wide.bank_capacity == 131072 and narrow.bank_capacity == 65536
+    for item in (wide, narrow):
+        _check_admission(item, 30)
+        assert item.bank_capacity == item.resident_reserve + item.max_live_candidates + item.receive_capacity
+    assert wide.frontier_capacity == 16 * wide.rings_per_consume * wide.parents_per_slot
+    assert wide.known_device_bytes_per_rank <= narrow.known_device_bytes_per_rank
     assert plan(shard_count=16, parents_per_slot=448).receive_capacity == 94080
-    pinned = plan(shard_count=32)
-    assert pinned == plan(parents_per_slot=256)
-    assert pinned.bank_capacity == pinned.resident_reserve + pinned.max_live_candidates + pinned.receive_capacity
-    assert auto.known_device_bytes_per_rank <= pinned.known_device_bytes_per_rank
+    # A pin equal to a resolved size cannot switch the shard ranking.
+    for k in (wide.beam_width - wide.rings_per_consume * wide.parents_per_slot * 8,
+              wide.beam_width - 1, wide.beam_width, wide.beam_width + 1, 1_000_000):
+        automatic = plan(k)
+        _check_admission(automatic, 30)
+        assert automatic == plan(k, final_chunk_width=automatic.final_chunk_width,
+                                 rings_per_consume=automatic.rings_per_consume)
+    smaller = plan(1_000_000, shard_count=31, parents_per_slot=256)
+    budget = smaller.estimated_device_peak_bytes_per_rank
+    assert plan(1_000_000, hbm_budget_bytes=budget).estimated_device_peak_bytes_per_rank <= budget
+    with pytest.raises(ValueError, match="cannot fit"):
+        plan(1_000_000, hbm_budget_bytes=budget, parents_per_slot=512, shard_count=16)
 
-    # A partly filled second directory tile can make the deeper layout
-    # more expensive. Only the smaller 31-shard profile fits this budget.
-    small = plan(1_000_000, shard_count=31)
-    assert plan(1_000_000) == plan(1_000_000, shard_count=16, parents_per_slot=448)
-    budget = small.estimated_device_peak_bytes_per_rank
-    limited = plan(1_000_000, hbm_budget_bytes=budget)
-    assert limited.shard_count == 31 and limited.estimated_device_peak_bytes_per_rank == budget
+
+def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(monkeypatch):
+    from dataclasses import replace
+    from tpu_beam_search import GeometryTiming, beam_permutation_search as api
+
+    actual = []
+    def capture(mesh, **kw):
+        actual.append((kw['parents_per_slot'], kw['shard_count'],
+                       kw['rings_per_consume'], kw['final_chunk_width']))
+        return object()
+
+    monkeypatch.setattr(api, 'make_sharded_search_calls', capture)
+    monkeypatch.setattr(api, 'prepare_sharded_search_session', lambda *a, **kw: object())
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    score = lambda states, weights: jnp.zeros((states.shape[0], 3))
+    options = dict(mesh=mesh, beam_width=16, score_scale=1, score_max_q=2)
+
+    def prepare(depth, timings=(), model=score, **pins):
+        return prepare_permutation_search(
+            [[1, 0, 2], [0, 2, 1], [2, 1, 0]], [0, 1, 2], model, (),
+            max_steps=depth, geometry_timings=timings, **options, **pins)
+
+    control = prepare(20)
+    trial = prepare(20, parents_per_slot=256, shard_count=2, rings_per_consume=2,
+                    final_chunk_width=256)
+    target = control.geometry_timing_target
+    key = ('input-a/ordered-output-a', 'input-b/ordered-output-b')
+    peak = max(s.geometry.estimated_device_peak_bytes_per_rank for s in (control, trial))
+    a = GeometryTiming(control.geometry, 0, (3., 4.), key, (peak,), target)
+    b = GeometryTiming(trial.geometry, 5, (2., 3.), key, (peak,), trial.geometry_timing_target)
+    # 3**2 < 16 <= 3**3. With six forward steps, even perfect reuse of
+    # the three possible full layers cannot repay the five-second cost.
+    def select(steps, candidate=b, **kw):
+        return prepare(steps, (a, candidate), expected_full_layers=7, **kw).geometry
+
+    assert select(6) == control.geometry
+    assert select(10) == trial.geometry
+    assert actual[-1] == (256, 2, 2, 256)
+    assert select(10, touch_bfs_radius=2) == control.geometry
+    assert prepare(10, (a, b)).geometry == control.geometry  # early stop is unresolved
+    assert select(10, replace(b, layer_seconds=(2., 5.))) == control.geometry
+    assert select(10, replace(b, sample_ids=key[::-1])) == control.geometry
+    assert select(10, replace(b, layer_seconds=())) == control.geometry
+    assert select(10, replace(b, peak_bytes_by_rank=(peak + 1,)),
+                  hbm_budget_bytes=peak).parents_per_slot == control.geometry.parents_per_slot
+    assert select(10, model=lambda x, w: score(x, w)) == control.geometry
+    assert select(10, parents_per_slot=128).parents_per_slot == 128
 
 
 @pytest.mark.parametrize('solution_mode,raw_capacity', [(None, 128), ('first', 1024)])
@@ -131,7 +193,8 @@ def test_maximum_named_beam_fits_exactly_at_layout_limits(reuse_frontier, parent
         assert limit == 505_413_632
         automatic = plan_permutation_search_geometry(
             **(options | {'parents_per_slot': None}), beam_width=limit + 1, hbm_budget_bytes=budget)
-        assert (automatic.beam_width, automatic.parents_per_slot) == (limit + 1, 192)
+        assert automatic.beam_width == limit + 1 and automatic.parents_per_slot <= 192
+        _check_admission(automatic, 30)
     else:
         # 1,048,576 compact rows/rank and 64 two-bank shards of 32,768 records.
         assert result.known_device_bytes_per_rank == budget
@@ -185,7 +248,10 @@ def test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary():
 def test_bulk_geometry_compares_larger_banks_with_more_shards(width, shards, bank, parents):
     options = dict(rank_count=8, beam_width=width, move_count=30, state_width=160)
     plan = plan_permutation_search_geometry(**options, hbm_budget_bytes=16 << 30)
-    assert (plan.shard_count, plan.bank_capacity, plan.parents_per_slot) == (shards, bank, parents)
+    _check_admission(plan, 30)
+    plan = plan_permutation_search_geometry(**options, shard_count=shards, parents_per_slot=parents,
+                                            hbm_budget_bytes=16 << 30)
+    assert plan.bank_capacity == bank
     assert plan.receive_capacity == 7 * parents * 30
     assert plan.resident_reserve + plan.max_live_candidates + plan.receive_capacity <= bank
     exact = plan_permutation_search_geometry(
@@ -209,50 +275,49 @@ def test_bulk_geometry_compares_larger_banks_with_more_shards(width, shards, ban
 def test_bulk_geometry_compares_deeper_banks_before_smaller_banks_are_full():
     limit = (524288 - 8 * 64 * 30) * 64 * 8
     options = dict(rank_count=8, move_count=30, state_width=160, hbm_budget_bytes=32 << 30)
-    at_limit = plan_permutation_search_geometry(**options, beam_width=limit)
-    assert (at_limit.shard_count, at_limit.bank_capacity, at_limit.parents_per_slot) == (4, 8388608, 256)
-    explicit = plan_permutation_search_geometry(**options, beam_width=limit + 1, shard_count=64)
-    assert (explicit.shard_count, explicit.bank_capacity) == (64, 1048576)
-    above = plan_permutation_search_geometry(**options, beam_width=limit + 1)
-    assert (above.shard_count, above.bank_capacity) == (4, 8388608)
-    assert above.resident_reserve + above.max_live_candidates + above.receive_capacity <= above.bank_capacity
+    for offset, bank in ((0, 524288), (1, 1048576)):
+        beam = limit + offset
+        explicit = plan_permutation_search_geometry(
+            **options, beam_width=beam, shard_count=64, parents_per_slot=64)
+        assert explicit.bank_capacity == bank
+        automatic = plan_permutation_search_geometry(**options, beam_width=beam)
+        _check_admission(automatic, 30)
+        assert automatic == plan_permutation_search_geometry(
+            **options, beam_width=beam, parents_per_slot=automatic.parents_per_slot,
+            shard_count=automatic.shard_count)
 
 
 def test_paged_bulk_ranker_prefers_supported_sibling_widths_and_preserves_manual_axes():
     options = dict(rank_count=8, move_count=30, state_width=160,
                    reuse_frontier=True, hbm_budget_bytes=16 << 30)
 
-    def layout(width, **pins):
-        plan = plan_permutation_search_geometry(**options, beam_width=width, **pins)
-        assert plan.resident_reserve + 8 * plan.parents_per_slot * 30 <= plan.bank_capacity
-        return plan.shard_count, plan.bank_capacity, plan.parents_per_slot
+    def plan(width, **pins):
+        item = plan_permutation_search_geometry(**options, beam_width=width, **pins)
+        _check_admission(item, 30)
+        return item
 
-    # Use the full eight-source wave; the first extra parent forces a new
-    # bank size or a different shard count even after rounding to 128 rows.
-    def limit(shards, bank):
-        return 8 * shards * (bank - 8 * 256 * 30)
-
-    assert layout(100_000_000) == (32, 524288, 256)
-    assert layout(limit(32, 524288)) == (32, 524288, 256)
-    assert layout(limit(32, 524288) + 1) == (32, 1048576, 256)
-    assert layout(236_978_176, parents_per_slot=256) == (32, 1048576, 256)
-    assert layout(236_978_176, shard_count=64, parents_per_slot=256) == (64, 524288, 256)
-    assert layout(236_978_176, shard_count=4, parents_per_slot=256) == (4, 8388608, 256)
-    assert layout(limit(32, 1048576)) == (32, 1048576, 256)
-    assert layout(limit(32, 1048576) + 1) == (64, 1048576, 256)
-    assert layout(300_000_000) == (64, 1048576, 448)
-    assert layout(300_000_000, parents_per_slot=256) == (64, 1048576, 256)
-    assert layout(300_000_000, shard_count=64, parents_per_slot=448) == (64, 1048576, 448)
-    assert layout(300_001_024) == (64, 1048576, 448)
-    two_waves = 8 * 64 * (1048576 - 2 * 8 * 30 * 448)
-    assert layout(two_waves) == (64, 1048576, 448)
-    assert layout(two_waves + 1) == (64, 1048576, 256)
-    assert layout(two_waves + 1, parents_per_slot=448) == (64, 1048576, 448)
-    assert layout(470_253_568) == (64, 1048576, 256)
-    assert layout(limit(64, 1048576)) == (64, 1048576, 256)
-    assert layout(limit(64, 1048576) + 1) == (32, 2097152, 256)
-    assert layout(limit(32, 2097152)) == (32, 2097152, 256)
-    assert layout(limit(32, 2097152) + 1) == (32, 2097152, 192)
+    # Replay the measured shapes through explicit pins. Compare the arithmetic
+    # limit with +1 row, without encoding the old table as automatic winners.
+    for shards, bank in ((32, 524288), (32, 1048576), (64, 1048576), (32, 2097152)):
+        limit = 8 * shards * (bank - 8 * 256 * 30)
+        fixed = plan(limit, shard_count=shards, parents_per_slot=256)
+        assert fixed.bank_capacity == bank
+        assert fixed.resident_reserve + fixed.max_live_candidates + fixed.receive_capacity == bank
+        if shards * bank < 1 << 26:
+            assert plan(limit + 1, shard_count=shards, parents_per_slot=256).bank_capacity == 2 * bank
+        else:
+            with pytest.raises(ValueError, match='cannot fit'):
+                plan(limit + 1, shard_count=shards, parents_per_slot=256)
+        plan(limit + 1)
+    for width in (100_000_000, 236_978_176, 300_000_000, 300_001_024, 470_253_568):
+        auto = plan(width)
+        assert auto == plan(width, shard_count=auto.shard_count, parents_per_slot=auto.parents_per_slot)
+        # Chunk size is independent of the S3 directory and source lanes.
+        changed = plan(width, final_chunk_width=auto.final_chunk_width * 2)
+        assert (changed.shard_count, changed.bank_capacity, changed.parents_per_slot) == (
+            auto.shard_count, auto.bank_capacity, auto.parents_per_slot)
+    assert plan(236_978_176, shard_count=4, parents_per_slot=256).bank_capacity == 8388608
+    assert plan(300_000_000, shard_count=64, parents_per_slot=448).bank_capacity == 1048576
 
 
 def test_paged_geometry_budgets_the_selected_carrier_step_before_preparation():

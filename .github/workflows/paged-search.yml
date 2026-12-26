@@ -12,6 +12,9 @@ on:
       - 'tests/test_beam_frontier_scheduler.py'
       - 'benchmarks/beam_cube555_scale_physical_gate.py'
       - 'src/tpu_beam_search/beam_search_geometry.py'
+      - 'src/tpu_beam_search/beam_frontier_ring.py'
+      - 'src/tpu_beam_search/beam_final_exchange.py'
+      - 'src/tpu_beam_search/beam_stream3_capacity.py'
       - 'tests/test_beam_*paged*.py'
       - 'tests/test_beam_permutation_search.py'
       - 'tests/test_beam_checked_history_export.py'
@@ -34,6 +37,14 @@ jobs:
       - run: python -m pip install -e '.[test]' 'jax[cpu]==0.10.2'
       - run: >-
           python -m pytest -q -rs
+          tests/test_beam_permutation_search.py::test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve
+          tests/test_beam_permutation_search.py::test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon
+          tests/test_beam_permutation_search.py::test_maximum_named_beam_fits_exactly_at_layout_limits
+          tests/test_beam_permutation_search.py::test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary
+          tests/test_beam_permutation_search.py::test_bulk_geometry_compares_larger_banks_with_more_shards
+          tests/test_beam_permutation_search.py::test_bulk_geometry_compares_deeper_banks_before_smaller_banks_are_full
+          tests/test_beam_permutation_search.py::test_paged_geometry_budgets_the_selected_carrier_step_before_preparation
+          tests/test_beam_permutation_search.py::test_paged_geometry_larger_bank_keeps_the_complete_resident_and_peer_reserve
           tests/test_beam_permutation_search.py::test_paged_capacity_counts_compact_history_until_first_wide_tile
           tests/test_beam_final_paged_arena.py::test_paged_history_word_uses_safe_geometry_by_default
           tests/test_beam_final_paged_arena.py::test_paged_delivery_validates_full_intervals_then_replays_only_balance

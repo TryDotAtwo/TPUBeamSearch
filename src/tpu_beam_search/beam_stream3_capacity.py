@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 # The S3 directory has one count tile with a total followed by shard counts.
 MAX_LOGICAL_SHARDS = 127
+MAX_CANDIDATE_CAPACITY = 16384
 SIGNED_HISTOGRAM_LIMIT = (1 << 31) - 1
 # An exact union contains both sibling banks. Its signed prefixes and discarded
 # scatter ordinals admit the largest power of two below half the signed limit.
@@ -73,7 +74,7 @@ def make_stream3_capacity_plan(*, rank_count, candidate_capacity,
         raise ValueError("rank_count must be in [1,128]")
     if type(shard_count) is not int or not 1 <= shard_count <= MAX_LOGICAL_SHARDS:
         raise ValueError(f"shard_count must be in [1,{MAX_LOGICAL_SHARDS}]")
-    if (type(candidate_capacity) is not int or not 128 <= candidate_capacity <= 16384
+    if (type(candidate_capacity) is not int or not 128 <= candidate_capacity <= MAX_CANDIDATE_CAPACITY
             or candidate_capacity & (candidate_capacity - 1)):
         raise ValueError("candidate_capacity must be a power of two in [128,16384]")
     live_was_supplied = max_live_candidates is not None

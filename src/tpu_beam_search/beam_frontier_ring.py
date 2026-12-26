@@ -8,10 +8,13 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 
+MAX_RINGS_PER_CONSUME = 16
+
+
 def validate_rings_per_consume(width):
     """Keep the CLI, geometry planner and executable on the same window ABI."""
-    if type(width) is not int or not 1 <= width <= 16:
-        raise ValueError('rings_per_consume must be an integer in [1,16]')
+    if type(width) is not int or not 1 <= width <= MAX_RINGS_PER_CONSUME:
+        raise ValueError(f'rings_per_consume must be an integer in [1,{MAX_RINGS_PER_CONSUME}]')
 
 
 class FrontierRingInputs(NamedTuple):

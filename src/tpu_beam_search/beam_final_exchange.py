@@ -8,6 +8,9 @@ from .beam_remote_exchange import _bounded_transfer_tiles, _chunk_prefix_tiles
 from .beam_s5_request import make_s5_request_call
 
 
+MAX_VARIABLE_CHUNK = 16384
+
+
 def _make_final_chunk_exchange_128(mesh, *, planes, interpret=False):
     """Keep the accepted one-tile S5 transport ABI unchanged."""
     ranks = mesh.size
@@ -220,7 +223,7 @@ def make_final_chunk_exchange(mesh, *, planes, chunk_width=128, variable_tiles=F
             or type(planes) is not int or planes <= 0
             or type(chunk_width) is not int or chunk_width < 128
             or chunk_width % 128 or chunk_width & (chunk_width - 1)
-            or (variable_tiles and chunk_width > 16384)):
+            or (variable_tiles and chunk_width > MAX_VARIABLE_CHUNK)):
         raise ValueError('invalid final exchange geometry')
     if chunk_width == 128 and not variable_tiles:
         return _make_final_chunk_exchange_128(

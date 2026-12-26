@@ -10,7 +10,7 @@ from jax.sharding import PartitionSpec as P
 from .beam_final_chunk import IndexedFinalPayload
 from .beam_final_delivery_exchange import make_delivery_chunk_call
 from .beam_final_epoch_schedule import make_final_epoch_schedule
-from .beam_final_exchange import make_final_chunk_exchange
+from .beam_final_exchange import MAX_VARIABLE_CHUNK, make_final_chunk_exchange
 from .beam_final_group import _group_final_positions, scatter_final_payload
 from .beam_final_paged_arena import (
     PACKED_BYTES,
@@ -31,6 +31,7 @@ from .beam_history import COMPACT_HISTORY_VALID, compact_paged_history_enabled, 
 
 
 _UNWRITTEN = jnp.uint32(0xffffffff)
+MAX_DEFERRED_RESPONSE_ROWS = 32768
 
 
 class PagedFinalPlan(NamedTuple):
@@ -59,7 +60,7 @@ def _history_words(requests, rank):
 def _use_direct_response(ranks, capacity, chunk, include_balance_intervals, move_plan):
     """Match the packed response wire and variable-tile exchange contracts."""
     return (1 < ranks <= 128 and PACKED_BYTES == 96 and capacity > 0
-            and 128 <= chunk <= 16384 and not (chunk & (chunk - 1))
+            and 128 <= chunk <= MAX_VARIABLE_CHUNK and not (chunk & (chunk - 1))
             and include_balance_intervals and move_plan is not None)
 
 
@@ -160,7 +161,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             history_from_requests=True, interpret=interpret,
             # receive() immediately count-masks these private snapshots. Keep
             # the one-tile ABI and unsupported live-span widths unchanged.
-            _variable_request_tiles=128 < chunk <= 16384)
+            _variable_request_tiles=128 < chunk <= MAX_VARIABLE_CHUNK)
         return chunk, schedule, request_call
 
     def receive(request_call, prepared, request_intervals, epoch, bad,
@@ -270,7 +271,7 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         # No collective is conditional on the rank-local deficit.
         span = (min(ranks * chunk, max(128, capacity // 512 * 128))
                 if include_balance_intervals and move_plan is not None
-                and ranks > 1 and capacity <= 131072 and ranks * chunk <= 32768 else 0)
+                and ranks > 1 and capacity <= 131072 and ranks * chunk <= MAX_DEFERRED_RESPONSE_ROWS else 0)
         defer = (deficit & (quota - plan.local_count <= span)) if span else None
         if direct:
             # Only the state and target need to survive local page retirement.
