@@ -49,7 +49,7 @@ jobs:
           if [[ "$work" == portable && ( "$mode" == search || "$mode" == inspect ) ]]; then
             targets=$(jq -ce '.targets | select(type == "array" and length > 0 and
               (length == (unique | length)) and
-              all(.[]; .=="v5e4" or .=="v5e8" or .=="v6e4" or .=="v6e4east" or .=="v6e1east" or .=="v6e4south" or .=="v6e1asia" or .=="v6e4asia" or .=="v6e8asia" or .=="v5p8east") and
+              all(.[]; .=="v5e1" or .=="v5e4" or .=="v5e8" or .=="v6e4" or .=="v6e4east" or .=="v6e1east" or .=="v6e4south" or .=="v6e1asia" or .=="v6e4asia" or .=="v6e8asia" or .=="v5p8east") and
               ([.[] | select(startswith("v6e"))] | length <= 1))' ops/tpu/request.json)
           fi
           echo "workload=$work" >> "$GITHUB_OUTPUT"
@@ -186,11 +186,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # A matrix sibling may have timed out in the provider queue. Download
+      # only this exact runner's public artifact, never the private outbox.
       - uses: actions/download-artifact@v4
         with:
-          name: cube555-${{ matrix.target }}
+          pattern: cube555-${{ matrix.target }}
+          merge-multiple: true
           path: ${{ runner.temp }}/public
       - name: Publish the filtered measurements and read them back at the Hub commit
+        env:
+          MATRIX_RESULT: ${{ needs.cloud.result }}
         run: |
+          if [[ "$MATRIX_RESULT" == failure && ! -f "$RUNNER_TEMP/public/search.json" ]]; then
+            echo "No successful public search for $TPUBS_TARGET"
+            exit 0
+          fi
           python3 -m pip install --quiet --disable-pip-version-check 'huggingface_hub>=1,<2'
           python3 ops/tpu/publish.py

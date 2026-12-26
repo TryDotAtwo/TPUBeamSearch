@@ -15,6 +15,7 @@ PROJECT = "tpubeamsearch"
 # devices, graph and allocations inside the installed command.
 TARGETS = {
     "default": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
+    "v5e1": ("us-west4-a", "v5litepod-1", "v2-alpha-tpuv5-lite", 1),
     "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite", 4),
     "v5e8": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
     "v6e1asia": ("asia-northeast1-b", "v6e-1", "v2-alpha-tpuv6e", 1),
