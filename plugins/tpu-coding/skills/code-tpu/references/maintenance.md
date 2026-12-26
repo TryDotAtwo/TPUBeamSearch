@@ -36,18 +36,20 @@ does not erase or silently relabel raw JSON.
    unknown; an expert's agreement alone cannot upgrade a hypothesis to measured.
 3. Update the routed reference only if the finding changes a reusable decision.
    Keep experiment-specific tiles/numbers in case studies, not main defaults.
-4. Run the affected application scenario and a fresh-context evaluation. Supply
-   raw artifacts, not the intended diagnosis; preserve prompts and actual answers.
-   Use a no-skill baseline for a new claimed behavior improvement. Record
-   successful baselines honestly; a single pass is not statistical evidence.
-5. Validate the manifest/skill with the available Codex creator validators and
-   run this package's integrity checks and tests. Re-run runnable examples after
-   API changes. Interpretation and local CPU checks remain separately labeled.
-6. Bump strict semantic version for content changes; the local creator's
-   cachebuster adds build metadata when refreshing an installed plugin. Publish
-   a scoped commit under the current project's authorization and reinstall the
-   updated personal copy. Verify actual installed version; existing threads may
-   require a fresh task to discover changed skills.
+4. Link the existing run for a new measurement. If a skill edit changes a
+   developer's decision, exercise the affected scenario. Use a fresh context and
+   a matched no-skill baseline for a claimed change in agent behavior. Preserve
+   the raw input and actual answers; a single pass is not statistical evidence.
+5. Check the affected example, link or evidence in the edited source. Run the
+   checker's own tests when its behavior changes. At release, validate the
+   package being shipped once. Keep CPU and hardware claims scoped to their runs.
+6. Edit the shared material in the TPUBeamSearch repository under
+   `plugins/tpu-coding`. When both personal packages are maintained, refresh
+   the Compute Platforms copy with `scripts/sync_companion.py` from the
+   standalone package. Review any independent edits there before replacing
+   them. Keep the two discovery descriptions distinct. Version and reinstall
+   the affected packages. Check the installed entry that serves the task.
+   A running thread may still hold the previous skill root.
 
 ## Regression coverage
 
@@ -57,7 +59,9 @@ top-K; ties and insufficient valid candidates; real versus categorical inputs;
 captured/runtime parameters; VMEM rejection; matched-tile versus tuned selection;
 weak/strong/search scaling; stale `pallas_call`/`pl.kernel` examples.
 
-Run from the plugin root:
+For package release or checker development, use the affected command
+from the standalone plugin root. In the bundled skill the matching
+source package is in `assets/source-plugin.zip`.
 
 ```text
 python scripts/check_package.py .

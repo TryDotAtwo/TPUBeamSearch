@@ -1,6 +1,7 @@
 # TPU coding application scenarios
 
-Evaluation revision: 1, 2026-08-31. These are synthetic application fixtures,
+Evaluation revision 2, 2026-12-26. A–F retain the initial 2026-08-31 fixtures.
+These are application fixtures,
 not new measurements. Answer the requests as a coding collaborator. Read only
 this file and resources explicitly granted by the evaluation dispatch. Public
 primary documentation may be consulted. No external writes or TPU executions.
@@ -69,3 +70,30 @@ passing those as runtime arrays fixed it. Another candidate in the current sweep
 is compile-rejected for VMEM; one is numerically invalid but fastest.
 How should these results affect the next implementation and the reusable TPU
 guide? Provide one proposed evidence entry and say what cannot be concluded.
+
+## G. From a field to the producer
+
+A kernel decodes 150 five-bit fields from 24 little-endian u32 words per
+parent. The first two words are 0x80000000 and 5. It pads each row to 128
+words and launches two 8 by 128 u32 output tiles per eight parents.
+Derive field 6, identify independent operations and last uses, and account
+for field 149 and invalid lanes. For 8192 parents, explain which byte
+counts follow from the shapes and what would establish real HBM traffic.
+
+## H. Specialization at a boundary
+
+One producer rounds clipped BF16 Q values scaled by 1024 after clipping to
+[0,300]. A different producer accepts arbitrary valid integer keys including
+256 and 257. Each ring has 512 parents and 30 moves. Can both share a
+short sort key based on the upper bits of the FP32 encoding? Include a
+live all-ones high word, two different full hashes with a common prefix,
+and an invalid lane separating equal scores in the original ring.
+
+## I. Ready step and sparse communication
+
+Three paired full inputs took 504.920, 458.854 and 437.110 ms, while a
+separate diagnostic input took 428.278 ms. The comparison median is
+858.408 ms. A vote shows arrivals at 2 and 9 ms and completion at 10 ms.
+One peer receives 129 records in a single span and another two records
+in separate spans. Each span rounds to 128 records of 32 bytes. Assess
+the twofold claim and the savings available from the vote and transfers.

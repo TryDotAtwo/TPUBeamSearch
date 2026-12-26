@@ -200,6 +200,106 @@
       "checked_on": "2026-09-01",
       "recheck_when": "Kaggle CLI/API version, authentication method, visibility, owner, slug or output endpoint changes.",
       "regression_case": "Before resubmitting, verify quota/authentication, exact owner/slug, owner kernel list and event/log endpoints; use maximum-page bounded read-only output retries. Preserve partial terminal artifacts and never infer RUNNING or ERROR solely from this generic 403."
+    },
+    {
+      "id": "D-JAX-TRANSFER-AND-CACHE-BOUNDARIES",
+      "status": "documented",
+      "claim": "JAX asynchronous dispatch separates Python launch from completion. A device-to-host guard at disallow_explicit checks explicit and implicit transfers on accelerators. Persistent cache lookup depends on the lowered program and runtime and device configuration.",
+      "scope": "JAX documented execution and guard interfaces. CPU device fetches are exempt from the guard. Prove the transfer boundary and its speed on the actual accelerator and caller.",
+      "source_urls": [
+        "https://docs.jax.dev/en/latest/async_dispatch.html",
+        "https://docs.jax.dev/en/latest/transfer_guard.html",
+        "https://docs.jax.dev/en/latest/persistent_compilation_cache.html"
+      ],
+      "checked_on": "2026-11-21",
+      "recheck_when": "Backend, runtime, sharding, host publication path, or compile flags change.",
+      "regression_case": "Use a warmed saturated search interval, synchronize returned device arrays, reject an injected explicit transfer, and record actual cache hits and device timeline."
+    },
+    {
+      "id": "D-JAX-DYNAMIC-SLICE-ADJUSTS-START",
+      "status": "documented",
+      "claim": "JAX dynamic_slice adjusts a requested start when its static window would extend past the physical array.",
+      "scope": "Behavior documented by JAX and reproduced on the CPU local frontier-gather entry point. This does not measure accelerator performance.",
+      "source_urls": [
+        "https://docs.jax.dev/en/latest/_autosummary/jax.lax.dynamic_slice.html"
+      ],
+      "checked_on": "2026-11-21",
+      "recheck_when": "Frontier allocation, gather primitives, tile shape or padding changes.",
+      "regression_case": "With distinguishable 1,025 physical rows and 256-row windows, the first live lane of the last window must contain row 1,024 and retain absolute ID 1,024. Include a smaller-than-window allocation if supported."
+    },
+    {
+      "id": "D-DONATION-LOOP-COPIES",
+      "status": "documented",
+      "claim": "XLA input/output aliasing and runtime buffer donation describe reuse at the program boundary. Internal loop traffic requires inspecting the compiled body.",
+      "scope": "XLA aliasing contract. The number of internal copies and any timing benefit depend on the compiled workload.",
+      "source_urls": ["https://openxla.org/xla/aliasing","https://docs.jax.dev/en/latest/buffer_donation.html"],
+      "checked_on": "2026-12-02",
+      "recheck_when": "The aliasing contract changes or a new lowering changes the loop copies.",
+      "regression_case": "For a conditional buffer update, check state on accepted and rejected work and collective participation. Use the optimized body and a warmed full-step timing to test a proposed copy reduction."
+    },
+    {
+      "id": "D-BLOCKSPEC-INDEXING",
+      "status": "documented",
+      "claim": "Default blocked BlockSpec index maps return block coordinates. Pallas multiplies them by the block shape once to find element starts.",
+      "scope": "JAX Pallas default blocked indexing. Explicit element indexing and explicit DMA slices follow their own API.",
+      "source_urls": [
+        "https://docs.jax.dev/en/latest/pallas/grid_blockspec.html#blockspec-a-k-a-how-to-chunk-up-inputs"
+      ],
+      "checked_on": "2026-11-20",
+      "recheck_when": "Indexing mode, DMA path, block shape, axis order or runtime changes.",
+      "regression_case": "For shape (24, 384) tiled by (8, 128), blocks (0, 0), (1, 1) and (2, 2) start at (0, 0), (8, 128) and (16, 256). Check sampled payloads and a masked partial tail."
+    },
+    {
+      "id": "D-COLLECTIVE-SOURCE-ORDER",
+      "status": "documented",
+      "claim": "An ungrouped JAX all_gather returns contributions in mesh-axis rank order at each receiver. An indexed consumer should apply the source ordering of the actual transport.",
+      "scope": "JAX lax.all_gather with axis_index_groups=None. A custom DMA exchange can expose a different wire order. An equal sum cannot validate source-rank order.",
+      "source_urls": [
+        "https://docs.jax.dev/en/latest/_autosummary/jax.lax.all_gather.html"
+      ],
+      "checked_on": "2026-11-20",
+      "recheck_when": "Transport, grouping, mesh order, tiling, or consumer interpretation changes.",
+      "regression_case": "Gather four asymmetric less/equal pairs. Compare the complete source-keyed table at every receiver and verify contiguous exactly-once prefix coverage."
+    },
+    {
+      "id": "D-V5E-OPERATION-SCOPE",
+      "status": "documented",
+      "claim": "One v5e chip has one TensorCore with four MXUs, a vector unit and a scalar unit. JAX lists 128 MiB VMEM, 1 MiB SMEM and no SparseCore.",
+      "scope": "Published hardware capacities. Register allocation, active buffers, cost and instruction schedule depend on the lowered program.",
+      "source_urls": ["https://docs.cloud.google.com/tpu/docs/v5e", "https://docs.jax.dev/en/latest/pallas/tpu/hardware.html", "https://docs.jax.dev/en/latest/pallas/tpu/details.html"],
+      "checked_on": "2026-12-26",
+      "recheck_when": "Generation, compiler or execution mode changes.",
+      "regression_case": "Decode position 6 across two u32 words and distinguish the 8 by 128 logical tile from measured VREG use."
+    },
+    {
+      "id": "D-BF16-COMPARISON-RANK",
+      "status": "documented",
+      "claim": "Finite BF16 Q clipped to [0,300], scaled by 1024 and rounded to nearest even produces 1559 keys. A dense 11-bit rank preserves their order.",
+      "scope": "CPU enumeration and format argument in specialization.md. Applies to comparison only. No TPU speed result or production integration.",
+      "source_urls": ["https://github.com/TryDotAtwo/TPUBeamSearch/blob/8c022f6ea934074163a1cc3342819b9916a63fd0/src/tpu_beam_search/beam_score.py#L96-L115"],
+      "checked_on": "2026-12-26",
+      "recheck_when": "Quantization, actual producer dtype, endpoint, ensemble or consumer changes.",
+      "regression_case": "The live integer key 257 must fall back. Test a mixed prefix, a masked collision and a live all-ones high comparison word."
+    },
+    {
+      "id": "M-R8-READY-LAYER",
+      "status": "measured",
+      "claim": "Bounded pressure processing took 458.854 ms median. The matched participant took 858.408 ms. The 428.278 ms instrumented layer was outside acceptance.",
+      "scope": "Cube555 8 v5e, K1048576, P512 W16 S16, JAX 0.10.2, drain-live depths 6 to 8, ready history and sampled replay. The participant uses different selection rules.",
+      "source_urls": ["https://github.com/TryDotAtwo/TPUBeamSearch/blob/8c022f6ea934074163a1cc3342819b9916a63fd0/docs/TPU_PORT_LEDGER.md#L12423-L12500"],
+      "checked_on": "2026-12-26",
+      "recheck_when": "New executable or inputs, occupancy, history contract or different measurement boundary.",
+      "regression_case": "Keep depth 9 out of the median. Charge skew once. A ratio of 1.871 leaves the twofold target open."
+    },
+    {
+      "id": "M-R8-BATCH-KEY-DRIFT",
+      "status": "measured",
+      "claim": "On identical input rows two 8192-row calls and one 16384-row control disagreed on 839 of 12858390 live keys.",
+      "scope": "Cube555 split-score at depth 5. First observed output difference only. The internal operator responsible was not isolated.",
+      "source_urls": ["https://github.com/TryDotAtwo/TPUBeamSearch/blob/8c022f6ea934074163a1cc3342819b9916a63fd0/docs/TPU_PORT_LEDGER.md#L12369-L12384"],
+      "checked_on": "2026-12-26",
+      "recheck_when": "Changing scorer shape, graph or precision with a claim of equivalence.",
+      "regression_case": "Compare paired parent/action keys before selection. The first observed pair differs at 31360 versus 31744."
     }
   ]
 }

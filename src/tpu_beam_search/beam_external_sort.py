@@ -3,6 +3,8 @@
 Inter-tile passes exchange aligned blocks through HBM. Consecutive passes
 whose partners share a tile run together while the tile is in VMEM.
 """
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -712,6 +714,45 @@ def _pack_stream3_winners(words, payload, live, *, local_rank, world_size, inter
     return wire[:, :capacity], wire, local_count, peer_counts, controls
 
 
+def _rank11_stream3_order(words, keys, key_planes):
+    """Compare route7/hash32/rank11/lane14, with a full local fallback.
+
+    keys contains admitted rows (possibly compacted) and the original lane
+    as its last plane. Only that lane indexes the original candidate records.
+    """
+    sentinel = jnp.uint32(0xffffffff)
+    high, route, score, lane = keys[3], keys[4], keys[5], keys[6]
+    live = lane != sentinel
+    # BF16 Q clipped to [0,300] and scaled by 1024 produces integers
+    # representable in BF16. Keep 0..255 verbatim; 256 has code 0x4380.
+    # Fixed integer keys need not share this property (e.g. 256 vs 257).
+    bits = jax.lax.bitcast_convert_type(score.astype(jnp.float32), jnp.uint32)
+    fits = (score <= 307200) & ((bits & 0xffff) == 0) & (lane < 15360)
+    rank = jnp.where(score < 256, score, (bits >> 16) - jnp.uint32(0x4280))
+    hi = (route << 25) | (high >> 7)
+    lo = jnp.where(live, (high << 25) | (rank << 14) | lane, sentinel)
+    hi, lo = jax.lax.sort((hi, lo), num_keys=2, is_stable=False)
+
+    # A live hi can be all ones. Only lo reserves that code for padding.
+    present = lo != sentinel
+    ordinal = lo & jnp.uint32(0x3fff)
+    same = (hi[1:] == hi[:-1]) & ((lo[1:] >> 25) == (lo[:-1] >> 25))
+    # Check every adjacent pair in every prefix run before dropping repeats.
+    low = jnp.take(words[:3], ordinal.astype(jnp.int32), axis=1, mode='clip')
+    different = jnp.any(low[:, 1:] != low[:, :-1], axis=0)
+    alias = jnp.any(same & present[1:] & present[:-1] & different)
+
+    def exact():
+        ordered = _native_sort_keys(keys, key_planes)
+        return jnp.stack((ordered[4], ordered[6])), _first_sorted_group(ordered[:4])
+
+    def verified():
+        ordered = jnp.where(present[None], jnp.stack((hi >> 25, ordinal)), sentinel)
+        return ordered, jnp.pad(~same, (1, 0), constant_values=True)
+
+    return jax.lax.cond(jnp.any(live & ~fits) | alias, exact, verified)
+
+
 def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank,
                                  world_size, shard_count, valid_mask=None,
                                  ordinal_key_bounds=None, hash_prefix_min_width=None,
@@ -830,22 +871,31 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
         peer = jnp.zeros((world_size - 1, 128), jnp.uint32)
         return _neutral_records(wire_width), local, peer, peer
 
-    def generic():
+    def generic(*, rank11=False):
         key_parts = (words[:4], words[6:7])
         key_order = (4, 3, 2, 1, 0, 5, 6)
         if not implicit:
             key_parts += (payload,)
             key_order += (7,)
         keys = jnp.concatenate(key_parts)
+
+        def rank11_order(compact, planes):
+            with jax.named_scope('s3_checked_rank11'):
+                return _rank11_stream3_order(words, compact, planes)
+
         return _select_hash_winners(
             keys, live, key_order, widths,
-            lambda keys, survivor: pack(keys[4], keys[-1], survivor), empty,
+            lambda keys, survivor: pack(keys[0 if rank11 else 4], keys[-1], survivor), empty,
             interpret=interpret, prepare_sort=add_route, native_sort_limit=16384,
-            compact_by_sort=native_pack)
+            compact_by_sort=native_pack, native_order=rank11_order if rank11 else None)
 
     if ordinal_key_bounds is None:
         return generic()
     bins, pitch = ordinal_key_bounds
+    if (native_pack and (capacity, world_size, shard_count, bins, pitch)
+            == (16384, 8, 16, 307201, 15360)
+            and os.environ.get('TPUBS_EXPERIMENTAL_S3_RANK11') == '1'):
+        return generic(rank11=True)
     if not (0 < bins and 0 < pitch <= capacity and bins * pitch <= 0xffffffff):
         return generic()
 

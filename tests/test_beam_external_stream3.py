@@ -227,6 +227,89 @@ def test_directory_ordinal_key_matches_payload_order_and_falls_back(monkeypatch)
         assert np.any(wire[4] == pitch - 1)
 
 
+def test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup(monkeypatch):
+    capacity, pitch, bins = 16384, 15360, 307201
+    maximum = 0xffffffff
+    # Both route to owner 7, shard 15. For rank 2 this makes the packed
+    # high comparison word all ones, even for a live record.
+    for h0 in (21, 25):
+        lo, hi = h0 | (maximum << 32), (1 << 64) - 1
+        assert oracle(lo, hi, 0x243f6a8885a308d3) % 8 == 7
+        assert oracle(lo, hi, 0x13198a2e03707344) % 16 == 15
+    bits = np.arange(0x7f80, dtype=np.uint32)
+    q = (bits << 16).view(np.float32)
+    domain = np.unique(np.rint(np.minimum(q, np.float32(300)) * 1024).astype(np.uint32))
+    assert domain.size == 1559
+    words = np.zeros((8, capacity), np.uint32)
+    words[3] = words[4] = np.arange(capacity, dtype=np.uint32)
+    words[5] = 0x89abcdef
+    words[6] = np.resize(domain, capacity)
+    words[7] = words[4] % 30
+    for lane in (5, 127, pitch - 1):
+        words[:4, lane] = (21, maximum, maximum, maximum)
+        words[6, lane] = 307200
+    words[:4, 3] = (25, maximum, maximum, maximum)
+    words[6, 3] = 1
+    words[:4, 98] = words[:4, 8]
+    words[6, [8, 98]] = (258, 256)
+    words[6, 200] = maximum
+    words[6, pitch:] = maximum
+
+    def sender(w, valid, limit):
+        return module.pack_stream3_shard_directory(
+            w, None, jnp.array([capacity], jnp.uint32), limit,
+            local_rank=2, world_size=8, shard_count=16, valid_mask=valid,
+            ordinal_key_bounds=(bins, pitch))
+
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_S3_RANK11', raising=False)
+    mask = np.zeros((1, capacity), np.uint32)
+    limit = jnp.array([maximum], jnp.uint32)
+    baseline = jax.jit(sender).lower(words, mask, limit).compile()
+    # Distinguish a real short sort from an implementation always taking
+    # the exact branch. The callbacks observe the executed XLA branches.
+    seen = []
+    for name in ('_rank11_stream3_order', '_native_sort_keys'):
+        def observe(*args, fn=getattr(module, name), tag=name):
+            jax.debug.callback(lambda: seen.append(tag), ordered=True)
+            return fn(*args)
+        monkeypatch.setattr(module, name, observe)
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_S3_RANK11', '1')
+    # The switch is read when tracing. A fresh function avoids reusing
+    # the already traced baseline in this process.
+    candidate = jax.jit(lambda w, m, upper: sender(w, m, upper))
+
+    def check(records, maximum_score=maximum, *, fallback=False, empty=False):
+        upper = jnp.array([maximum_score], jnp.uint32)
+        actual = candidate(records, mask, upper)
+        for got, want in zip(actual, baseline(records, mask, upper), strict=True):
+            np.testing.assert_array_equal(got, want)
+        jax.effects_barrier()
+        expected = [] if empty else ['_rank11_stream3_order']
+        if fallback:
+            expected.append('_native_sort_keys')
+        assert seen == expected
+        seen.clear()
+        return np.asarray(actual[0])
+
+    check(words, empty=True)
+    for n in (2000, 4096, pitch):
+        mask[0, :n] = 1
+        mask[0, [3, 200]] = 0
+        mask[0, pitch - 1] = 1
+        wire = check(words)
+        np.testing.assert_array_equal(wire[4, wire[3] == maximum], [5])
+        np.testing.assert_array_equal(wire[4, wire[3] == 8], [98])
+
+    mask[0, 3] = 1
+    wire = check(words, fallback=True)
+    np.testing.assert_array_equal(wire[4, wire[3] == maximum], [5, 3])
+    mask[0, 3] = 0
+    words[6, 8] = 257  # Unchecked rank would tie 256 and incorrectly prefer lane 8.
+    wire = check(words, fallback=True)
+    np.testing.assert_array_equal(wire[4, wire[3] == 8], [98])
+    check(words, 256)  # The threshold removed the incompatible score.
+
+
 @pytest.mark.parametrize('word, value, collision_live', [
     pytest.param(0, 6, False, id='masked-prefix-alias'),
     pytest.param(0, 6, True, id='live-prefix-alias-low-word'),

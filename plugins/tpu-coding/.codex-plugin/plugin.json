@@ -1,7 +1,7 @@
 {
   "name": "tpu-coding",
-  "version": "0.1.1+codex.20260901195306",
-  "description": "Evidence-backed TPU coding with JAX and Pallas: layout, pipelines, numerical validation and benchmarking.",
+  "version": "0.2.0",
+  "description": "Design and validate JAX and Pallas programs from one TPU operation through distributed execution.",
   "author": {
     "name": "TPUBeamSearch contributors",
     "url": "https://github.com/TryDotAtwo/TPUBeamSearch"
@@ -18,7 +18,7 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "TPU Coding",
-    "shortDescription": "Code and validate TPU kernels with evidence.",
+    "shortDescription": "Trace TPU tiles from registers to ICI and the full step.",
     "longDescription": "A maintained technical skill for Python, JAX and Pallas on TPU. Covers runtime-specific layouts, memory lifetimes, numerical controls, ranking-aware validation, fair benchmarks and scoped experiment evidence. Includes lessons from TPUBeamSearch without treating one workload as universal.",
     "developerName": "TPUBeamSearch contributors",
     "category": "Developer Tools",

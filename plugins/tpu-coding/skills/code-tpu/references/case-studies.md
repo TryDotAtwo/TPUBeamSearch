@@ -1,5 +1,39 @@
 # TPUBeamSearch: scoped evidence, not defaults
 
+## Eight-device search
+
+On eight v5e chips at K=1,048,576 with 512 parents per rank per ring,
+16 rings per window and 16 storage shards per rank, the measured median
+of three matched full inputs changed from 515.776 to 458.854 ms after
+bounding the pressure drain. The comparison implementation took 858.408 ms
+with different selection and history semantics. The resulting speed ratio
+is 1.871. Reaching 2× requires 429.204 ms, about 29.65 ms less.
+The synchronized 428.278 ms diagnostic used a different input and extra
+timers. Substituting it would reverse the decision. Each measured step
+produced ready history. Replay sampled cross-rank paths. It cannot certify
+all backpointers.
+
+The competing batched histogram reached 479.568 ms and lost on every
+paired input. A different 24-bit hash-prefix experiment also lost against
+its matched control. The reports establish the elapsed times. They do
+not isolate collision handling, verification or sort as the cause.
+On the earlier traced build, exchanges and waits on rank 0 took 6.093 ms
+inside the consumer, and four pressure paths took 119.465 ms. The latter
+included dirty drain, exact A/B union and clean drain. Reuse the input
+and reattribute the remaining cost after changing the dominant branch.
+
+Two calls of 8,192 parents versus one of 16,384 changed 839 of 12,858,390
+live score keys at depth five with identical parent bytes. The first pair
+was 31,360 versus 31,744. A different batch shape is a numerical decision
+until the required comparison passes. The first differing internal
+operator remains unknown.
+
+[Paired results and attribution](https://github.com/TryDotAtwo/TPUBeamSearch/blob/8c022f6ea934074163a1cc3342819b9916a63fd0/docs/TPU_PORT_LEDGER.md#L12325-L12500)
+· [Comparison contract](https://github.com/TryDotAtwo/TPUBeamSearch/blob/8c022f6ea934074163a1cc3342819b9916a63fd0/docs/TPU_R8_COMPLETION.md)
+· [Shape-dependent comparison keys](specialization.md)
+
+## Earlier inference studies
+
 Audited 2026-08-31 and updated 2026-09-01. Historical runs used JAX 0.10.2; local arithmetic witnesses
 used CPU JAX 0.10.1. Some old reports inconsistently name TPU generations and
 JSON lacks `device_kind`. Keep that uncertainty; do not derive a hardware peak

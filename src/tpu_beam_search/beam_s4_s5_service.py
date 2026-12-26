@@ -9,7 +9,9 @@ from .beam_external_sort import pallas_external_stream4_dedup_batch
 from .beam_histogram_snapshot import histogram_version_width
 from .beam_s4_commit import make_s4_record_preparer, s4_batch_merge_widths, switch_s4_sort_width
 from .beam_s4_histogram import compact_score_histogram, score_histogram_width
-from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty_batch, sort_s4_batch
+from .beam_s4_merge import (
+    _compact_bands, clean_prefix_is_sorted, merge_sorted_dirty_batch, sort_s4_batch,
+)
 from .beam_s4_ready import s4_ready_choices
 from .beam_s4_service import claim_s4_job, commit_s4_job
 from .beam_s5_epoch import make_s5_epoch_call
@@ -25,17 +27,23 @@ _ORDINARY_PACKED_S4_DIRECT_RECONSTRUCTION = False
 
 def _writeback_s4_shards(a, b, hist_a, hist_b, records, histograms, transfers, *,
                          canonical_bank_tail, compact_histograms, interpret,
-                         packed_staging=False):
+                         packed_staging=False, filter_in_place=False):
     """Install completed siblings and histogram versions in disjoint shards."""
     bank_width = records.shape[-1]
     job_count, descriptor_rows, _ = transfers.shape
+    if filter_in_place and not (
+            canonical_bank_tail and compact_histograms and packed_staging
+            and job_count == 1 and descriptor_rows == 7
+            and records.shape == (1, 1, bank_width) and records.dtype == jnp.int32
+            and bank_width % 1024 == 0 and bank_width <= a.shape[-1]):
+        raise ValueError('in-place S4 filter requires one bounded ordered job')
     hist_width = histograms.shape[-1] - (
         128 * (job_count if packed_staging else 1) if compact_histograms else 0)
     bank_tile_width = min(1024, bank_width)
     hist_tile_width = min(4096, hist_width)
 
     def writeback(_a, _b, _ha, _hb, banks, histograms, descriptor, ao, bo, hao, hbo,
-                  bank_tile, hist_tile, count_tile, sem):
+                  bank_tile, hist_tile, count_tile, sem, *filter_tiles):
         job = pl.program_id(0)
         shard, slot, version, live, enabled = (
             descriptor[i, 0].astype(jnp.int32) for i in range(5))
@@ -77,6 +85,18 @@ def _writeback_s4_shards(a, b, hist_a, hist_b, records, histograms, transfers, *
             bank_end = ((live + 127) // 128) * 128 if canonical_bank_tail else bank_width
 
             def install_bank(out):
+                if filter_in_place:
+                    # Here banks carries only per-tile source ordinals. The
+                    # aliased output still holds the strictly ordered records.
+                    kept = descriptor[6, 0].astype(jnp.int32)
+
+                    @pl.when(kept != live)
+                    def filter_row():
+                        _compact_bands(out, banks, out, bank_tile, filter_tiles[0],
+                                       filter_tiles[1], sem, row=shard, order_row=job,
+                                       input_end=jnp.where(kept == 0, 0, live),
+                                       clear_end=bank_end)
+                    return
                 target = out.at[pl.ds(shard, 1), :, :]
                 copy_tiles(bank, target, bank_tile, bank_tile_width, bank_end)
 
@@ -106,14 +126,19 @@ def _writeback_s4_shards(a, b, hist_a, hist_b, records, histograms, transfers, *
                      jax.ShapeDtypeStruct(b.shape, b.dtype),
                      histogram_type(hist_a.shape, hist_a.dtype),
                      histogram_type(hist_b.shape, hist_b.dtype))
+    filter_scratch = ((pltpu.VMEM((1, 1, bank_tile_width), jnp.int32),
+                       pltpu.VMEM((1, 8, bank_tile_width), jnp.uint32))
+                      if filter_in_place else ())
     return pl.pallas_call(writeback,
         out_shape=output_shapes,
         in_specs=(hbm,) * 6 + (descriptor,), out_specs=(hbm,) * 4, grid=(job_count,),
         input_output_aliases={0: 0, 1: 1, 2: 2, 3: 3},
         scratch_shapes=(pltpu.VMEM((1, 8, bank_tile_width), jnp.uint32),
                         pltpu.VMEM((1, hist_tile_width), jnp.uint32),
-                        pltpu.VMEM((1, 128), jnp.uint32), pltpu.SemaphoreType.DMA),
-        interpret=interpret, name='beam_s4_shard_writeback')(
+                        pltpu.VMEM((1, 128), jnp.uint32), pltpu.SemaphoreType.DMA,
+                        *filter_scratch),
+        interpret=interpret, name=('beam_s4_ordered_filter_writeback' if filter_in_place
+                                   else 'beam_s4_shard_writeback'))(
             a, b, hist_a, hist_b, records, histograms, transfers)
 
 

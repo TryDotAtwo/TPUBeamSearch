@@ -1,4 +1,7 @@
 """Coordinated donor-style capacity admission immediately before Stream3."""
+from functools import partial
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -12,7 +15,7 @@ from .beam_histogram_snapshot import (
 )
 from .beam_s4_commit import s4_batch_merge_widths
 from .beam_s4_histogram import compact_score_histogram, score_histogram_width
-from .beam_s4_merge import clean_prefix_is_sorted, merge_sorted_dirty, sort_s4_batch
+from .beam_s4_merge import _tile_ordinals, clean_prefix_is_sorted, merge_sorted_dirty, sort_s4_batch
 from .beam_s4_s5_service import (
     _prepare_s4_batch_updates, _prepare_s4_merge_batch, _writeback_s4_shards,
 )
@@ -82,7 +85,21 @@ def _bounded_drain_fits(state, *, mode):
     return idle & in_range & (jnp.sum(jobs, dtype=jnp.uint32) <= room)
 
 
-def _drain_live_siblings(state, threshold, *, mode, bins, interpret):
+def _ordered_filter_plan(score, clean, cutoff, *, bins):
+    """Filter a strictly ordered prefix from scores alone, before moving rows."""
+    live = (jnp.arange(score.size, dtype=jnp.uint32) < clean) & (score <= cutoff)
+    # As in compact_score_histogram, the visible histogram has a count
+    # independent of the bank's count. Use actual scores even if the
+    # previously published histogram or inactive buffer was stale.
+    valid = live & (score < jnp.uint32(bins))
+    keys = jax.lax.sort(jnp.where(valid, score, jnp.uint32(0xffffffff)), is_stable=False)
+    count = jnp.zeros((128,), jnp.uint32).at[0].set(jnp.sum(valid, dtype=jnp.uint32))
+    histogram = jnp.concatenate((keys, count))[None, :]
+    return _tile_ordinals(live[None])[0], histogram, jnp.sum(live, dtype=jnp.uint32)
+
+
+def _drain_live_siblings(state, threshold, *, mode, bins, interpret,
+                         read_selected=False, certified_clean=False):
     """Accept exactly the original A0,B0,... jobs with private 16/32K staging.
 
     Every admitted sibling is below clean_ready_threshold. Pressure has
@@ -90,6 +107,8 @@ def _drain_live_siblings(state, threshold, *, mode, bins, interpret):
     inside this rank-local operation. The active histogram version changes
     only for a real job, including a job that retained zero rows.
     """
+    if certified_clean and mode != 'clean':
+        raise ValueError('the strict A/B proof only applies to the clean drain')
     shards = state.controls.shape[0]
     selected = (state.controls[:, 2:4, 0] if mode == 'dirty'
                 else state.controls[:, :2, 0])
@@ -110,37 +129,49 @@ def _drain_live_siblings(state, threshold, *, mode, bins, interpret):
             zero = jnp.int32(0)
 
             def read(bank):
+                if certified_clean:
+                    return jax.lax.dynamic_slice(bank, (shard, jnp.int32(6), zero),
+                                                 (1, 1, width))[0, 0]
                 return jax.lax.dynamic_slice(bank, (shard, zero, zero), (1, 8, width))[0]
-            words = jax.lax.select(slot == 0, read(a), read(b))
+            if read_selected or certified_clean:
+                words = jax.lax.cond(slot == 0, lambda: read(a), lambda: read(b))
+            else:
+                words = jax.lax.select(slot == 0, read(a), read(b))
 
             def order():
                 values, counts = sort_s4_batch(words[None], clean[None], dirty[None],
                     threshold, eight_rank_routes=True, ordinal_sort=True)
                 return values[0], counts[0]
 
-            if mode == 'dirty':
-                records, sizes = order()
+            if certified_clean:
+                records, hist, kept = _ordered_filter_plan(words, clean, threshold[0], bins=bins)
             else:
-                # One filter of the previous winning run, including the
-                # exact threshold ties. Retain repair for non-driver callers.
-                records, sizes = jax.lax.cond(clean_prefix_is_sorted(words, clean),
-                    lambda: merge_sorted_dirty(words, clean, threshold[0]), order)
-            hist = compact_score_histogram(records, sizes[:, 0], bins=bins)
+                if mode == 'dirty':
+                    records, sizes = order()
+                else:
+                    # Standalone callers can provide unsorted prefixes.
+                    records, sizes = jax.lax.cond(clean_prefix_is_sorted(words, clean),
+                        lambda: merge_sorted_dirty(words, clean, threshold[0]), order)
+                hist = compact_score_histogram(records, sizes[:, 0], bins=bins)
+                kept = sizes[0, 0]
             if width < 32768:
                 records = jnp.pad(records, ((0, 0), (0, 32768 - width)))
                 keys = jnp.pad(hist[:, :width], ((0, 0), (0, 32768 - width)))
                 hist = jnp.concatenate((keys, hist[:, width:]), axis=1)
-            return records[None], hist[None], sizes[0, 0]
+            return records[None], hist[None], kept
 
         with jax.named_scope(f's4_request2_bounded_{mode}'):
             rows, hist, kept = jax.lax.cond(total <= 16384,
                 lambda: prepare(16384), lambda: prepare(32768))
         descriptor = jnp.stack((shard.astype(jnp.uint32), slot.astype(jnp.uint32),
             version, total, jnp.uint32(1), jnp.uint32(0)))
+        if certified_clean:
+            descriptor = jnp.concatenate((descriptor, kept[None]))
         transfer = jnp.pad(descriptor[None, :, None], ((0, 0), (0, 0), (0, 127)))
         a, b, h0, h1 = _writeback_s4_shards(
             a, b, h0, h1, rows, hist, transfer, packed_staging=True,
-            canonical_bank_tail=True, compact_histograms=True, interpret=interpret)
+            canonical_bank_tail=True, compact_histograms=True, interpret=interpret,
+            filter_in_place=certified_clean)
         versions = versions.at[0, row].set(version)
         controls = controls.at[shard, slot, 0].set(kept)
         controls = controls.at[shard, slot + 2, 0].set(0)
@@ -154,7 +185,8 @@ def _drain_live_siblings(state, threshold, *, mode, bins, interpret):
     return updated, jnp.zeros((1, 128), jnp.uint32)
 
 
-def _drain_r8_pressure(state, threshold, *, mode, bins, interpret, **options):
+def _drain_r8_pressure(state, threshold, *, mode, bins, interpret,
+                       read_selected=False, certified_clean=False, **options):
     """Choose a local drain without changing any surrounding mesh votes."""
     def general():
         return _drain_pair_buffers(state, threshold, mode=mode, bins=bins,
@@ -165,8 +197,19 @@ def _drain_r8_pressure(state, threshold, *, mode, bins, interpret, **options):
     return jax.lax.cond(
         _bounded_drain_fits(state, mode=mode),
         lambda: _drain_live_siblings(state, threshold, mode=mode, bins=bins,
-                                      interpret=interpret),
+                                      interpret=interpret, read_selected=read_selected,
+                                      certified_clean=certified_clean),
         general)
+
+
+def _pressure_drains(bounded_pressure):
+    """Choose once at trace construction. Only the second call follows exact."""
+    if not bounded_pressure:
+        return _drain_pair_buffers, _drain_pair_buffers
+    if os.environ.get('TPUBS_EXPERIMENTAL_R8_DRAIN') == '1':
+        return (partial(_drain_r8_pressure, read_selected=True),
+                partial(_drain_r8_pressure, certified_clean=True))
+    return _drain_r8_pressure, _drain_r8_pressure
 
 
 def _drain_pair_buffers(state,threshold,*,bins,clean_ready_threshold,
@@ -441,7 +484,7 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
                         and not force_request2 and reserve_after_update
                         and not pin_write_buffer and not explicit_hbm_output
                         and canonical_bank_tail and compact_histograms)
-    drain = _drain_r8_pressure if bounded_pressure else _drain_pair_buffers
+    drain_dirty, drain_clean = _pressure_drains(bounded_pressure)
     width = ((bins+127)//128)*128
     agree = make_s5_request_call(mesh,interpret=interpret)
     histogram_exchange = make_s5_histogram_call(
@@ -564,7 +607,7 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
             old_threshold = _capture_threshold(
                 state.threshold_a,state.threshold_b,state.threshold_active,
                 interpret=interpret)
-            dirty_state,dirty_error = drain(
+            dirty_state,dirty_error = drain_dirty(
                 state,old_threshold,bins=bins,
                 clean_ready_threshold=clean_ready_threshold,
                 dirty_trigger=dirty_trigger,mode='dirty',compact_histograms=compact_histograms,
@@ -595,7 +638,9 @@ def make_stream3_preflight_call(mesh,*,bins,candidate_capacity,receive_capacity,
                     published_state = dirty_state._replace(
                         threshold_a=a,threshold_b=b,threshold_active=active)
                     next_threshold = _capture_threshold(a,b,active,interpret=interpret)
-                    clean_state,clean_error = drain(
+                    # The common strict-order check above covered these exact
+                    # A/B rows and lengths. Only threshold fields changed.
+                    clean_state,clean_error = drain_clean(
                         published_state,next_threshold,bins=bins,
                         clean_ready_threshold=clean_ready_threshold,
                         dirty_trigger=dirty_trigger,mode='clean',

@@ -435,80 +435,108 @@ def sort_s4_batch(records, clean, dirty, threshold, *, eight_rank_routes=False,
     return scatter_compact(sorted_records, keep)
 
 
+def _tile_ordinals(keep):
+    jobs, width = keep.shape
+    lanes = jnp.arange(TILE, dtype=jnp.int32)
+    mask = keep.reshape(jobs, width // TILE, TILE)
+    return jnp.sort(jnp.where(mask, lanes, TILE), axis=2).reshape(jobs, 1, width)
+
+
+def _compact_bands(sorted_rows, ordinals, destination, source_band, order_band,
+                   output_band, sem, *, row, order_row, input_end, clear_end=None):
+    """Compact one ordered row, optionally aliasing its HBM source and destination.
+
+    Every survivor moves left or stays in place. Finish reading an entire
+    band into VMEM before flushing any of its results back into that band.
+    The trailing neutral stores run only after all source reads finish.
+    """
+    tile, band = TILE, source_band.shape[-1]
+    lanes = jnp.arange(tile, dtype=jnp.int32)
+    neutral = _neutral()[None]
+
+    def copy(src, dst):
+        dma = pltpu.make_async_copy(src, dst, sem)
+        dma.start()
+        dma.wait()
+
+    def flush(out_base):
+        copy(output_band, destination.at[pl.ds(row, 1), :, pl.ds(out_base, band)])
+        output_band[...] = jnp.broadcast_to(neutral, output_band.shape)
+
+    def compact_band(index, written):
+        base = index * band
+        copy(sorted_rows.at[pl.ds(row, 1), :, pl.ds(base, band)], source_band)
+        copy(ordinals.at[pl.ds(order_row, 1), :, pl.ds(base, band)], order_band)
+
+        def append(source_tile, written):
+            source = source_tile * tile
+            ordinals = order_band[0, :, pl.ds(source, tile)]
+            count = jnp.sum(ordinals < tile, dtype=jnp.int32)
+
+            def append_live():
+                values = source_band[0, :, pl.ds(source, tile)]
+                position = written % tile
+                compacted = lax.cond(count == tile, lambda: values, lambda:
+                    jnp.take_along_axis(values, jnp.broadcast_to(
+                        jnp.minimum(ordinals, tile - 1), values.shape),
+                        axis=1, mode='promise_in_bounds'))
+                rotated = pltpu.roll(compacted, position, axis=1)[None]
+                out_tile = ((written % band) // tile) * tile
+                end = position + count
+                writing = ((lanes >= position) & (lanes < end))[None, None]
+                target = output_band.at[:, :, pl.ds(out_tile, tile)]
+                target[...] = jnp.where(writing, rotated, target[...])
+                next_tile = (written // tile + 1) * tile
+
+                @pl.when((end >= tile) & (next_tile % band == 0))
+                def flush_full_band():
+                    flush(next_tile - band)
+
+                @pl.when(end > tile)
+                def carry_into_next_tile():
+                    target = output_band.at[:, :, pl.ds(next_tile % band, tile)]
+                    target[...] = jnp.where(lanes[None, None] < end - tile,
+                                            rotated, neutral)
+
+            lax.cond(count != 0, append_live, lambda: None)
+            return written + count
+
+        return lax.fori_loop(0, band // tile, append, written)
+
+    output_band[...] = jnp.broadcast_to(neutral, output_band.shape)
+    written = lax.fori_loop(0, (input_end + band - 1) // band, compact_band, jnp.int32(0))
+    end = destination.shape[-1] if clear_end is None else clear_end
+    lax.fori_loop(written // band, end // band,
+                  lambda index, _: flush(index * band), None)
+    if clear_end is not None:
+        # Match the existing writeback ABI even for a short final band.
+        full = (end // band) * (band // tile)
+
+        def tail(index, _):
+            start = (index - full) * tile
+            copy(output_band.at[:, :, pl.ds(start, tile)],
+                 destination.at[pl.ds(row, 1), :, pl.ds(index * tile, tile)])
+
+        lax.fori_loop(full, end // tile, tail, None)
+
+
 def _compact_sorted_tiles(records, keep, *, interpret=False):
     jobs, planes, width = records.shape
     tile = TILE
     band = min(width, 1024)
     if width < tile or width % band or keep.shape != (jobs, width):
         raise ValueError('expected aligned records and one keep flag per record')
-    lanes = jnp.arange(tile, dtype=jnp.int32)
-    mask = keep.reshape(jobs, width // tile, tile)
-    order = jnp.sort(jnp.where(mask, lanes, tile), axis=2).reshape(jobs, 1, width)
-    survivor_counts = jnp.sum(mask, axis=(1, 2), dtype=jnp.int32)
+    order = _tile_ordinals(keep)
+    survivor_counts = jnp.sum(keep.reshape(jobs, width // tile, tile),
+                              axis=(1, 2), dtype=jnp.int32)
     input_ends = jnp.max(jnp.where(keep, jnp.arange(width) + 1, 0), axis=1)
     ends = jnp.pad(input_ends[:, None, None], ((0, 0), (0, 0), (0, 127)))
 
     def kernel(sorted_rows, ordinals, ends, destination,
                source_band, order_band, output_band, sem):
         job = pl.program_id(0)
-        lanes = jnp.arange(tile, dtype=jnp.int32)
-        neutral = _neutral()[None]
-
-        def copy(src, dst):
-            dma = pltpu.make_async_copy(src, dst, sem)
-            dma.start()
-            dma.wait()
-
-        def flush(out_base):
-            copy(output_band, destination.at[pl.ds(job, 1), :, pl.ds(out_base, band)])
-            output_band[...] = jnp.broadcast_to(neutral, output_band.shape)
-
-        def compact_band(index, written):
-            base = index * band
-            copy(sorted_rows.at[pl.ds(job, 1), :, pl.ds(base, band)], source_band)
-            copy(ordinals.at[pl.ds(job, 1), :, pl.ds(base, band)], order_band)
-
-            def append(source_tile, written):
-                source = source_tile * tile
-                ordinals = order_band[0, :, pl.ds(source, tile)]
-                count = jnp.sum(ordinals < tile, dtype=jnp.int32)
-
-                def append_live():
-                    values = source_band[0, :, pl.ds(source, tile)]
-                    position = written % tile
-                    compacted = lax.cond(count == tile, lambda: values, lambda:
-                        jnp.take_along_axis(values, jnp.broadcast_to(
-                            jnp.minimum(ordinals, tile - 1), values.shape),
-                            axis=1, mode='promise_in_bounds'))
-                    rotated = pltpu.roll(compacted, position, axis=1)[None]
-                    out_tile = ((written % band) // tile) * tile
-                    end = position + count
-                    writing = ((lanes >= position) & (lanes < end))[None, None]
-                    target = output_band.at[:, :, pl.ds(out_tile, tile)]
-                    target[...] = jnp.where(writing, rotated, target[...])
-                    next_tile = (written // tile + 1) * tile
-
-                    @pl.when((end >= tile) & (next_tile % band == 0))
-                    def flush_full_band():
-                        flush(next_tile - band)
-
-                    @pl.when(end > tile)
-                    def carry_into_next_tile():
-                        target = output_band.at[:, :, pl.ds(next_tile % band, tile)]
-                        target[...] = jnp.where(lanes[None, None] < end - tile,
-                                                rotated, neutral)
-
-                lax.cond(count != 0, append_live, lambda: None)
-                return written + count
-
-            return lax.fori_loop(0, band // tile, append, written)
-
-        output_band[...] = jnp.broadcast_to(neutral, output_band.shape)
-        written = lax.fori_loop(0, (ends[0, 0] + band - 1) // band, compact_band, jnp.int32(0))
-        # The writer can clear the old live extent past the new prefix.
-        # Return neutral records through the end of the staged span.
-        lax.fori_loop(written // band, width // band,
-                      lambda index, _: flush(index * band), None)
+        _compact_bands(sorted_rows, ordinals, destination, source_band, order_band,
+                       output_band, sem, row=job, order_row=job, input_end=ends[0, 0])
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     packed = pl.pallas_call(
