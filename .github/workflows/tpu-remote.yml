@@ -41,6 +41,7 @@ jobs:
           fi
           echo "number=$n" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "workload=$(jq -r '.workload // "pair"' ops/tpu/request.json)" >> "$GITHUB_OUTPUT"
       - name: Compare archived full inputs on a hosted runner
         if: steps.settings.outputs.mode == 'compare'
         run: python3 -B ops/tpu/compare.py
@@ -50,7 +51,7 @@ jobs:
           NUMBER: ${{ steps.settings.outputs.number }}
         run: python3 ops/tpu/controller.py render
       - name: Verify the owner setup entry without logging in
-        if: steps.settings.outputs.mode == 'prepare'
+        if: steps.settings.outputs.mode == 'prepare' && steps.settings.outputs.workload != 'portable'
         run: python3 ops/tpu/connect.py --check
       - name: Check recovery on lost creation response and incomplete pair
         if: steps.settings.outputs.mode == 'prepare'
@@ -64,6 +65,18 @@ jobs:
           bash ops/tpu/runtime.sh "$RUNNER_TEMP/runtime"
           python="$RUNNER_TEMP/runtime/venv/bin/python"
           if [[ $(jq -r .workload ops/tpu/request.json) == portable ]]; then
+            if [[ $(jq -r .mode ops/tpu/request.json) == prepare ]]; then
+              "$python" - <<'PY'
+          import importlib.util, mmap
+          from pathlib import Path
+          lib = Path(importlib.util.find_spec('libtpu').origin).parent / 'libtpu.so'
+          if lib.is_file():
+              with lib.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                  print("libtpu static LLO flag available", m.find(b'xla_xprof_register_llo_debug_info') != -1)
+          PY
+              "$RUNNER_TEMP/runtime/tools/bin/uv" pip install --python "$python" --target "$RUNNER_TEMP/xprof" --no-deps 'xprof>=2.24.0' && \
+                grep -nlrE 'get_llo_analysis|register_spills' "$RUNNER_TEMP/xprof/xprof" --include='*.py' | head -30 || echo "XProf optional probe unavailable"
+            fi
             bash ops/tpu/check_cli.sh "$RUNNER_TEMP/runtime"
           else
             "$python" -B ops/tpu/paired.py check "$RUNNER_TEMP/cube"
