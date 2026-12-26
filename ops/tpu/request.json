@@ -1,23 +1,13 @@
 {
-  "mode": "search",
+  "mode": "inspect",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "tpu7x4"
+    "v6e1eu",
+    "v5p8east"
   ],
-  "case": {
-    "beam": 1048576,
-    "depth": 111,
-    "row": 40,
-    "scramble": 20,
-    "seed": 20261122,
-    "profile": false,
-    "measure_full_layer": true,
-    "budget_seconds": 41400,
-    "verify_frontier": true,
-    "estimate_capacity": true,
-    "cache_replay": true
-  },
-  "previous_commit": "7d81e6f34d30fb1edc0fdc1829ea9b6094824276",
-  "provisioning": "observe-spot"
+  "run_ids": {
+    "v6e1eu": 52016168981,
+    "v5p8east": 52016174688
+  }
 }
