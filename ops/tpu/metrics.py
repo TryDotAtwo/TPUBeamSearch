@@ -67,10 +67,33 @@ def show_root(receipt):
                 print("Root", key, root[key])
 
 
+def show_timings(receipt):
+    """Print numeric stage timings only. The paired check still decides publication."""
+    phases = ("candidate_s1_s5", "final_selection_and_routing", "final_birth_plan",
+              "final_materialize_and_ready", "final_publish_history", "history_wait")
+    for name in ("control", "candidate"):
+        raw = receipt.get("arms", {}).get(name, {})
+        if raw.get("status") != "passed":
+            continue
+        for layer in raw.get("layers", ()):
+            depth = layer["published_depth"]
+            if not layer.get("full") and depth != 1:
+                continue
+            profile = layer.get("paged_phase_profile", {}).get("seconds", {})
+            timed = depth in raw["warm_full_layer_sample_depths"]
+            print(name, "depth", int(depth), "timed", timed,
+                  "ms", round(float(layer["seconds"]) * 1e3, 3),
+                  "history wait ms", round(float(layer["history_wait_seconds"]) * 1e3, 3))
+            if profile:
+                print(name, "phase ms",
+                      {key: round(float(profile[key]) * 1e3, 3) for key in phases if key in profile})
+
+
 def public_metrics(receipt, destination):
     if receipt.get("sha") != SHA or receipt.get("launch") != NAME:
         raise ValueError("Unexpected run")
     show_root(receipt)
+    show_timings(receipt)
     if not receipt.get("ok"):
         # Never emit the driver's traceback, shell logs, runtime paths or credentials.
         stage = receipt.get("stage", "unknown")

@@ -99,12 +99,18 @@ def check():
         for item in ("started", "root", "control", "result"):
             print(item, "received" if prefix + item + ".json" in seen else "absent")
         if request.get("audit_root") is True or request.get("show_root") is True:
-            result = fetch("result", launch=name, revision=request["source"])
+            marker = "result"
+            if request.get("show_root") is True and prefix + "result.json" not in seen:
+                if prefix + "control.json" not in seen:
+                    return
+                marker = "control"
+            result = fetch(marker, launch=name, revision=request["source"])
             if not result or result["launch"] != name:
                 raise ValueError("Missing requested comparison")
             if request.get("show_root") is True:
-                from metrics import show_root
+                from metrics import show_root, show_timings
                 show_root(result)
+                show_timings(result)
                 return
             RESULT.write_text(json.dumps(result))
             with open(os.environ["GITHUB_OUTPUT"], "a") as stream:

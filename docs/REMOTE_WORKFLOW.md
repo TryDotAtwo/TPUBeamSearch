@@ -54,6 +54,8 @@ The [first Flex-start comparison](https://github.com/TryDotAtwo/TPUBeamSearch/ac
 
 [Independent CPU enumeration](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51958608796) located the discrepancy at depth 1. The control matched all 30 ordered links from the scramble. The candidate published the same rank counts but a different canonical link digest. To isolate this boundary, use `verify_root: true` on a search with an underfilled first depth that fits one request epoch. The [root check](../ops/tpu/root_history.py) first checks both host history layouts, then sends independently constructed winner requests through the actual TPU stage, balance, publication and readback. It checks both the raw destination order and the logical child bytes before the large search. The full comparison checks every depth including the ramp.
 
+On [the isolated eight-chip delivery](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51960554533/job/160652705606), the 30 child states matched the CPU. Four local records, all parent indices and both rank fields were correct. Remote moves 6, 2, 7, 1, 3 and 4 decoded as zero. In the first bad word the device produced `0x82000000` instead of `0x82600000`. The device result produced the identical wrong history digest seen in the full comparison. Both host layouts had passed the same links. This isolates the symptom to TPU delivery with compact history without attributing it to an undocumented instruction.
+
 #### First connection
 
 Open [the regular project terminal](https://shell.cloud.google.com/?project=tpubeamsearch&show=terminal) as the owner. For both connections in one session, review the [installer](https://github.com/TryDotAtwo/TPUBeamSearch/blob/4309ba9dc3bae455b4d72aa403af268ccb99ba6e/ops/tpu/connect.py) and run it in that terminal.
@@ -83,7 +85,7 @@ Change [request.json](../ops/tpu/request.json) by pushing to the trusted branch.
 |---|---|
 | `prepare` | Run the startup renderer, offline recovery checks, the pinned model loader and real CLI argument parsing on GitHub Linux. Provider jobs are skipped. |
 | `check` | Exchange a GitHub ID for Hub access. If the Google project number is present, test federated login, TPU inventory and access to the results bucket independently. No allocation. |
-| `inspect` | Supply the numeric `run_id` of a submitted search and the Google project number. Read the queue and VM states and check for startup, control and terminal objects during or after the run. This mode never submits or deletes resources. The presence of a terminal object alone does not indicate success. |
+| `inspect` | Supply the numeric `run_id` of a submitted search and the Google project number. Read the queue and VM states and check for startup, root, control and terminal objects during or after the run. With `show_root: true` and the original `source` revision, inspect the root words and numeric timings in a completed control or terminal report. This mode never submits or deletes resources. The presence of a terminal object alone does not indicate success. |
 | `archive` | While the private report still exists, supply `run_id` and the original `source` commit for a comparison stopped in its candidate. Publish only its completed control with an explicit unpaired label. The failed job stays failed. No TPU is allocated. |
 | `search` | Supply a Google project number and `previous_commit` equal to the branch tip **before** this push. Only the first attempt of that push can submit the request. Check available grant and quota before submission. |
 
