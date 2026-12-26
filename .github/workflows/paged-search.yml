@@ -5,6 +5,7 @@ on:
       - '.github/workflows/paged-search.yml'
       - 'src/tpu_beam_search/beam_*paged*.py'
       - 'src/tpu_beam_search/beam_history.py'
+      - 'src/tpu_beam_search/beam_history_budget.py'
       - 'src/tpu_beam_search/beam_frontier_scheduler.py'
       - 'src/tpu_beam_search/beam_permutation_search.py'
       - 'src/tpu_beam_search/beam_timing.py'
@@ -49,8 +50,11 @@ jobs:
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
           tests/test_beam_permutation_search.py::test_paired_cost_accounts_for_covariance_and_rules_out_expensive_pilots
           tests/test_beam_permutation_search.py::test_public_maximum_beam_requires_full_step_verification_before_preparation
+          tests/test_beam_permutation_search.py::test_large_beam_is_checked_against_device_memory_before_ring_sizing
+          tests/test_beam_permutation_search.py::test_window_admission_and_host_history_account_for_peak_lifetimes
           tests/test_beam_depth_driver.py::test_search_loop_reuses_depth_state_until_limit
           tests/test_beam_permutation_search.py::test_public_permutation_search_reuses_preparation_and_replays_distinct_starts[False-0]
+          tests/test_beam_permutation_search.py::test_public_permutation_search_reuses_preparation_and_replays_distinct_starts[True-0]
           tests/test_beam_permutation_search.py::test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon
           tests/test_beam_external_stream3.py::test_directory_wire_fills_aligned_span_of_narrow_sort[implicit-prime-routing]
           tests/test_beam_external_stream3.py::test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup

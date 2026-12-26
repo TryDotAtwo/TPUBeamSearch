@@ -493,6 +493,7 @@ class RankHistoryStore:
         if array('Q').itemsize != 8 or array('I').itemsize != 4:
             raise RuntimeError('host array word sizes do not match history ABI')
         self._layers = [[] for _ in range(world_size)]
+        self._pending = ()
         self._directory = None
         if directory is not None:
             directory = Path(directory).resolve()
@@ -523,6 +524,10 @@ class RankHistoryStore:
         staged = copy(self)
         staged._layers = [layers + [layer]
                           for layers, layer in zip(self._layers, additions, strict=True)]
+        # A device publication drains the previous copy before staging.
+        # A host-only append may follow a pending transfer. Preserve it.
+        staged._pending += tuple(layers[-1] for layers in staged._layers
+                                 if isinstance(layers[-1], _PackedDeviceHistory))
         return staged
 
     def _rank(self, rank):
@@ -630,10 +635,9 @@ class RankHistoryStore:
 
     def wait_for_transfers(self):
         """Make every accepted history layer ready for host access."""
-        for layers in self._layers:
-            for layer in layers:
-                if isinstance(layer, _PackedDeviceHistory):
-                    layer.wait_for_transfer()
+        for layer in self._pending:
+            layer.wait_for_transfer()
+        self._pending = ()
 
     def _publication_inputs(self, records_by_rank, target_counts, depth):
         if (not isinstance(depth, int) or depth < 0

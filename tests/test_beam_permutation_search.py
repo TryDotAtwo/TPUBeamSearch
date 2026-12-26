@@ -225,6 +225,41 @@ def test_large_beam_is_checked_against_device_memory_before_ring_sizing():
             hbm_budget_bytes=16 << 30)
 
 
+    with pytest.raises(ValueError, match='signed histogram counts both siblings'):
+        plan_permutation_search_geometry(
+            rank_count=8, beam_width=2_000_000_000, move_count=30, state_width=160,
+            hbm_budget_bytes=1 << 46)
+
+
+def test_window_admission_and_host_history_account_for_peak_lifetimes():
+    from tpu_beam_search.beam_history_budget import _choose
+    # 256 rows / 16 parents = 16 rings. Two sets of eight implicit
+    # candidate rings, 8 words + goal hit + valid mask per lane.
+    options = dict(rank_count=1, beam_width=256, state_width=16,
+                   parents_per_slot=16, move_count=8, shard_count=1)
+    banks = 2 * (10 * 512 + 256) * 4
+    cap = banks + 256 * 16 + 2 * 8 * 128 * 10 * 4
+    plan = plan_permutation_search_geometry(**options, hbm_budget_bytes=cap)
+    assert plan.rings_per_consume == 8
+    assert dict(plan.device_memory_phases)['candidate_windows'] == cap
+    with pytest.raises(ValueError, match='candidate_windows'):
+        plan_permutation_search_geometry(**options, hbm_budget_bytes=cap - 1, rings_per_consume=8)
+    assert plan_permutation_search_geometry(
+        **options, hbm_budget_bytes=cap - 1).rings_per_consume < 8
+    # K1 adds solution hash and suffix planes, retaining implicit ordinals.
+    assert plan_permutation_search_geometry(
+        **options, hbm_budget_bytes=cap, immediate=False).rings_per_consume < 8
+    # The unpruned active prefix has 8, 64, 256, 256 rows. A pending
+    # D2H transfer may still contain a full padded generation.
+    kept = (8 + 64 + 256 + 256) * 4
+    room = kept + 256 * 4
+    settings = dict(actions=8, depth=4, explicit=False, disk=kept)
+    assert _choose(plan, **settings, ram=room).mode == 'ram'
+    disk = _choose(plan, **settings, ram=room - 1)
+    assert (disk.mode, disk.disk_payload_bytes, disk.full_horizon_payload_fits) == (
+        'temporary', kept, True)
+
+
 def test_public_maximum_beam_requires_full_step_verification_before_preparation(monkeypatch):
     from tpu_beam_search import beam_permutation_search
 

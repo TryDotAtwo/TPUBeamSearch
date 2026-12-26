@@ -1,5 +1,7 @@
 """Installed public search. No checkout or benchmark imports required."""
 import argparse
+from contextlib import nullcontext
+from tempfile import TemporaryDirectory
 from collections import Counter
 from dataclasses import asdict
 from importlib.metadata import PackageNotFoundError, version
@@ -15,6 +17,7 @@ import numpy as np
 
 from .beam_permutation_search import local_tpu_mesh, prepare_permutation_search
 from .beam_remote_exchange import packed_peer_wave
+from .beam_history_budget import plan_history
 
 
 def _release(name):
@@ -158,6 +161,12 @@ def _run(args, events):
                              distinct_action_bound=structure.effective_actions,
                              state_upper_bound=str(structure.state_upper_bound),
                              s2="delta" if session.sparse_s2 else "dense"))
+    # Already loaded weights and runtime allocations affect host availability.
+    def history_budget():
+        return plan_history(plan, actions=len(names), depth=args.max_steps,
+                            cache_dir=root, history_directory=args.history_dir)
+
+    result["history_budget"] = asdict(history_budget())
     if args.plan:
         result.update(status="prepared")
         return result
@@ -187,27 +196,38 @@ def _run(args, events):
             if target == len(layers) + 1 and row["status"] == "published":
                 start_trace()
 
-        if target == 1:
-            start_trace()
-        began = perf_counter()
-        try:
-            outcome, solutions = session.search(
-                start, history_directory=args.history_dir, on_depth=observe if args.timings else None)
-        finally:
-            if tracing:
-                jax.profiler.stop_trace()
-        outcome.published.history.wait_for_transfers()
-        elapsed = perf_counter() - began
-        paths = [[names[int(i)] for i in s.path.moves] for s in solutions]
-        if outcome.status == "already_at_goal":
-            paths = [[]]
-        result["searches"].append(dict(
-            task=name, status=outcome.status, counts=list(map(int, outcome.published.counts)),
-            depth=int(outcome.published.depth), seconds=elapsed, layers=layers, paths=paths,
-            replayed=len(paths), events=dict(events.counters - before)))
-        result["devices"] = _devices(mesh)
-        # Never hold the previous arena during another independent start.
-        del outcome, solutions
+        budget = history_budget()
+        if budget.full_horizon_payload_fits is False:
+            print("The complete history payload could exceed available storage. "
+                  "An earlier solution may still fit.", file=sys.stderr)
+        if budget.mode == "temporary":
+            root.mkdir(parents=True, exist_ok=True)
+            directory = TemporaryDirectory(prefix="history-", dir=root)
+        else:
+            directory = nullcontext(args.history_dir)
+        with directory as storage:
+            if target == 1:
+                start_trace()
+            began = perf_counter()
+            try:
+                outcome, solutions = session.search(
+                    start, history_directory=storage, on_depth=observe if args.timings else None)
+            finally:
+                if tracing:
+                    jax.profiler.stop_trace()
+            outcome.published.history.wait_for_transfers()
+            elapsed = perf_counter() - began
+            paths = [[names[int(i)] for i in s.path.moves] for s in solutions]
+            if outcome.status == "already_at_goal":
+                paths = [[]]
+            result["searches"].append(dict(
+                task=name, status=outcome.status, counts=list(map(int, outcome.published.counts)),
+                depth=int(outcome.published.depth), seconds=elapsed, layers=layers, paths=paths,
+                replayed=len(paths), events=dict(events.counters - before)))
+            result["devices"] = _devices(mesh)
+            # Never hold the previous arena during another independent start.
+            del outcome, solutions
+            result["searches"][-1]["history_mode"] = budget.mode
         if result["searches"][-1]["status"] in ("error", "solved_overflow"):
             result.update(status="failed", seconds=perf_counter() - started)
             return result
