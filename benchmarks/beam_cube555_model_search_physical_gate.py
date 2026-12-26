@@ -1244,14 +1244,7 @@ def summarize_paired_final_movement(birth_to_target, *, birth_placement):
 
 def paired_history_sha256(published):
     """Compare the canonical parent64 and packed route in destination order."""
-    shape = np.asarray((published.depth, *published.counts), dtype="<u8").tobytes()
-    digest = hashlib.sha256(shape)
-    for rank, count in enumerate(published.counts):
-        parents, routes = published.history.read_many(
-            rank, published.depth - 1, np.arange(count, dtype=np.intp))
-        digest.update(np.ascontiguousarray(parents, dtype="<u8"))
-        digest.update(np.ascontiguousarray(routes, dtype="<u4"))
-    return digest.hexdigest()
+    return published.history.ordered_link_digest(published.depth, published.counts)
 
 
 def paired_publication_digests(published):

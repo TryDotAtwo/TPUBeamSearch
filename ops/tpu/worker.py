@@ -79,6 +79,8 @@ def run(sha, bucket, launch):
                     "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
                     "--seed", str(spec["seed"]), "--cache-dir", str(work),
                     "--timings", "--output", str(output)]
+            if spec.get("verify_frontier"):
+                args.append("--verify-frontier")
             env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
                        JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none")
             env.pop("PYTHONPATH", None)

@@ -12,7 +12,7 @@ unset PYTHONPATH
 cat > graph.json <<'JSON'
 {"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}
 JSON
-"$root/venv/bin/tpubeam" solve graph.json --beam 4 --max-steps 2 --cpu --timings \
+"$root/venv/bin/tpubeam" solve graph.json --beam 4 --max-steps 2 --cpu --timings --verify-frontier \
     --cache-dir "$root/data" --output result.json
 "$root/venv/bin/python" - <<'PY'
 import json
@@ -21,4 +21,5 @@ case, = result["searches"]
 assert case["status"] == "stop" and case["replayed"] == 1
 assert sorted(case["paths"][0]) == ["left", "right"]
 assert case["layers"][0]["counts"] == [2]
+assert case["verification"]["checked_links"] == case["verification"]["final_rows"] == 2
 PY

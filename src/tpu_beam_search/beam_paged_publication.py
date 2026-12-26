@@ -161,34 +161,9 @@ def _recovery_history(published):
 
 
 def _recover_labels(published, history, generators, rank, first, stop):
-    count = stop - first
-    origin = np.full(count, rank, dtype=np.int32)
-    parent = np.arange(first, stop, dtype=np.uint64)
-    moves = np.empty((published.depth, count), dtype=np.uint8)
-    routes = np.empty(count, dtype=np.uint32)
-    for layer in range(published.depth - 1, -1, -1):
-        for source in range(len(published.counts)):
-            lanes = origin == source
-            if not np.any(lanes):
-                continue
-            try:
-                parents, route_words = history.read_many(source, layer, parent[lanes])
-            except IndexError as error:
-                raise ValueError('accepted history references a parent outside its rank') from error
-            parent[lanes] = parents
-            routes[lanes] = route_words
-        origin = (routes >> 16).astype(np.int32)
-        if np.any(origin >= len(published.counts)):
-            raise ValueError('accepted history references an unknown rank')
-        moves[layer] = routes & 255
-    if (np.any(origin != published.root_rank) or np.any(parent != 0)
-            or np.any(moves >= generators.shape[0])):
-        raise ValueError('accepted history has an invalid root or move')
-
-    rows = np.broadcast_to(published.root, (count, CUBE555_LOGICAL_BYTES))
-    for move in moves:
-        rows = np.take_along_axis(rows, generators[move], axis=1)
-    return rows
+    from .beam_history import replay_history_slice
+    return replay_history_slice(history, published.root, published.root_rank, generators,
+                                published.depth, len(published.counts), rank, first, stop)
 
 
 def _write_host_packed(rows, codec, output):

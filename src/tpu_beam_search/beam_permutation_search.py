@@ -191,6 +191,73 @@ class PermutationSearchSession:
             self._first_request.take()  # A live calibration changes the prepared reader.
         return tune(storage, published.counts, paired_interleaved_measure)
 
+    def verify_frontier(self, start, published):
+        """Check links and replay every live final row, outside the timed search.
+
+        This explicitly reads the accepted frontier. It verifies consistency
+        and surplus placement, not optimality of the selected score keys.
+        """
+        from .beam_history import replay_history_slice
+
+        root = _byte_state(start, 'start')
+        if root.shape != self._goal.shape:
+            raise ValueError('start must match the logical goal width')
+        if hasattr(published, 'root') and not np.array_equal(root, published.root):
+            raise ValueError('wrong root for this published frontier')
+        ranks = self.geometry.rank_count
+        history = published.history
+        history.wait_for_transfers()
+        lengths = history._published_lengths()
+        if (len(lengths) != ranks or any(len(row) != published.depth for row in lengths)):
+            raise ValueError('history length does not match publication')
+        root_rank = getattr(published, 'root_rank', 0)
+        previous = np.arange(ranks) == root_rank
+        checks = []
+        for depth, counts in enumerate(zip(*lengths, strict=True), start=1):
+            if sum(counts) > self.geometry.beam_width or max(counts) - min(counts) > 1:
+                raise ValueError(f'invalid publication counts at depth {depth}')
+            births = np.zeros(ranks, dtype=np.int64)
+            moved = 0
+
+            def visit(rank, parents, routes):
+                nonlocal moved
+                sources = routes >> 16
+                if (np.any(sources >= ranks) or np.any(((routes >> 8) & 255) >= ranks)
+                        or np.any((routes & 255) >= len(self._generators))
+                        or np.any(parents >= previous[sources])):
+                    raise ValueError(f'invalid parent or route at depth {depth}, rank {rank}')
+                births[:] += np.bincount(sources, minlength=ranks)
+                moved += int(np.count_nonzero(sources != rank))
+
+            digest = history.ordered_link_digest(depth, counts, visit=visit)
+            if moved != int(np.maximum(births - counts, 0).sum()):
+                raise ValueError(f'non-surplus balance at depth {depth}')
+            previous = np.asarray(counts, dtype=np.uint64)
+            checks.append(dict(depth=depth, count=int(sum(counts)), moved=moved,
+                               history_sha256=digest))
+        if not np.array_equal(previous, published.counts):
+            raise ValueError('last history layer does not match the final frontier')
+        # Match a delivery chunk to bound host replay and device readback.
+        # Each CPU move follows the original logical permutation table.
+        width = self.geometry.final_chunk_width
+        for rank, count in enumerate(published.counts):
+            for first in range(0, count, width):
+                stop = min(count, first + width)
+                expected = replay_history_slice(
+                    history, root, root_rank, self._generators, published.depth,
+                    ranks, rank, first, stop)
+                if hasattr(published, 'read_rank'):
+                    actual = published.read_rank(rank, np.arange(first, stop, dtype=np.int32))
+                else:
+                    actual = published.frontiers[rank][first:stop]
+                actual = np.asarray(actual)[:, :root.size]
+                if not np.array_equal(expected, actual):
+                    offset, column = np.argwhere(expected != actual)[0]
+                    raise ValueError(f'frontier mismatch at depth {published.depth}, rank {rank}, '
+                                     f'row {first + offset}, byte {column}')
+        return dict(final_rows=int(sum(published.counts)), logical_bytes_per_row=int(root.size),
+                    checked_links=sum(item["count"] for item in checks), layers=checks)
+
     def search(self, start, *, history_directory=None, on_depth=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
         """Return the ordinary search result and byte-verified logical paths.
 

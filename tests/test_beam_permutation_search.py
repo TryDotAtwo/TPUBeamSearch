@@ -150,6 +150,13 @@ def test_search_automatically_prices_only_matching_ready_requests(monkeypatch):
     control = prepare()
     base = control.geometry.final_chunk_width
     reference, _ = control.search(root)
+    # An ordered digest alone cannot detect a stale final row.
+    from dataclasses import replace
+    valid = np.array([root, root], np.uint8)  # each parent takes its own inverse
+    publication = replace(reference.published, frontiers=(valid,))
+    assert control.verify_frontier(root, publication)['checked_links'] == 4
+    with pytest.raises(ValueError, match='row 0'):
+        control.verify_frontier(root, replace(publication, frontiers=(valid[:, ::-1],)))
     assert prepare().geometry.final_chunk_width == base
     cost[:] = [9., 1.]
     expensive, _ = prepare(final_chunk_width=2 * base).search(root)

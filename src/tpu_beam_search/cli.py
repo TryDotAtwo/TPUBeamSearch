@@ -105,6 +105,8 @@ def _parser():
     common.add_argument("--cache-dir", type=Path, help="private persistent inputs and JAX cache")
     common.add_argument("--history-dir", type=Path, help="write accepted history to disk")
     common.add_argument("--timings", action="store_true", help="time each depth through history readiness")
+    common.add_argument("--verify-frontier", action="store_true",
+                        help="audit all backpointers and replay all final rows of the last search")
     common.add_argument("--trace-depth", type=int, help="trace this one attempted depth of the last task")
     common.add_argument("--trace-dir", type=Path, help="private XProf output for --trace-depth")
     common.add_argument("--output", type=Path, help="also save the JSON result")
@@ -242,6 +244,12 @@ def _run(args, events):
                 depth=int(outcome.published.depth), seconds=elapsed, layers=layers, paths=paths,
                 replayed=len(paths), events=dict(events.counters - before)))
             result["devices"] = _devices(mesh)
+            if (args.verify_frontier and index == len(tasks) - 1 and
+                    outcome.status not in ("error", "solved_overflow")):
+                check_started = perf_counter()
+                verified = session.verify_frontier(start, outcome.published)
+                verified["seconds"] = perf_counter() - check_started
+                result["searches"][-1]["verification"] = verified
             # Never hold the previous arena during another independent start.
             del outcome, solutions
             result["searches"][-1]["history_mode"] = budget.mode
@@ -263,6 +271,8 @@ def main():
         if args.plan or not 1 <= args.trace_depth <= args.max_steps:
             parser.error("--trace-depth must be within the search horizon")
         args.timings = True
+    if args.verify_frontier and (args.plan or getattr(args, "check_inputs", False)):
+        parser.error("--verify-frontier requires an actual search")
     if args.task == "cube555":
         if not args.row and args.scramble is None:
             parser.error("supply --row or --scramble")

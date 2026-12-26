@@ -48,7 +48,8 @@ jobs:
           targets='["default"]'
           if [[ "$work" == portable && ( "$mode" == search || "$mode" == inspect ) ]]; then
             targets=$(jq -ce '.targets | select(type == "array" and length > 0 and
-              (length == (unique | length)) and all(.[]; .=="v5e4" or .=="v6e4" or .=="v6e4east") and
+              (length == (unique | length)) and
+              all(.[]; .=="v5e4" or .=="v5e8" or .=="v6e4" or .=="v6e4east" or .=="v6e4asia") and
               ([.[] | select(startswith("v6e"))] | length <= 1))' ops/tpu/request.json)
           fi
           echo "workload=$work" >> "$GITHUB_OUTPUT"

@@ -419,6 +419,17 @@ def portable_result(receipt, destination):
                environment_seconds=receipt["prepare_seconds"], llo_flag=receipt.get("llo_flag", False))
     out["searches"] = [select(case, "task status counts depth seconds layers paths replayed events")
                        for case in (row, sample)]
+    if requested.get("verify_frontier"):
+        verified = sample["verification"]
+        if (verified["final_rows"] != k or verified["logical_bytes_per_row"] != 150 or
+                len(verified["layers"]) != sample["depth"] or
+                verified["checked_links"] != sum(sum(layer["counts"]) for layer in sample["layers"]
+                                                   if layer["status"] == "published")):
+            raise ValueError("Missing accepted history or incomplete final frontier replay")
+        out["verification"] = select(verified, "final_rows logical_bytes_per_row checked_links seconds")
+        out["verification"]["layers"] = [
+            select(layer, "depth count moved history_sha256") for layer in verified["layers"]]
+        print("Verified frontier", json.dumps(out["verification"]))
     profile = receipt.get("profile", {})
     out["profile"] = select(profile, "status xplane_bytes ranks llo reason timeline_error")
     if profile:

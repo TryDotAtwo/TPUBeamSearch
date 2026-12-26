@@ -652,6 +652,31 @@ class RankHistoryStore:
         return tuple(tuple(layer._count if isinstance(layer, (_PackedDeviceHistory, _DiskHistoryLayer))
                            else len(layer[0]) for layer in ranks) for ranks in self._layers)
 
+    def ordered_link_digest(self, depth, counts, *, visit=None):
+        """Same canonical rank/parent64/route order as the physical comparison."""
+        import hashlib
+        digest = hashlib.sha256(np.asarray((depth, *counts), dtype="<u8").tobytes())
+        for rank, count in enumerate(counts):
+            # One plane at a time for long disk-backed layers. Keep the
+            # inter-rank and per-plane byte order independent of chunking.
+            def parts(check):
+                for first in range(0, count, _DISK_CHUNK_ROWS):
+                    ids = np.arange(first, min(first + _DISK_CHUNK_ROWS, count), dtype=np.intp)
+                    pair = self.read_many(rank, depth - 1, ids)
+                    if check and visit is not None:
+                        visit(rank, *pair)
+                    yield pair
+
+            if count <= _DISK_CHUNK_ROWS:
+                for parents, routes in parts(True):
+                    digest.update(np.ascontiguousarray(parents, dtype="<u8"))
+                    digest.update(np.ascontiguousarray(routes, dtype="<u4"))
+            else:
+                for field, dtype in enumerate(("<u8", "<u4")):
+                    for pair in parts(field == 0):
+                        digest.update(np.ascontiguousarray(pair[field], dtype=dtype))
+        return digest.hexdigest()
+
     def has_full_transition(self, beam_width):
         """Whether a root-started history contains a committed full input and output."""
         previous = 1
@@ -714,6 +739,40 @@ class RankHistoryStore:
         if private:
             return stored.read_many(indices)
         return _gather_history_arrays(*stored, indices)
+
+
+def replay_history_slice(history, root, root_rank, generators, depth, world_size, rank, first, stop):
+    """Recover a bounded target interval solely through its committed links."""
+    count = stop - first
+    origin = np.full(count, rank, dtype=np.int32)
+    parent = np.arange(first, stop, dtype=np.uint64)
+    moves = np.empty((depth, count), dtype=np.uint8)
+    routes = np.empty(count, dtype=np.uint32)
+    for layer in range(depth - 1, -1, -1):
+        for source in range(world_size):
+            lanes = origin == source
+            if not np.any(lanes):
+                continue
+            try:
+                parents, route_words = history.read_many(source, layer, parent[lanes])
+            except IndexError as error:
+                raise ValueError('accepted history references a parent outside its rank') from error
+            parent[lanes] = parents
+            routes[lanes] = route_words
+        origin = (routes >> 16).astype(np.int32)
+        if np.any(origin >= world_size):
+            raise ValueError('accepted history references an unknown rank')
+        if np.any(((routes >> 8) & 255) >= world_size):
+            raise ValueError('accepted history references an unknown owner')
+        moves[layer] = routes & 255
+    if (np.any(origin != root_rank) or np.any(parent != 0)
+            or np.any(moves >= generators.shape[0])):
+        raise ValueError('accepted history has an invalid root or move')
+
+    rows = np.broadcast_to(root, (count, len(root)))
+    for move in moves:
+        rows = np.take_along_axis(rows, generators[move], axis=1)
+    return rows
 
 
 def reconstruct_history(solved: HistoryEntry, *, depth: int, world_size: int,
