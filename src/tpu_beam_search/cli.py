@@ -20,7 +20,9 @@ from .beam_permutation_search import (
 )
 from .beam_remote_exchange import packed_peer_wave
 from .beam_history_budget import plan_history
-from .beam_delivery_evidence import DeliveryEvidence, GatherEvidence, installed_target
+from .beam_delivery_evidence import (
+    DeliveryEvidence, FullInputEvidence, GatherEvidence, delivery_target, installed_target,
+)
 
 
 def _release(name):
@@ -202,11 +204,12 @@ def _run(args, events):
         scorer, weights = _hamming_q, _hamming_targets(moves, goal)
         options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
         result.update(scorer="hamming_q", distinct_hamming_targets=len(weights[0]))
+    program = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
+                               result.get("checkpoint"), timed=None, storage=None)
+    capacity = FullInputEvidence(root, program)
     target = None
     if args.trace_depth is None and args.history_dir is None:
-        target = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
-                                  result.get("checkpoint"), timed=args.timings,
-                                  storage=("ram", len(tasks)))
+        target = delivery_target(program, timed=args.timings, tasks=len(tasks))
     evidence = DeliveryEvidence(
         root, None if args.tune_paged_gather else target,
         storage_eligible=lambda plan, graph: plan_history(
@@ -253,6 +256,7 @@ def _run(args, events):
 
     result["history_budget"] = asdict(history_budget())
     if args.plan:
+        result["observed_capacity"] = capacity.report(plan)
         for _, start in tasks:
             _validated_start(start, goal, structure)
     if estimate:
@@ -345,6 +349,7 @@ def _run(args, events):
             result["searches"].append(dict(
                 task=name, status=outcome.status, counts=list(map(int, outcome.published.counts)),
                 depth=int(outcome.published.depth), seconds=elapsed, layers=layers, paths=paths,
+                full_transition=outcome.published.history.has_full_transition(args.beam),
                 replayed=len(paths), events=dict(events.counters - before)))
             result["devices"] = _devices(mesh)
             program_seconds += elapsed
@@ -365,6 +370,7 @@ def _run(args, events):
         index = choice["task_index"]
         result["gather_observation_saved"] = readers.observe(
             index, tasks[index][1], result["searches"][index], choice, result["devices"])
+    result["capacity_observation_saved"] = capacity.observe(plan, result["searches"], result["devices"])
     result["delivery_observation_saved"] = not used_prior and evidence.observe(
         plan, tasks, result["searches"], program_seconds, result["devices"], program_events)
     result.update(status="complete", seconds=perf_counter() - started)

@@ -14,6 +14,7 @@ import json
 from math import isfinite
 import os
 from pathlib import Path
+from statistics import median
 import sqlite3
 import sys
 
@@ -62,6 +63,99 @@ def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, ti
              k.startswith(("TPUBS_EXPERIMENTAL_", "JAX_", "XLA_")) or k == "LIBTPU_INIT_ARGS"}
     return _key([code, versions, sys.version_info[:2], hardware, cpu, flags,
                  generators.tolist(), goal.tolist(), scorer, checkpoint, timed, storage])
+
+
+def delivery_target(program, *, timed, tasks):
+    """Planning-only observations can share a device scope without pooling timings."""
+    return _key([program, timed, "ram", tasks]) if program else None
+
+
+class FullInputEvidence:
+    """Retain previously attained widths separately from projected capacity.
+
+    A completed K to K transition is evidence for one workload and layout.
+    It cannot prove a bound for untested widths, inputs or runtime variants.
+    A full history and frontier replay is recorded at a separate strength.
+    Only host counts and existing measurements are accessed here.
+    """
+
+    def __init__(self, directory, program):
+        self.path = Path(directory).absolute() / "delivery.sqlite"
+        self.program = program
+
+    def observe(self, plan, searches, devices):
+        if not self.program or not searches:
+            return False
+        peaks = [d["allocator"].get("peak_bytes_in_use") for d in devices]
+        peak = (max(peaks) if len(peaks) == plan.rank_count and
+                all(type(p) is int and p > 0 for p in peaks) else None)
+        k = plan.beam_width
+        # One entry per physical shape and verification strength. A request
+        # with several starts contributes only its saturated starts.
+        observations = []
+        for search in searches:
+            if (not search.get("full_transition") or search.get("status")
+                    not in ("depth_limit", "stop", "exhausted")):
+                continue
+            replay = search.get("verification", {}).get("final_rows") == k
+            seconds = [layer["seconds"] for layer in search.get("layers", ())
+                       if (layer["status"] == "published" and not layer["traced"]
+                           and not layer["events"].get("backend_events")
+                           and sum(layer["input_counts"]) == sum(layer["counts"]) == k
+                           and isfinite(layer["seconds"]) and layer["seconds"] > 0)]
+            observations.append((self.program, k, plan.shard_count, plan.bank_capacity,
+                                 plan.parents_per_slot, plan.rings_per_consume,
+                                 plan.final_chunk_width, plan.frontier_arena_count,
+                                 search["history_mode"], int(replay), peak,
+                                 median(seconds) if seconds else None, len(seconds)))
+        if not observations:
+            return False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS committed (
+                    program TEXT, beam INTEGER, shards INTEGER, bank_capacity INTEGER,
+                    parents_per_slot INTEGER, rings_per_consume INTEGER, final_chunk INTEGER,
+                    arenas INTEGER, history_mode TEXT, replayed INTEGER, peak_bytes INTEGER,
+                    ready_median_seconds REAL, ready_layers INTEGER,
+                    PRIMARY KEY (program, beam, shards, bank_capacity, parents_per_slot,
+                        rings_per_consume, final_chunk, arenas, history_mode, replayed))""")
+                db.executemany("INSERT OR REPLACE INTO committed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               observations)
+            return True
+        except (OSError, sqlite3.Error):
+            return False
+
+    def report(self, plan):
+        """Historical maxima. Never choose a different K from this result."""
+        result = dict(largest_committed=None, largest_replayed=None)
+        if not self.program:
+            return result
+        try:
+            if not self.path.is_file():
+                return result
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                db.row_factory = sqlite3.Row
+                for field, require_replay in (("largest_committed", 0), ("largest_replayed", 1)):
+                    row = db.execute("""
+                        SELECT beam, shards, bank_capacity, parents_per_slot, rings_per_consume,
+                               final_chunk, arenas, history_mode, replayed, peak_bytes,
+                               ready_median_seconds, ready_layers
+                        FROM committed WHERE program=? AND replayed>=?
+                        ORDER BY beam DESC, replayed DESC, rowid DESC LIMIT 1
+                    """, (self.program, require_replay)).fetchone()
+                    if row is not None:
+                        entry = dict(row)
+                        budget = plan.device_memory_budget_bytes
+                        entry["replayed"] = bool(entry["replayed"])
+                        entry["observed_peak_within_budget"] = (
+                            None if budget is None or entry["peak_bytes"] is None
+                            else entry["peak_bytes"] <= budget)
+                        result[field] = entry
+        except (OSError, TypeError, sqlite3.Error):
+            # Also covers existing delivery-only databases without this table.
+            pass
+        return result
 
 
 def _valid_width(width, limit):

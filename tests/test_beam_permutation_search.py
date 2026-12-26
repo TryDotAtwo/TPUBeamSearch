@@ -222,6 +222,34 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     assert pick()[0] == base  # cannot transfer the win across a cache regime
 
 
+def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
+    from dataclasses import replace
+    from tpu_beam_search.beam_delivery_evidence import FullInputEvidence
+
+    plan = plan_permutation_search_geometry(
+        rank_count=1, beam_width=512, move_count=2, state_width=16)
+    devices = [dict(allocator=dict(peak_bytes_in_use=123))]
+    evidence = FullInputEvidence(tmp_path, 'program')
+    row = dict(status='depth_limit', history_mode='ram', full_transition=False)
+    assert not evidence.observe(plan, [row], devices)  # first fill only
+    row.update(full_transition=True, verification={'final_rows': 512})
+    step = dict(status='published', input_counts=[512], counts=[512],
+                seconds=2.0, traced=False, events={})
+    row['layers'] = [dict(step, seconds=100., events={'backend_events': 1}),
+                     step, dict(step, traced=True, seconds=50.)]
+    assert evidence.observe(plan, [row], devices)
+    larger = replace(plan, beam_width=1024)
+    assert evidence.observe(larger, [dict(row, verification={}, layers=[])], devices)
+    report = FullInputEvidence(tmp_path, 'program').report(
+        replace(plan, device_memory_budget_bytes=122))
+    assert report['largest_committed']['beam'] == 1024
+    assert report['largest_committed']['ready_median_seconds'] is None
+    verified = report['largest_replayed']
+    assert verified['beam'] == 512 and verified['ready_median_seconds'] == 2.
+    assert verified['ready_layers'] == 1 and not verified['observed_peak_within_budget']
+    assert FullInputEvidence(tmp_path, 'other').report(plan)['largest_committed'] is None
+
+
 def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(tmp_path):
     from dataclasses import replace
     from tpu_beam_search.beam_delivery_evidence import GatherEvidence

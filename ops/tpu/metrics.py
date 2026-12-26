@@ -455,7 +455,7 @@ def portable_result(receipt, destination):
                 and capacity.get("max_steps") == requested["depth"]
                 and capacity.get("checkpoint") == raw.get("checkpoint")):
             out["capacity"] = select(capacity, "status requested_beam hardware_verified capacity_scope "
-                                    "geometry full_input_layers_upper_bound history_budget")
+                                    "geometry full_input_layers_upper_bound history_budget observed_capacity")
         else:
             out["capacity"] = {"status": "unavailable", "reason": capacity.get("reason", "shape")}
         print("Capacity estimate", json.dumps(out["capacity"]))
