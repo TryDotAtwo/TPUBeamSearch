@@ -1,17 +1,10 @@
 {
-  "mode": "search",
+  "mode": "check",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "v6e4east"
-  ],
-  "case": {
-    "beam": 1048576,
-    "depth": 9,
-    "row": 40,
-    "scramble": 20,
-    "seed": 20261122,
-    "profile": true
-  },
-  "previous_commit": "1d791c81369b834e92c7df80723e795a25deabea"
+  "targets": [],
+  "zones": [
+    "asia-northeast1-b",
+    "us-south1-ai1b"
+  ]
 }

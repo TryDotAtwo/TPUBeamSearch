@@ -100,7 +100,7 @@ def capacity_inventory(zones):
     """Read advertised single-host types and regional quota without creating nodes."""
     regions = set()
     for zone in zones:
-        if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-[a-z]", zone):
+        if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-(?:ai[0-9]+)?[a-z]", zone):
             raise ValueError("Expected a compute zone")
         regions.add(zone.rsplit("-", 1)[0])
         api = f"https://tpu.googleapis.com/v2/projects/{PROJECT}/locations/{zone}"
