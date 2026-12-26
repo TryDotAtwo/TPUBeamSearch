@@ -1,0 +1,37 @@
+name: Remote TPU access
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/tpu-access.yml']
+permissions: {}
+jobs:
+  access:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/tpu-remote-20261226'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    timeout-minutes: 5
+    steps:
+      - name: Check remote integrations without exposing configuration values
+        id: config
+        env:
+          HAS_PROVIDER: ${{ (vars.GCP_WORKLOAD_IDENTITY_PROVIDER || vars.WIF_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER || secrets.WIF_PROVIDER) != '' }}
+          HAS_SERVICE_ACCOUNT: ${{ (vars.GCP_SERVICE_ACCOUNT || vars.WIF_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT || secrets.WIF_SERVICE_ACCOUNT) != '' }}
+          HAS_HF_UPLOAD: ${{ (secrets.HF_WRITE_TOKEN || secrets.HF_TOKEN) != '' }}
+        run: |
+          echo "Google federation provider configured = $HAS_PROVIDER"
+          echo "Google service account configured = $HAS_SERVICE_ACCOUNT"
+          echo "Hugging Face upload credential configured = $HAS_HF_UPLOAD"
+          echo "federated=$HAS_PROVIDER" >> "$GITHUB_OUTPUT"
+      - name: Authenticate for read-only TPU inventory
+        if: steps.config.outputs.federated == 'true'
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: tpubeamsearch
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER || vars.WIF_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER || secrets.WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT || vars.WIF_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT || secrets.WIF_SERVICE_ACCOUNT }}
+      - name: Count available TPU nodes by state
+        if: steps.config.outputs.federated == 'true'
+        run: |
+          gcloud compute tpus tpu-vm list --project=tpubeamsearch --zone=us-west4-a --format='value(state)' | sort | uniq -c
+        shell: bash
