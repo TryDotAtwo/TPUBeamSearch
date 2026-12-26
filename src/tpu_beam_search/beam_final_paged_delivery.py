@@ -123,13 +123,19 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     compact = compact_paged_history_enabled(ranks, move_count, capacity)
     # Freeze the switch at session creation. Both executables derive the
     # descriptor format from the very same storage and static move table.
-    retire = os.environ.get('TPUBS_EXPERIMENTAL_R8_RETIRE') == '1'
+    retire = os.environ.get('TPUBS_EXPERIMENTAL_R8_RETIRE')
 
     def block_rows(arena):
-        if not retire:
+        if retire is not None and retire != '1':
             return 0
-        return _retirement_block_rows(arena, capacity, move_count, packed_move_plan,
+        rows = _retirement_block_rows(arena, capacity, move_count, packed_move_plan,
                                       final_chunk_width)
+        # The block path amortizes per-page staging only when a block can
+        # cover more than one page. Unsupported slot encodings always return
+        # zero, even under a manual request. Keep one decision for both JITs.
+        if rows and retire is None and rows <= capacity // arena.shape[0]:
+            return 0
+        return rows
     ranked = P('core')
     frontier_specs = PagedFrontier(ranked, ranked, ranked)
     prepared_specs = (IndexedFinalPayload(ranked, ranked), ranked, None, ranked, ranked)
@@ -148,8 +154,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
         return last_plane != _UNWRITTEN
 
     def write_history(history, indices, low, high, route):
-        # Keep the response wire wide. Narrow only at the final target scatter,
-        # after the live parent and route checks have gated the indices.
+        # Local links are packed at their final target. Balance responses
+        # carry a source-packed word checked against wide provenance.
         if compact:
             words = pack_final_history_word(low, route, world_size=ranks)
             return history.at[0, indices].set(words, mode='drop')

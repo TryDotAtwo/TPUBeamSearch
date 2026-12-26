@@ -15,6 +15,8 @@ reached 428.278 ms, outside the three paired inputs used for acceptance.
 
 [The complete link comparison](REMOTE_WORKFLOW.md#isolating-the-depth-5-rejection) passed on a fresh eight-chip allocation with the fixed word reader. It covers all ordered parent and route links at depths 1–9, full input bytes at depths 6–9 and sampled replay. The new compact writer reduced the paired median from 474.774 to 464.642 ms. Its comparison to the retained participant gives 1.847×. The earlier 458.854 ms record used sampled history. Keep the two records separate.
 
+[The subsequent paired test](REMOTE_WORKFLOW.md#page-retirement-and-pressure-on-the-compact-layout) reduced the median from 465.122 to 458.973 ms using absolute slot descriptors and block retirement. On all eight ranks the depth 9 trace found four pressure retries with 56.924 ms total duration, including about 33.1 ms in exact A/B union. The next comparison changes only score accumulation after the exact per-shard merge. Each resident record retains its eight words. Each published history link retains one packed word.
+
 ## Comparison contract
 
 Use the same initial scramble (20261122, 20 moves), checkpoint, action
