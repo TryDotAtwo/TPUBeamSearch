@@ -1,9 +1,11 @@
 {
-  "mode": "compare",
+  "mode": "inspect",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [],
-  "comparison": "history",
-  "reference": "a03745a3fd8fb09f7038eb43989d5fb2d7c7a00b:cube555/r8-github/51978475654/candidate.json",
-  "measurement": "325c772a6982ee2b9412b7d497dd4f8f08ae84b0:cube555/portable/51991507039/v5e8/search.json"
+  "targets": [
+    "v6e4east",
+    "v5p8east"
+  ],
+  "run_id": 51994514809,
+  "source": "408a4abd4c1a6b2e7234fa550e694a885de6f2ab"
 }
