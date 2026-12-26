@@ -135,6 +135,25 @@ def test_maximum_named_beam_fits_exactly_at_layout_limits(reuse_frontier, parent
         assert 'largest named-array estimate' not in str(minimum_refusal.value)
 
 
+def test_paged_capacity_counts_compact_history_until_first_wide_tile(monkeypatch):
+    monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_HISTORY', raising=False)
+    options = dict(rank_count=8, move_count=30, state_width=160, shard_count=64,
+                   parents_per_slot=64, reuse_frontier=True)
+    rows = 1 << 20
+    # Packed arena, locator and page IDs, six words of temporary and history
+    # data, and 64 pairs of banks with resident histograms.
+    resident = 2 * 64 * (10 * 32768 + 256) * 4
+    budget = rows * (96 + 4 + 6 * 4) + rows // 128 * 4 + resident
+    limit = plan_permutation_search_geometry(**options, beam_width='max', hbm_budget_bytes=budget)
+    assert (limit.beam_width, limit.known_device_bytes_per_rank) == (8 * rows, budget)
+    wide = plan_permutation_search_geometry(**options, beam_width=8 * rows + 1)
+    assert wide.frontier_capacity == rows + 128
+    assert wide.known_device_bytes_per_rank == resident + (rows + 128) * (96 + 4 + 8 * 4) + (rows // 128 + 1) * 4
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '0')
+    control = plan_permutation_search_geometry(**options, beam_width=8 * rows)
+    assert control.known_device_bytes_per_rank == budget + 8 * rows
+
+
 def test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary():
     options = dict(rank_count=4, move_count=30, state_width=160, shard_count=64,
                    parents_per_slot=64, hbm_budget_bytes=5 << 29)

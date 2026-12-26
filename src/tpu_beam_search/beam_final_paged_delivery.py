@@ -27,7 +27,7 @@ from .beam_final_receive import partition_final_requests, pallas_compact_final_r
 from .beam_final_response_chunk import make_final_response_chunk_call
 from .beam_final_response_routing import pallas_prepare_final_response_exchange
 from .beam_final_transport import pallas_wire_to_planes
-from .beam_history import COMPACT_HISTORY_VALID, compact_final_history_allowed, pack_final_history_word
+from .beam_history import COMPACT_HISTORY_VALID, compact_paged_history_enabled, pack_final_history_word
 
 
 _UNWRITTEN = jnp.uint32(0xffffffff)
@@ -54,12 +54,6 @@ def _history_words(requests, rank):
     move = requests[3] >> jnp.uint32(16)
     route = (rank.astype(jnp.uint32) << jnp.uint32(16)) | (requests[4] << jnp.uint32(8)) | move
     return jnp.stack((requests[0], requests[1], route))
-
-
-def compact_paged_history_enabled(ranks, move_count, capacity):
-    """Select the checked one-word ABI only when every possible parent fits."""
-    return (os.environ.get('TPUBS_EXPERIMENTAL_R8_HISTORY') == '1'
-            and compact_final_history_allowed(ranks, move_count, capacity))
 
 
 def _use_direct_response(ranks, capacity, chunk, include_balance_intervals, move_plan):

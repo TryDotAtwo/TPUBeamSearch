@@ -1,0 +1,35 @@
+name: Paged search contracts
+on:
+  push:
+    paths:
+      - '.github/workflows/paged-search.yml'
+      - 'src/tpu_beam_search/beam_*paged*.py'
+      - 'src/tpu_beam_search/beam_history.py'
+      - 'src/tpu_beam_search/beam_search_geometry.py'
+      - 'tests/test_beam_*paged*.py'
+      - 'tests/test_beam_permutation_search.py'
+      - 'tests/test_beam_checked_history_export.py'
+permissions:
+  contents: read
+jobs:
+  paged:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      JAX_PLATFORMS: cpu
+      XLA_FLAGS: --xla_force_host_platform_device_count=8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[test]' 'jax[cpu]==0.10.2'
+      - run: >-
+          python -m pytest -q -rs
+          tests/test_beam_permutation_search.py::test_paged_capacity_counts_compact_history_until_first_wide_tile
+          tests/test_beam_final_paged_arena.py::test_paged_history_word_uses_safe_geometry_by_default
+          tests/test_beam_final_paged_arena.py::test_paged_delivery_validates_full_intervals_then_replays_only_balance
+          tests/test_beam_checked_history_export.py::test_eight_rank_compact_history_preserves_owner_source_and_max_parent
+          tests/test_beam_paged_publication.py::test_paged_recovery_restores_cross_rank_moves_after_arena_deletion

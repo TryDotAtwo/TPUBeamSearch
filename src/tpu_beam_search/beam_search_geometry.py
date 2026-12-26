@@ -8,7 +8,9 @@ from .beam_final_depth import uses_split_paged_selection_geometry
 from .beam_final_materialization_round import _ROW_DMA_FRONTIER_LIMIT, use_indexed_final_rows
 from .beam_final_response import final_response_history_offset
 from .beam_frontier_ring import validate_rings_per_consume
-from .beam_history import compact_final_history_allowed, compact_final_history_parent_capacity
+from .beam_history import (
+    compact_final_history_allowed, compact_final_history_parent_capacity, compact_paged_history_enabled,
+)
 from .beam_s4_ready import clean_ready_threshold
 from .beam_stream3_capacity import (
     MAX_BANK_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
@@ -40,8 +42,9 @@ def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, r
     """Return frontier bytes and the total excluding weights and resident banks."""
     if reuse_frontier:
         frontier_bytes = frontier_capacity * (CUBE555_PACKED_BYTES + 4) + frontier_capacity // 128 * 4
-        # Wide history, local birth descriptors and the sorted schedule.
-        return frontier_bytes, frontier_bytes + frontier_capacity * (3 + 3 + 2) * 4
+        # Target history, local birth descriptors and the sorted schedule.
+        history_planes = 1 if compact_paged_history_enabled(rank_count, move_count, frontier_capacity) else 3
+        return frontier_bytes, frontier_bytes + frontier_capacity * (history_planes + 3 + 2) * 4
     frontier_bytes = 2 * frontier_capacity * state_width
     history_planes = 1 if compact_final_history_allowed(rank_count, move_count, frontier_capacity) else 5
     publication_bytes = frontier_capacity * (history_planes + 2) * 4
@@ -92,9 +95,10 @@ def _device_array_phases(*, rank_count, move_count, state_width, frontier_capaci
         # target indices, live, destination and retained positions add 4N each.
         phases.append(('final_route', base + 32 * n))
         # Prepared payload is four words plus one grouped ordinal. Stage
-        # preserves it and the accepted arena, returning wide history, two
+        # preserves it and the accepted arena, returning history, two
         # row vectors and four page vectors. Sort/copy temporaries are extra.
-        phases.append(('final_stage', base + 20 * n + 20 * frontier_capacity
+        history_planes = 1 if compact_paged_history_enabled(rank_count, move_count, frontier_capacity) else 3
+        phases.append(('final_stage', base + 20 * n + 4 * (history_planes + 2) * frontier_capacity
                        + 16 * (frontier_capacity // 128)))
     return tuple(phases)
 
@@ -108,10 +112,13 @@ def _maximum_named_beam_width(*, rank_count, move_count, state_width, minimum_pa
     shards = range(1, MAX_LOGICAL_SHARDS + 1) if shard_count is None else (shard_count,)
     largest_tiles = _ceil_div(_MAX_BEAM_WIDTH, rank_count * 128)
     boundaries = {0, largest_tiles}
+    # Either publication layout can switch history ABI at the parent limit.
+    limits = [compact_final_history_parent_capacity(rank_count)]
     if not reuse_frontier:
-        for capacity in (compact_final_history_parent_capacity(rank_count), _ROW_DMA_FRONTIER_LIMIT):
-            if 0 < capacity // 128 < largest_tiles:
-                boundaries.add(capacity // 128)
+        limits.append(_ROW_DMA_FRONTIER_LIMIT)
+    for capacity in limits:
+        if 0 < capacity // 128 < largest_tiles:
+            boundaries.add(capacity // 128)
     bounds = sorted(boundaries)
     best_tiles = 0
     for lower, upper in zip(bounds, bounds[1:]):

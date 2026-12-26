@@ -36,6 +36,16 @@ def compact_final_history_allowed(world_size, move_count, parent_capacity):
             and 1 <= parent_capacity <= compact_final_history_parent_capacity(world_size))
 
 
+def compact_paged_history_enabled(ranks, move_count, capacity):
+    """Use a single checked word when all possible source-local indices fit.
+
+    Retain the legacy switch for comparing the wide writer. A forced compact
+    request never overrides the layout bounds.
+    """
+    return (compact_final_history_allowed(ranks, move_count, capacity)
+            and os.environ.get('TPUBS_EXPERIMENTAL_R8_HISTORY', '1') == '1')
+
+
 def packed_disk_history_allowed(world_size, move_count, parent_capacity):
     """Whether three-word device history can use five-byte disk records."""
     return (type(world_size) is int and 1 <= world_size <= 8

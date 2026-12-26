@@ -256,10 +256,14 @@ def test_counted_balance_materialization_matches_dense_with_reordered_pages_and_
         np.testing.assert_array_equal(actual, expected)
 
 
-def test_paged_history_word_requires_opt_in_and_safe_geometry(monkeypatch):
+def test_paged_history_word_uses_safe_geometry_by_default(monkeypatch):
     from tpu_beam_search.beam_final_paged_delivery import compact_paged_history_enabled
 
     monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_HISTORY', raising=False)
+    assert compact_paged_history_enabled(8, 30, 131072)
+    assert compact_paged_history_enabled(4, 32, 1 << 22)
+    assert not compact_paged_history_enabled(4, 32, (1 << 22) + 1)
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '0')
     assert not compact_paged_history_enabled(8, 30, 131072)
     monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '1')
     assert compact_paged_history_enabled(8, 30, 131072)
@@ -329,7 +333,10 @@ def test_paged_delivery_validates_full_intervals_then_replays_only_balance(packe
     from tpu_beam_search.beam_history import COMPACT_HISTORY_VALID, unpack_final_history_word
     from tpu_beam_search import beam_final_delivery_exchange as delivery
 
-    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '1' if compact else '0')
+    if compact:
+        monkeypatch.delenv('TPUBS_EXPERIMENTAL_R8_HISTORY', raising=False)
+    else:
+        monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '0')
     request_modes = []
     real_exchange = delivery.make_final_chunk_exchange
 

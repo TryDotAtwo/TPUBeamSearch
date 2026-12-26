@@ -225,6 +225,8 @@ def test_paged_disk_failure_recovers_donated_arena_and_retries(tmp_path, monkeyp
 def test_owned_wide_paged_selection_preserves_ties_and_retires_banks_before_routing(monkeypatch):
     from types import SimpleNamespace
 
+    monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '0')
+
     from jax.experimental.pallas import tpu as pltpu
     from tpu_beam_search import beam_final_depth
     from tpu_beam_search.beam_candidate_round import CandidateRoundState
