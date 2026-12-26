@@ -312,8 +312,12 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             def prepare():
                 parents = jnp.where(lanes < remote, outgoing[0], jnp.uint32(0))
                 moves = jnp.where(lanes < remote, outgoing[3] >> jnp.uint32(16), jnp.uint32(0))
-                packed = materialize_paged_rows(arena, parents, moves, generators,
-                                                packed_move_plan=move_plan, count=remote)
+                # The birth rank reads surplus parents from the old generation
+                # before retirement. Reuse the same bounded block as local moves.
+                rows = block_rows(arena.arena) if line_moves and direct else 0
+                packed = materialize_paged_rows(
+                    arena, parents, moves, generators, packed_move_plan=move_plan,
+                    count=remote, register_block=rows, interpret=interpret)
                 if direct:
                     return _bytes_to_words(packed).T
                 return jnp.pad(packed, ((0, 0), (0, 32)))

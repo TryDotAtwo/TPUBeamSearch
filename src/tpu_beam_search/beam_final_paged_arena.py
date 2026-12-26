@@ -145,13 +145,23 @@ def _permute_packed_words(rows, moves, generators):
     return _bytes_to_words(permute_cube555_frontier(_words_to_bytes(rows), sources))
 
 
+def _line_children(arena, slots, moves, plan, *, interpret=False):
+    """Both local and surplus children use the physical 128-word source lines."""
+    from .beam_cube555_frontier_codec import _apply_register_moves
+    from .beam_paged_word_gather import gather_paged_word_rows
+
+    lines, offsets = gather_paged_word_rows(arena, slots)
+    return _apply_register_moves(lines, moves, plan, offsets=offsets, interpret=interpret)
+
+
 def materialize_paged_rows(frontier, parents, moves, generators, *, packed_move_plan=None,
-                            count=None):
+                            count=None, register_block=0, interpret=False):
     """Make a balance chunk from the still-readable old arena.
 
-    An explicit live prefix bounds packed-move work to 128-row tiles and
-    leaves the fixed-width output tail zero. Uncounted callers retain the
-    dense reference path.
+    The counted path reads only blocks intersecting the live prefix. A
+    nonzero register_block uses the same source-line kernel as local
+    retirement after resolving logical parents through the old locator.
+    The default handles arbitrary page sizes in 128-row tiles.
     """
     if packed_move_plan is not None and count is not None:
         parents, moves = jnp.asarray(parents), jnp.asarray(moves)
@@ -163,7 +173,11 @@ def materialize_paged_rows(frontier, parents, moves, generators, *, packed_move_
         if not width:
             return jnp.zeros((0, PACKED_BYTES), jnp.uint8)
         live_count = jnp.clip(_scalar(count), 0, width)
-        tile_rows = 128
+        if register_block and (register_block < 128 or register_block % 128
+                               or _shape(frontier)[1] != 128
+                               or packed_move_plan.operations.shape[1] > 128):
+            raise ValueError('invalid register balance block or move table')
+        tile_rows = register_block or 128
         output_rows = (width + tile_rows - 1) // tile_rows * tile_rows
         lanes = jnp.arange(tile_rows, dtype=jnp.int32)
 
@@ -174,8 +188,15 @@ def materialize_paged_rows(frontier, parents, moves, generators, *, packed_move_
             # back into an earlier request interval.
             tile_parents = jnp.where(live, jnp.take(parents, indices, mode='clip'), 0)
             tile_moves = jnp.where(live, jnp.take(moves, indices, mode='clip'), 0)
-            rows = _gather_words(frontier, tile_parents)
-            children = apply_cube555_packed_moves(rows, tile_moves, packed_move_plan)
+            if register_block:
+                valid = live & (tile_parents >= 0) & (tile_parents < frontier.locator.shape[0])
+                slots = jnp.take(frontier.locator, tile_parents, mode='clip')
+                children = _line_children(
+                    frontier.arena, jnp.where(valid, slots, -1), tile_moves,
+                    packed_move_plan, interpret=interpret)
+            else:
+                rows = _gather_words(frontier, tile_parents)
+                children = apply_cube555_packed_moves(rows, tile_moves, packed_move_plan)
             children = jnp.where(live[:, None], children, jnp.uint32(0))
             return lax.dynamic_update_slice(output, children, (tile * tile_rows, 0))
 
@@ -298,7 +319,7 @@ def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows
     when that parent's children span multiple blocks.
     """
     from .beam_cube555_frontier_codec import _apply_register_moves, _apply_packed_moves_xla
-    from .beam_paged_word_gather import gather_paged_word_rows, gather_paged_words
+    from .beam_paged_word_gather import gather_paged_words
 
     pages, page_size = _shape(frontier)
     capacity = pages * page_size
@@ -324,9 +345,7 @@ def _materialize_slot_blocks(frontier, schedule, packed_move_plan, *, block_rows
         if line_moves:
             # A 24-word record can cross one 128-word boundary. The line
             # loader already puts its wrapped prefix at lanes 0..15.
-            lines, offsets = gather_paged_word_rows(arena, slots)
-            children = _apply_register_moves(lines, moves, packed_move_plan,
-                                             offsets=offsets, interpret=interpret)
+            children = _line_children(arena, slots, moves, packed_move_plan, interpret=interpret)
         else:
             parents = gather_paged_words(arena, slots)
             children = lax.platform_dependent(

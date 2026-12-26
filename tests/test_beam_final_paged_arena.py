@@ -216,8 +216,20 @@ def test_retirement_blocks_preserve_cross_block_parents_and_unwritten_pages():
         np.testing.assert_array_equal(got, wanted)
         np.testing.assert_array_equal(fused, wanted)
     labelled = raw[parents[:n, None], moves[action[:n]]]
-    np.testing.assert_array_equal(gather_paged_frontier(result, targets[:n]),
-                                  pack_cube555_frontier(labelled, codec))
+    expected = pack_cube555_frontier(labelled, codec)
+    np.testing.assert_array_equal(gather_paged_frontier(result, targets[:n]), expected)
+    # Requests carry logical parents. Cover the old locator, a partial last
+    # block, a repeated parent, a live invalid lane and nonzero dead inputs.
+    remote = parents.astype(np.uint32)
+    remote[7] = capacity
+    remote[n:] = 1
+    sent = materialize_paged_rows(old, remote, action.astype(np.uint32), moves,
+                                   packed_move_plan=plan, count=n, register_block=384,
+                                   interpret=True)
+    wanted = np.zeros((capacity, 96), np.uint8)
+    wanted[:n] = expected
+    wanted[7] = 0
+    np.testing.assert_array_equal(sent, wanted)
     targets[1] = targets[0]
     bad = prepare(targets, True)
     assert bool(bad.error)
