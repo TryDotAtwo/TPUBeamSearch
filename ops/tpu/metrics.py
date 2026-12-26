@@ -70,7 +70,7 @@ def show_root(receipt):
 def show_outcome(name, raw):
     """Keep non-exception driver exits distinct from process failures."""
     fields = ("status", "stage", "search_status", "consecutive_full_layers",
-              "failure_kind", "warm_full_layers", "verified_solution_count")
+              "failure_kind", "rejected_at", "warm_full_layers", "verified_solution_count")
     for key in fields:
         value = raw.get(key)
         if value is not None and re.fullmatch(r"[-a-zA-Z0-9_]{1,64}", str(value)):
@@ -143,6 +143,13 @@ def public_metrics(receipt, destination):
 
     arms = {name: arm_metrics(receipt["arms"][name], name) for name in ("control", "candidate")}
     control, candidate = arms.values()
+    comparison = json.loads((BASE / "request.json").read_text()).get("comparison", "combined")
+    if comparison == "history":
+        widths = [a["geometry"]["history_transport_bytes_per_state"] for a in arms.values()]
+        if widths != [12, 4] or any(a["configuration"]["tune_paged_gather"] for a in arms.values()):
+            raise ValueError("Expected a wide/compact pair with the same fixed reader")
+    for arm in arms.values():
+        arm["comparison"] = comparison
     if control["input"] != candidate["input"] or control["devices"] != candidate["devices"]:
         raise ValueError("Input or device mismatch")
     if control["model"] != candidate["model"] or control["runtime_versions"] != candidate["runtime_versions"]:
@@ -191,7 +198,7 @@ def archive_control():
     other = receipt["arms"].get("candidate", {})
     show_outcome("candidate", other)
     inflight = other.get("in_flight_layer", {})
-    trial = {s["published_depth"]: s for s in other.get("layers", [])}
+    trial = {s["attempted_depth"]: s for s in other.get("layers", [])}
     if "attempted_depth" in inflight:
         trial[inflight["attempted_depth"]] = inflight
     for layer in out["layers"]:

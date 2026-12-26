@@ -1433,6 +1433,21 @@ def run_scale(args, report, target, started):
             save_report(report, target)
             print(json.dumps(sample | {"consecutive_full_layers": len(full_layers)}), flush=True)
             if result.status != "published":
+                if result.status == "error" and args.reuse_frontier:
+                    # Cold diagnostic on failure only. Before apply the original
+                    # arena is untouched. Failed apply returns a recovered depth.
+                    final = result.final_outputs
+                    if final is None:
+                        report["rejected_at"] = "candidate"
+                    else:
+                        for key in ("prior_error", "flush_error", "selection_error", "delivery_error"):
+                            value = getattr(final, key, None)
+                            if value is not None and np.any(jax.device_get(value)):
+                                report["rejected_at"] = key
+                                break
+                        else:
+                            report["rejected_at"] = ("apply" if previous.storage.arena.is_deleted()
+                                                     else "stage")
                 status = result.status
                 break
             if input_count == args.beam and not full:

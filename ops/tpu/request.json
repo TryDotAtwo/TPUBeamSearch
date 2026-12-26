@@ -1,6 +1,7 @@
 {
-  "mode": "archive",
+  "mode": "search",
   "project_number": "464602775770",
-  "run_id": 51961027345,
-  "source": "1b0483c4df74c90f8477e7dcbf80f3fd3604fc2c"
+  "previous_commit": "96fabccdaa78754aef12173214edb58ba82fbcba",
+  "verify_root": false,
+  "comparison": "history"
 }

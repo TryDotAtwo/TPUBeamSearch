@@ -12,6 +12,11 @@ REPORT = "beam_cube555_scale_physical_gate.json"
 ARMS = ("control", "candidate")
 
 
+def history_only():
+    request = json.loads(Path(__file__).with_name("request.json").read_text())
+    return request.get("comparison", "combined") == "history"
+
+
 def options(work, arm, *, output=None):
     output = work / arm if output is None else output
     args = [
@@ -25,7 +30,9 @@ def options(work, arm, *, output=None):
         "--paired-frontier-directory", str(output / "capture"), "--profile-paged-phases",
     ]
     if arm == "candidate":
-        args += ["--tune-paged-gather", "--paired-reference", str(work / "control" / REPORT)]
+        if not history_only():
+            args.append("--tune-paged-gather")
+        args += ["--paired-reference", str(work / "control" / REPORT)]
     return args
 
 
@@ -36,8 +43,9 @@ def environment(work, arm):
                JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none",
                TPUBS_EXPERIMENTAL_WORD_FEATURES="1")
     for name in ("HISTORY", "RETIRE", "UNION"):
-        env["TPUBS_EXPERIMENTAL_R8_" + name] = "1" if arm == "candidate" else "0"
-    if arm == "control":
+        enabled = arm == "candidate" and (name == "HISTORY" or not history_only())
+        env["TPUBS_EXPERIMENTAL_R8_" + name] = "1" if enabled else "0"
+    if arm == "control" or history_only():
         env["TPUBS_EXPERIMENTAL_R8_GATHER"] = "0"
     return env
 
@@ -51,6 +59,11 @@ def check(work, *, root_only=False):
 
     model = work / "payload/model"
     puzzle = load_puzzle(model / "puzzle_info.json", state_len=150, move_count=30)
+    if history_only():
+        wide, compact = (environment(work, name) for name in ARMS)
+        changed = {key for key in wide.keys() | compact.keys() if wide.get(key) != compact.get(key)}
+        if changed != {"TPUBS_EXPERIMENTAL_R8_HISTORY"}:
+            raise ValueError("More than the history writer changed")
     if not root_only:
         loader = _load_module_from_path("tpu_gate_pinned_artgor_jax_model", work / "jax_model.py")
         if not loader.load_params_from_pt(model / "q555_2k_BEST.pt"):
