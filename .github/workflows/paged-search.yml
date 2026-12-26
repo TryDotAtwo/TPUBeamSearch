@@ -24,6 +24,8 @@ on:
       - 'tests/test_beam_s4_s5_service.py'
       - 'src/tpu_beam_search/beam_search_observations.py'
       - 'src/tpu_beam_search/beam_graph_structure.py'
+      - 'src/tpu_beam_search/beam_hash.py'
+      - 'tests/test_beam_hash.py'
       - 'src/tpu_beam_search/cli.py'
       - 'src/tpu_beam_search/beam_stream2_sparse.py'
       - 'src/tpu_beam_search/beam_decision.py'
@@ -60,6 +62,8 @@ jobs:
           tests/test_beam_permutation_search.py::test_structural_work_counts_every_shard_and_exact_key_word_limit
           tests/test_beam_permutation_search.py::test_search_automatically_prices_only_matching_ready_requests
           tests/test_beam_permutation_search.py::test_verified_delivery_cost_survives_process_and_requires_equal_evidence
+          tests/test_beam_permutation_search.py::test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets
+          tests/test_beam_hash.py::test_word_arithmetic_matches_unsigned64_modulo
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
           tests/test_beam_permutation_search.py::test_move_stable_equalities_reduce_corrections_without_merging_scores
           tests/test_beam_permutation_search.py::test_orbit_storage_selection_uses_width_and_alphabet_and_preserves_hashes

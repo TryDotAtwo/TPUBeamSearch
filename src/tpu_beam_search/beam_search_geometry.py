@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import gcd, isfinite
 from .beam_decision import matched_horizons
+from .beam_hash import modulo_lane_work
 
 from .beam_cube555_frontier_codec import CUBE555_PACKED_BYTES
 from .beam_final_depth import uses_split_paged_selection_geometry
@@ -267,9 +268,9 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     joint = direct and bins is not None and fits_score_ordinal(bins, live, pitch)
     planes = (6 if joint else 6 + (1 if implicit else 2)) if direct else 7
     directory = _ceil_div(ranks * shards, 128) if direct else 0
-    # beam_hash._mod walks all bits of the 64-bit distribution for
-    # non-power-of-two moduli. The mask path only visits each lane once.
-    route_passes = 64 if shards & (shards - 1) else 1
+    # Count the reduction selected from the actual modulus, including
+    # non-power-of-two meshes. Both salts use the same integer reducer.
+    route_passes = modulo_lane_work(shards) + modulo_lane_work(ranks)
     route = rings * (pitch * route_passes + 128 * (ranks - 1 + directory))
     logical = _ceil_div(beam, ranks * shards * 1024) * 1024
     trigger = max(logical, 1 << (max(logical, live).bit_length() - 2))

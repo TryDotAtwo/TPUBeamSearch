@@ -48,10 +48,64 @@ def _distribution(words, salt):
     return _mix(_xor(_xor(_xor(lo, (hi[1], hi[0])), _constant(salt)), _mix(added)))
 
 
+def _byte_reduction(modulus):
+    """Exact constant division of the folded unsigned distribution.
+
+    Write x as eight bytes and replace each positional weight by its
+    residue. For 0 <= s <= bound < 2**p the quotient formed with the
+    truncated reciprocal floor(2**p / m) is exact or one too small:
+    the error *before* flooring is strictly less than s/2**p or zero.
+    Require even the largest possible product to fit one uint32. The
+    generic routing API also accepts larger, non-ABI moduli.
+    """
+    m = int(modulus)
+    coefficients = tuple(pow(256, i, m) for i in range(8))
+    bound = 255 * sum(coefficients)
+    p = bound.bit_length()
+    reciprocal = (1 << p) // m
+    if p >= 32 or bound * reciprocal >= 1 << 32:
+        return None
+    return coefficients, p, reciprocal
+
+
+def modulo_lane_work(modulus):
+    """Count lane operations for a static modulus, not hardware cycles."""
+    if not modulus & (modulus - 1):
+        return 1
+    plan = _byte_reduction(modulus)
+    if plan is None:
+        return 64  # lower bound of one dependent update per bit
+    coefficients, _, _ = plan
+    # Extract each byte (no shift on the low, no mask on the high),
+    # multiply a non-unit residue, balance seven additions, then
+    # multiply/shift, multiply/subtract and compare/subtract/select.
+    extraction = 2 * (3 + 3)
+    return extraction + sum(c != 1 for c in coefficients) + 7 + 7
+
+
 def _mod(a, modulus):
     if modulus & (modulus - 1) == 0:
         return a[0] & jnp.uint32(modulus - 1)
     m = jnp.uint32(modulus)
+    plan = _byte_reduction(modulus)
+    if plan is not None:
+        coefficients, p, reciprocal = plan
+        terms = []
+        for i, coefficient in enumerate(coefficients):
+            shift = (i % 4) * 8
+            digit = a[i // 4]
+            if shift:
+                digit = digit >> shift
+            if shift != 24:
+                digit = digit & jnp.uint32(255)
+            terms.append(digit if coefficient == 1 else digit * jnp.uint32(coefficient))
+        while len(terms) > 1:
+            terms = [x + y for x, y in zip(terms[::2], terms[1::2])]
+        folded = terms[0]
+        q = (folded * jnp.uint32(reciprocal)) >> p
+        rem = folded - q * m
+        return jnp.where(rem >= m, rem - m, rem)
+
     def bit_step(i, rem):
         bit = jnp.where(i < 32, (a[1] >> (31 - i)) & 1,
                         (a[0] >> (63 - i)) & 1)

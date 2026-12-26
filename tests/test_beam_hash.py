@@ -15,7 +15,7 @@ def oracle(lo, hi, salt):
     return mix(lo ^ rotated ^ salt ^ mix((hi + 0x9e3779b97f4a7c15) & mask))
 
 
-@pytest.mark.parametrize('world,shards', [(8, 7), (3, 2**32 - 1), (256, 1024), (1, 1)])
+@pytest.mark.parametrize('world,shards', [(8, 7), (3, 2**32 - 1), (256, 1024), (1, 1), (127, 251)])
 def test_word_arithmetic_matches_unsigned64_modulo(world, shards):
     rng = np.random.default_rng(74)
     words = rng.integers(0, 2**32, (4, 256), dtype=np.uint32)
