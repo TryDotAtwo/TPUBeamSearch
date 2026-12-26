@@ -6,7 +6,7 @@ could change rounding or ties. This cache cannot authorize one.
 No links, states, logs or executable objects are written here.
 """
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 import hashlib
 from importlib.metadata import PackageNotFoundError, files
@@ -70,6 +70,27 @@ def delivery_target(program, *, timed, tasks):
     return _key([program, timed, "ram", tasks]) if program else None
 
 
+def capacity_failure_kind(exc):
+    """Only label HBM when XLA identifies an actual device allocation failure."""
+    if isinstance(exc, MemoryError):
+        return "host_memory_error"
+    reason = str(exc).lower()
+    hbm = "hbm" in reason and ("out of memory" in reason or "allocat" in reason)
+    program = ("e0101" in reason and "runtimeprogramallocationfailure" in reason
+               and "memory" in reason and "reserv" in reason)
+    if "resource_exhausted" in reason and (hbm or program):
+        from jax.errors import JaxRuntimeError
+
+        if isinstance(exc, JaxRuntimeError):
+            return "device_hbm_oom"
+    return type(exc).__name__
+
+
+def _layout(plan):
+    return (plan.beam_width, plan.shard_count, plan.bank_capacity, plan.parents_per_slot,
+            plan.rings_per_consume, plan.final_chunk_width, plan.frontier_arena_count)
+
+
 class FullInputEvidence:
     """Retain previously attained widths separately from projected capacity.
 
@@ -82,6 +103,33 @@ class FullInputEvidence:
     def __init__(self, directory, program):
         self.path = Path(directory).absolute() / "delivery.sqlite"
         self.program = program
+
+    @contextmanager
+    def track(self, plan, *, history_mode, reader, timed=False, trace=False):
+        """Keep terminal outcomes separate from historical successes.
+
+        Starting a request, or being interrupted, does not imply a failed
+        allocation. Never persist an exception message, path, or initial state.
+        """
+        state = dict(stage="history_open", reader=reader, timed=timed, trace=trace,
+                     history_mode=history_mode, depth=None, status=None)
+        try:
+            yield state
+        except Exception as exc:
+            state.update(status="exception", failure=capacity_failure_kind(exc))
+            raise
+        finally:
+            if self.program and state["status"] is not None:
+                try:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                        db.execute("""CREATE TABLE IF NOT EXISTS last_attempt (
+                            program TEXT, layout TEXT, outcome TEXT,
+                            PRIMARY KEY (program, layout))""")
+                        db.execute("INSERT OR REPLACE INTO last_attempt VALUES (?,?,?)",
+                                   (self.program, _key(_layout(plan)), json.dumps(state)))
+                except (OSError, sqlite3.Error, TypeError, ValueError):
+                    pass  # Evidence cannot mask the search result.
 
     def observe(self, plan, searches, devices):
         if not self.program or not searches:
@@ -103,9 +151,7 @@ class FullInputEvidence:
                            and not layer["events"].get("backend_events")
                            and sum(layer["input_counts"]) == sum(layer["counts"]) == k
                            and isfinite(layer["seconds"]) and layer["seconds"] > 0)]
-            observations.append((self.program, k, plan.shard_count, plan.bank_capacity,
-                                 plan.parents_per_slot, plan.rings_per_consume,
-                                 plan.final_chunk_width, plan.frontier_arena_count,
+            observations.append((self.program, *_layout(plan),
                                  search["history_mode"], int(replay), peak,
                                  median(seconds) if seconds else None, len(seconds)))
         if not observations:
@@ -128,7 +174,7 @@ class FullInputEvidence:
 
     def report(self, plan):
         """Historical maxima. Never choose a different K from this result."""
-        result = dict(largest_committed=None, largest_replayed=None)
+        result = dict(largest_committed=None, largest_replayed=None, latest_for_layout=None)
         if not self.program:
             return result
         try:
@@ -136,6 +182,19 @@ class FullInputEvidence:
                 return result
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
                 db.row_factory = sqlite3.Row
+
+                def latest(layout):
+                    try:
+                        row = db.execute("SELECT outcome FROM last_attempt WHERE program=? AND layout=?",
+                                         (self.program, _key(layout))).fetchone()
+                        if row is not None:
+                            data = json.loads(row[0])
+                            return data if isinstance(data, dict) else None
+                    except (ValueError, TypeError, sqlite3.Error):
+                        pass  # Older caches only have the committed table.
+                    return None
+
+                result["latest_for_layout"] = latest(_layout(plan))
                 for field, require_replay in (("largest_committed", 0), ("largest_replayed", 1)):
                     row = db.execute("""
                         SELECT beam, shards, bank_capacity, parents_per_slot, rings_per_consume,
@@ -146,6 +205,9 @@ class FullInputEvidence:
                     """, (self.program, require_replay)).fetchone()
                     if row is not None:
                         entry = dict(row)
+                        entry["latest_for_layout"] = latest(tuple(row[k] for k in (
+                            "beam", "shards", "bank_capacity", "parents_per_slot",
+                            "rings_per_consume", "final_chunk", "arenas")))
                         budget = plan.device_memory_budget_bytes
                         entry["replayed"] = bool(entry["replayed"])
                         entry["observed_peak_within_budget"] = (

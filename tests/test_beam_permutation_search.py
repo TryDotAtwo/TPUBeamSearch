@@ -249,6 +249,25 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     assert verified['ready_layers'] == 1 and not verified['observed_peak_within_budget']
     assert FullInputEvidence(tmp_path, 'other').report(plan)['largest_committed'] is None
 
+    # A later failed attempt is visible alongside the previous success.
+    # Do not call a host error an HBM cap or attach it to a different shape.
+    with pytest.raises(MemoryError, match='private'):
+        with evidence.track(plan, history_mode="ram", reader="words") as run:
+            run.update(stage="sync_history", depth=2)
+            raise MemoryError("private input, RESOURCE_EXHAUSTED: HBM allocation")
+    report = FullInputEvidence(tmp_path, 'program').report(larger)
+    assert report["latest_for_layout"] is None
+    entry = report["largest_replayed"]
+    assert entry["beam"] == 512
+    assert entry["latest_for_layout"]["failure"] == "host_memory_error"
+    assert entry["latest_for_layout"]["stage"] == "sync_history"
+    assert "private" not in str(entry)
+    with evidence.track(plan, history_mode="ram", reader="aligned") as run:
+        run.update(status="solved_overflow", stage="terminal")
+    latest = evidence.report(plan)["latest_for_layout"]
+    assert latest["status"] == "solved_overflow" and latest["reader"] == "aligned"
+    assert "failure" not in latest
+
 
 def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(tmp_path):
     from dataclasses import replace

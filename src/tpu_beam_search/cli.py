@@ -294,6 +294,8 @@ def _run(args, events):
             # Only emit scalar progress. Do not retain a JAX buffer.
             print(json.dumps(dict(task=name, layer=row)), file=sys.stderr, flush=True)
             layers.append(row)
+            if row["status"] == "published":
+                attempt["depth"] = len(layers)
             pending_reader = (args.tune_paged_gather and "gather_choice" not in result
                               and sum(row["counts"]) == args.beam)
             if target == len(layers) + 1 and row["status"] == "published" and not pending_reader:
@@ -304,6 +306,7 @@ def _run(args, events):
             # The request includes calibration. The next ready-layer interval
             # excludes calibration and all compilation events it generated.
             result["gather_choice"] = dict(data, task=name, task_index=index, events=dict(events.counters - last))
+            attempt["reader"] = data["selected"]
             last = events.counters.copy()
             if target == len(layers) + 1:
                 start_trace()
@@ -317,6 +320,7 @@ def _run(args, events):
                 adopt = readers.select(index, depth)
                 result.setdefault("gather_selections", []).append(dict(readers.decision, task=name))
                 used_prior |= adopt
+                attempt["reader"] = readers.decision["selected"]
                 return adopt
 
         if budget.full_horizon_payload_fits is False:
@@ -327,7 +331,10 @@ def _run(args, events):
             directory = TemporaryDirectory(prefix="history-", dir=root)
         else:
             directory = nullcontext(args.history_dir)
-        with directory as storage:
+        baseline = result.get("gather_choice", {}).get("selected", session.frontier_reader)
+        with capacity.track(plan, history_mode=budget.mode, reader=baseline,
+                            timed=args.timings, trace=target is not None) as attempt, directory as storage:
+            attempt["stage"] = "search"
             if target == 1 and not (args.tune_paged_gather and "gather_choice" not in result
                                     and args.beam == 1):
                 start_trace()
@@ -341,6 +348,7 @@ def _run(args, events):
             finally:
                 if tracing:
                     jax.profiler.stop_trace()
+            attempt.update(stage="sync_history", depth=int(outcome.published.depth))
             outcome.published.history.wait_for_transfers()
             elapsed = perf_counter() - began
             paths = [[names[int(i)] for i in s.path.moves] for s in solutions]
@@ -357,11 +365,14 @@ def _run(args, events):
             program_seconds += elapsed
             program_events.update(events.counters - before)
             if args.verify_frontier and outcome.status not in ("error", "solved_overflow"):
+                attempt["stage"] = "verify_frontier"
                 check_started = perf_counter()
                 verified = session.verify_frontier(start, outcome.published)
                 verified["seconds"] = perf_counter() - check_started
                 result["searches"][-1]["verification"] = verified
             # Never hold the previous arena during another independent start.
+            attempt.update(stage="terminal", status=outcome.status, full_transition=transitions > 0,
+                           verified="verification" in result["searches"][-1])
             del outcome, solutions
             result["searches"][-1]["history_mode"] = budget.mode
         if result["searches"][-1]["status"] in ("error", "solved_overflow"):

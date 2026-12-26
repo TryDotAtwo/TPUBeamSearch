@@ -1568,17 +1568,11 @@ def _failure_kind(exc, stage, capacity_probe):
     if isinstance(exc, MemoryError):
         return "host_memory_error"
     if capacity_probe:
-        hbm_allocation = ("hbm" in reason
-                          and ("out of memory" in reason or "allocat" in reason))
-        program_allocation = ("e0101" in reason and "runtimeprogramallocationfailure" in reason
-                              and "memory" in reason and "reserv" in reason)
-        if (stage in {"prepare_search", "initialize_search", "grow_frontier", "full_layer",
-                      "sync_frontier", "sync_history"}
-                and "resource_exhausted" in reason and (hbm_allocation or program_allocation)):
-            from jax.errors import JaxRuntimeError
+        if stage in {"prepare_search", "initialize_search", "grow_frontier", "full_layer",
+                     "sync_frontier", "sync_history"}:
+            from tpu_beam_search.beam_delivery_evidence import capacity_failure_kind
 
-            if isinstance(exc, JaxRuntimeError):
-                return "device_hbm_oom"
+            return capacity_failure_kind(exc)
         return type(exc).__name__
     if any(marker in reason for marker in ("resource_exhausted", "out of memory", "ran out of memory")):
         return "resource_exhausted"
