@@ -15,7 +15,7 @@ ARMS = ("control", "candidate")
 def comparison():
     request = json.loads(Path(__file__).with_name("request.json").read_text())
     kind = request.get("comparison", "combined")
-    if kind not in ("combined", "history", "retirement", "pressure"):
+    if kind not in ("combined", "history", "retirement", "pressure", "line_moves"):
         raise ValueError("Unknown physical comparison")
     return kind
 
@@ -40,7 +40,7 @@ def options(work, arm, *, output=None):
         args.extend(["--candidate-trace-after-full-layers", "3", "--candidate-trace-windows", "16"])
     else:
         args.append("--profile-paged-phases")
-        if kind == "pressure":
+        if kind == "pressure" or (kind == "line_moves" and arm == "candidate"):
             args.append("--paged-final-trace")
     if arm == "candidate":
         if kind == "combined":
@@ -57,8 +57,11 @@ def environment(work, arm):
                TPUBS_EXPERIMENTAL_WORD_FEATURES="1")
     kind = comparison()
     enabled = set()
-    if kind == "pressure":
+    if kind in ("pressure", "line_moves"):
         enabled.update(("HISTORY", "RETIRE"))
+    if kind == "line_moves":
+        env["TPUBS_EXPERIMENTAL_LINE_MOVES"] = "1" if arm == "candidate" else "0"
+        enabled.add("UNION")
     elif kind == "retirement":
         enabled.add("HISTORY")
     if arm == "candidate":
@@ -87,8 +90,9 @@ def check(work, *, root_only=False):
     if kind != "combined":
         base, variant = (environment(work, name) for name in ARMS)
         changed = {key for key in base.keys() | variant.keys() if base.get(key) != variant.get(key)}
-        axis = {"history": "HISTORY", "retirement": "RETIRE", "pressure": "UNION"}[kind]
-        if changed != {"TPUBS_EXPERIMENTAL_R8_" + axis}:
+        axis = {"history": "R8_HISTORY", "retirement": "R8_RETIRE",
+                "pressure": "R8_UNION", "line_moves": "LINE_MOVES"}[kind]
+        if changed != {"TPUBS_EXPERIMENTAL_" + axis}:
             raise ValueError("Unexpected additional switch in " + kind)
     if not root_only:
         loader = _load_module_from_path("tpu_gate_pinned_artgor_jax_model", work / "jax_model.py")

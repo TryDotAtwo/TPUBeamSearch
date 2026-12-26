@@ -1256,7 +1256,9 @@ def run_scale(args, report, target, started):
         choose = getattr(apply_paged, "retirement_block_rows", None)
         arena = current.storage.arena
         local_shape = jax.ShapeDtypeStruct(arena.shape[1:], arena.dtype)
-        report["geometry"]["retirement_block_rows"] = choose(local_shape) if choose else 0
+        rows = choose(local_shape) if choose else 0
+        report["geometry"].update(retirement_block_rows=rows,
+                                  fused_line_moves=bool(rows and getattr(apply_paged, "line_moves", False)))
     state = session._initialize_round_state()
     def frontier_buffers(depth):
         return depth.storage if args.reuse_frontier else depth.frontiers

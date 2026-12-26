@@ -253,7 +253,12 @@ def public_metrics(receipt, destination):
         widths = [a["geometry"]["history_transport_bytes_per_state"] for a in arms.values()]
         if widths != [12, 4] or any(a["configuration"]["tune_paged_gather"] for a in arms.values()):
             raise ValueError("Expected a wide/compact pair with the same fixed reader")
-    if comparison in ("retirement", "pressure"):
+    if comparison == "line_moves":
+        fused = [a["geometry"]["fused_line_moves"] for a in arms.values()]
+        if fused != [False, True]:
+            raise ValueError("Expected separate and fused reads on the same blocked writer")
+        print("Fused parent line", fused)
+    if comparison in ("retirement", "pressure", "line_moves"):
         rows = [a["geometry"]["retirement_block_rows"] for a in arms.values()]
         if (rows[0] != (0 if comparison == "retirement" else rows[1]) or rows[1] <= 0
                 or any(a["geometry"]["history_transport_bytes_per_state"] != 4
