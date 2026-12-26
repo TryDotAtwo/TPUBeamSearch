@@ -406,7 +406,7 @@ def test_window_admission_and_host_history_account_for_peak_lifetimes():
         'temporary', kept, True)
 
 
-def test_public_maximum_beam_requires_full_step_verification_before_preparation(monkeypatch):
+def test_public_maximum_beam_requires_full_step_verification_before_preparation(monkeypatch, tmp_path):
     from tpu_beam_search import beam_permutation_search
 
     def unexpected_preparation(*args, **kwargs):
@@ -423,6 +423,23 @@ def test_public_maximum_beam_requires_full_step_verification_before_preparation(
         prepare_permutation_search(
             [[1, 0]], [0, 1], lambda parents, _: jnp.zeros((parents.shape[0], 1)), (),
             mesh=mesh, beam_width='max', max_steps=1, hbm_budget_bytes=1 << 30)
+
+    from tpu_beam_search import cli
+    graph = tmp_path / "input.json"
+    graph.write_text('{"goal":[0,1],"start":[1,0],"generators":{"swap":[1,0]}}')
+    args = cli._parser().parse_args([
+        'solve', str(graph), '--cpu', '--cache-dir', str(tmp_path), '--beam', 'max',
+        '--max-steps', '4', '--plan', '--hbm-budget-bytes', str(1 << 30)])
+    # Avoid changing the process-wide JAX backend and cache for later tests.
+    monkeypatch.setattr(cli.jax.config, 'update', lambda *args: None)
+    report = cli._run(args, cli.Events())
+    assert report['requested_beam'] == 'max' and report['geometry']['beam_width'] > 2
+    assert report['status'] == 'estimated' and not report['hardware_verified']
+    assert report['full_input_layers_upper_bound'] == 0
+    assert report['history_budget']['max_rows'] == 4 and report['searches'] == []
+    graph.write_text('{"goal":[0,1],"start":[1,0],"generators":{"identity":[0,1]}}')
+    with pytest.raises(ValueError, match='orbit'):
+        cli._run(args, cli.Events())
 
 
 @pytest.mark.parametrize('reuse_frontier,parents,limit,budget', [

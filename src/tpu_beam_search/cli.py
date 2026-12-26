@@ -15,7 +15,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .beam_permutation_search import local_tpu_mesh, prepare_permutation_search
+from .beam_permutation_search import (
+    _validated_start, estimate_permutation_capacity, local_tpu_mesh, prepare_permutation_search,
+)
 from .beam_remote_exchange import packed_peer_wave
 from .beam_history_budget import plan_history
 from .beam_delivery_evidence import DeliveryEvidence, GatherEvidence, installed_target
@@ -121,7 +123,10 @@ def _parser():
         description="Search one single-host TPU mesh with exact solution replay.")
     sub = parser.add_subparsers(dest="task", required=True)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--beam", required=True, type=int, help="global beam width")
+    common.add_argument("--beam", required=True, type=lambda s: s if s == "max" else int(s),
+                        help="global width, or max with --plan for a buffer estimate only")
+    common.add_argument("--hbm-budget-bytes", type=int,
+                        help="per-rank ceiling including weights, capped by available device memory")
     common.add_argument("--max-steps", required=True, type=int, help="total depth limit")
     common.add_argument("--cache-dir", type=Path, help="private persistent inputs and JAX cache")
     common.add_argument("--history-dir", type=Path, help="write accepted history to disk")
@@ -209,10 +214,16 @@ def _run(args, events):
             history_directory=args.history_dir, structure=graph).mode == "ram")
     started_program = perf_counter()
     before_program = events.counters.copy()
-    session = prepare_permutation_search(
-        moves, goal, scorer, weights, mesh=mesh, beam_width=args.beam,
+    estimate = args.beam == "max"
+    if estimate and not args.plan:
+        raise ValueError("--beam max requires --plan")
+    prepare = estimate_permutation_capacity if estimate else prepare_permutation_search
+    if not estimate:
+        options.update(beam_width=args.beam, _delivery_evidence=evidence)
+    session = prepare(
+        moves, goal, scorer, weights, mesh=mesh,
         max_steps=args.max_steps, solution_mode="first", final_chunk_width=args.final_chunk,
-        _delivery_evidence=evidence, **options)
+        hbm_budget_bytes=args.hbm_budget_bytes, **options)
     program_seconds = perf_counter() - started_program
     program_events = events.counters - before_program
     result["delivery_selection"] = evidence.decision
@@ -241,6 +252,14 @@ def _run(args, events):
                             cache_dir=root, history_directory=args.history_dir, structure=structure)
 
     result["history_budget"] = asdict(history_budget())
+    if args.plan:
+        for _, start in tasks:
+            _validated_start(start, goal, structure)
+    if estimate:
+        result.update(status="estimated", hardware_verified=False,
+                      full_input_layers_upper_bound=session.full_input_layers_upper_bound,
+                      capacity_scope="device arrays by phase, excluding compiler scratch and runtime peaks")
+        return result
     result["frontier_reader"] = session.frontier_reader
     result["reader_intermediate_bytes_per_rank"] = session.reader_intermediate_bytes_per_rank
     readers = GatherEvidence(root, target, plan, args.max_steps, baseline=session.frontier_reader)
@@ -355,7 +374,13 @@ def _run(args, events):
 def main():
     parser = _parser()
     args = parser.parse_args()
-    if args.beam <= 0 or args.max_steps < 0:
+    if args.beam == "max" and not args.plan:
+        parser.error("--beam max requires --plan. Use a numeric width for execution")
+    if args.hbm_budget_bytes is not None and args.hbm_budget_bytes <= 0:
+        parser.error("--hbm-budget-bytes must be positive")
+    if args.beam == "max" and getattr(args, "cpu", False) and args.hbm_budget_bytes is None:
+        parser.error("--cpu requires --hbm-budget-bytes for capacity estimation")
+    if (args.beam != "max" and args.beam <= 0) or args.max_steps < 0:
         parser.error("--beam must be positive and --max-steps nonnegative")
     if bool(args.trace_dir) != (args.trace_depth is not None):
         parser.error("use --trace-dir with --trace-depth")

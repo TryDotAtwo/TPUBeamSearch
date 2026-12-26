@@ -26,6 +26,7 @@ from .beam_graph_structure import GraphStructure, analyse_permutations
 from .beam_search_geometry import (
     GeometryCapacityError,
     PermutationSearchGeometry,
+    _full_layer_limit,
     next_power_of_two as _next_power_of_two,
     plan_permutation_search_geometry,
 )
@@ -85,6 +86,21 @@ def _byte_state(values, name):
             or np.any(state < 0) or np.any(state > 255)):
         raise ValueError(f'{name} must be a one-dimensional state of integer bytes')
     return state.astype(np.uint8)
+
+
+def _validated_start(start, goal, structure, codec=None):
+    start = _byte_state(start, 'start')
+    if start.shape != goal.shape:
+        raise ValueError('start must match the logical goal width')
+    if not np.array_equal(np.sort(start), np.sort(goal)):
+        raise ValueError('start byte multiset must match the goal')
+    if structure is not None:
+        structure.check_start(start, goal)
+    if codec is not None:
+        from .beam_cube555_frontier_codec import padded_orbit_state, validate_cube555_frontier_state
+
+        validate_cube555_frontier_state(padded_orbit_state(start), codec)
+    return start
 
 
 def _collected_solution_order(solution):
@@ -297,17 +313,8 @@ class PermutationSearchSession:
         """
         if on_depth is not None and not callable(on_depth):
             raise TypeError("on_depth must be callable")
-        start = _byte_state(start, 'start')
-        if start.shape != self._goal.shape:
-            raise ValueError('start must match the logical goal width')
-        if not np.array_equal(np.sort(start), np.sort(self._goal)):
-            raise ValueError('start byte multiset must match the goal')
-        if self.structure is not None:
-            self.structure.check_start(start, self._goal)
-        if self._session.frontier_codec is not None:
-            from .beam_cube555_frontier_codec import padded_orbit_state, validate_cube555_frontier_state
+        start = _validated_start(start, self._goal, self.structure, self._session.frontier_codec)
 
-            validate_cube555_frontier_state(padded_orbit_state(start), self._session.frontier_codec)
         def replay(result):
             solutions = replay_sharded_search_result(
                 result, start, self._generators, self._goal,
@@ -375,6 +382,27 @@ def local_tpu_mesh():
     return Mesh(np.asarray(devices), ('core',))
 
 
+@dataclass(frozen=True)
+class PermutationCapacityEstimate:
+    """Static admission bound. There are no device calls or search state here."""
+    geometry: PermutationSearchGeometry
+    structure: GraphStructure
+    sparse_s2: bool
+    full_input_layers_upper_bound: int
+
+
+def estimate_permutation_capacity(generators, goal, score_ring, weights, *, max_steps, **options):
+    """Estimate the largest named-buffer beam without allocating a frontier.
+
+    Takes the same placement and scorer options as prepare_permutation_search.
+    With no explicit memory budget, every TPU must report its current use and
+    limit. Compilation, XLA scratch and execution at this width remain untested.
+    """
+    return prepare_permutation_search(
+        generators, goal, score_ring, weights, max_steps=max_steps,
+        beam_width='max', _capacity_only=True, **options)
+
+
 def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=None, beam_width,
                                max_steps, score_scale=1024, score_max_q=300.0,
                                touch_bfs_radius=0, touch_bfs_max_entries=1_048_576,
@@ -386,7 +414,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                                solution_mode=None, collect_extra_depths=1,
                                max_collected_solutions=2000, solved_capacity=None,
                                score_mode='parent_q', geometry_timings=(), expected_full_layers=None,
-                               _delivery_evidence=None):
+                               _delivery_evidence=None, _capacity_only=False):
     """Bind a logical graph, scorer and static search plan to one local mesh.
 
     Row ``m`` of ``generators`` applies move ``m`` as ``state[generators[m]]``.
@@ -430,7 +458,9 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     ``packed_frontier_moves`` applies moves directly to packed words in this arena.
     """
     prepare_started = _observations.perf_counter()
-    if type(beam_width) is str and beam_width == 'max':
+    if _capacity_only and (type(beam_width) is not str or beam_width != 'max'):
+        raise ValueError("capacity estimation requires beam_width='max'")
+    if not _capacity_only and type(beam_width) is str and beam_width == 'max':
         raise ValueError(
             "beam_width='max' requires full-step capacity verification; "
             'inspect plan_permutation_search_geometry for the named-array limit '
@@ -503,8 +533,15 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         placement = NamedSharding(mesh, P())
         resident = {id(a): int(a.nbytes) for a in jax.tree.leaves(weights)
                     if isinstance(a, jax.Array) and a.sharding == placement}
+        if _capacity_only:
+            jax.block_until_ready(weights)
         stats = [device.memory_stats() or {} for device in mesh.devices.flat]
+        if (_capacity_only and hbm_budget_bytes is None and
+                any((s.get("bytes_limit") or 0) <= 0 or s.get("bytes_in_use") is None for s in stats)):
+            raise ValueError('capacity estimation needs live memory on all ranks or hbm_budget_bytes')
         hbm_budget_bytes = _available_plan_bytes(stats, sum(resident.values()), hbm_budget_bytes)
+    if _capacity_only and hbm_budget_bytes is None:
+        raise ValueError('capacity estimation needs a TPU allocator or an explicit hbm_budget_bytes')
     forward_depth, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
     if sparse_s2 is not None and type(sparse_s2) is not bool:
         raise ValueError('sparse_s2 must be True, False or None for automatic selection')
@@ -614,7 +651,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                 raise GeometryCapacityError(f'{refusal}. Packed layout: {packed_refusal}') from refusal
         # Without matched timing, do not buy extra padded S2 work to save
         # already available space. Preserve scorer shape and S3 tie traversal.
-        if not eligible or paged_width != base_width or geometry_timings:
+        if not eligible or (not _capacity_only and (paged_width != base_width or geometry_timings)):
             return ordinary
         try:
             candidate = layout(True)
@@ -623,6 +660,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         def axes(plan):
             return (plan.shard_count, plan.bank_capacity, plan.rings_per_consume, plan.parents_per_slot)
         wide, paged = ordinary[0], candidate[0]
+        if _capacity_only:
+            # Sizing optimizes capacity across legal representations, including
+            # those which increase padded S2 work. Prefer ordinary shapes on ties.
+            return candidate if paged.beam_width > wide.beam_width else ordinary
         if (axes(wide) == axes(paged) and candidate[-1] == ordinary[-1]
                 and paged.estimated_device_peak_bytes_per_rank < wide.estimated_device_peak_bytes_per_rank):
             return candidate
@@ -631,6 +672,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     (plan, options, fixed, codec, host_move_plan, device_generators, device_goal,
      zobrist, sparse_s2) = choose_layout()
     structure = options['structure']
+    if _capacity_only:
+        return PermutationCapacityEstimate(
+            plan, structure, sparse_s2,
+            _full_layer_limit(plan.beam_width, move_count, forward_depth, structure))
     state_width = options['state_width']
     timing_target = options['timing_target']
     reuse_frontier = options['reuse_frontier']

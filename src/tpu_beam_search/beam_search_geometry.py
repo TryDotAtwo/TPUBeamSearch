@@ -244,7 +244,7 @@ def _maximum_named_beam_width(*, rank_count, move_count, state_width, parents_pe
                     best = lo
                     break
     if best == 0:
-        raise ValueError('no beam fits the named device arrays within hbm_budget_bytes')
+        raise GeometryCapacityError('no beam fits the named device arrays within hbm_budget_bytes')
     return best
 
 

@@ -40,7 +40,10 @@ from .beam_depth_driver import (
     run_sharded_beam_depth,
     run_sharded_search,
 )
-from .beam_permutation_search import PermutationSearchSession, prepare_permutation_search
+from .beam_permutation_search import (
+    PermutationCapacityEstimate, PermutationSearchSession,
+    estimate_permutation_capacity, prepare_permutation_search,
+)
 from .beam_search_geometry import GeometryTiming, PermutationSearchGeometry, plan_permutation_search_geometry
 from .beam_solution import SolutionReplay, replay_move_sequence
 from .stream1_layernorm_pallas_exact import (
@@ -62,6 +65,8 @@ __all__ = (
     "ReplayedSolution",
     "PallasExactConfig",
     "PallasExactWeights",
+    "PermutationCapacityEstimate",
+    "estimate_permutation_capacity",
     "PermutationSearchSession",
     "GeometryTiming",
     "PermutationSearchGeometry",
