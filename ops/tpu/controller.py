@@ -14,16 +14,19 @@ PROJECT = "tpubeamsearch"
 # Provisioning identities only. Search geometry comes from JAX's actual
 # devices, graph and allocations inside the installed command.
 TARGETS = {
-    "default": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite"),
-    "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite"),
-    "v5e8": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite"),
-    "v6e4asia": ("asia-northeast1-b", "v6e-4", "v2-alpha-tpuv6e"),
+    "default": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
+    "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite", 4),
+    "v5e8": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
+    "v6e4asia": ("asia-northeast1-b", "v6e-4", "v2-alpha-tpuv6e", 4),
+    # v5p is sold as TensorCores. The single-host 2x2x1 slice has
+    # eight TensorCores and four chips. This is a provisioning contract.
+    "v5p8east": ("us-east5-a", "v5p-8", "v2-alpha-tpuv5", 4),
     # Keep this identity for inspecting the old failed attempt only.
-    "v6e4": ("us-central1-b", "v6e-4", "v2-alpha-tpuv6e"),
-    "v6e4east": ("us-east5-a", "v6e-4", "v2-alpha-tpuv6e"),
+    "v6e4": ("us-central1-b", "v6e-4", "v2-alpha-tpuv6e", 4),
+    "v6e4east": ("us-east5-a", "v6e-4", "v2-alpha-tpuv6e", 4),
 }
 TARGET = os.environ.get("TPUBS_TARGET", "default")
-ZONE, TYPE, RUNTIME = TARGETS[TARGET]
+ZONE, TYPE, RUNTIME, CHIPS = TARGETS[TARGET]
 SUFFIX = "" if TARGET == "default" else "-" + TARGET
 TPU = f"https://tpu.googleapis.com/v2/projects/{PROJECT}/locations/{ZONE}"
 VMS = ["gcloud", "alpha", "compute", "tpus", "queued-resources"]
@@ -87,6 +90,12 @@ def state(kind, name=NAME):
     if item is None:
         return None
     value = item.get("state", "UNKNOWN")
+    if isinstance(value, dict) and value.get("state") == "FAILED":
+        error = value.get("failedData", {}).get("error", {})
+        message = error.get("message", "").lower()
+        signals = [word for word in ("deadline", "expired", "capacity", "quota",
+                                     "permission", "unavailable") if word in message]
+        print("Provider failure", error.get("code"), signals, flush=True)
     return value.get("state", "UNKNOWN") if isinstance(value, dict) else value
 
 
@@ -218,6 +227,10 @@ def start():
         raise ValueError("Flex-start unavailable in this zone; use a Flex-supported v6e target")
     if state("queuedResources") is not None or state("nodes") is not None:
         raise FileExistsError("A resource with this run identity already exists")
+    # The queue expires independently of the provider-enforced one-hour VM limit.
+    queue_minutes = request.get("queue_minutes", 10)
+    if type(queue_minutes) is not int or not 1 <= queue_minutes <= 30:
+        raise ValueError("Queue duration must fit the bounded workflow timeout")
     render()
     with MARKER.open("x") as marker:
         marker.write(SHA)
@@ -226,9 +239,9 @@ def start():
                     "--service-account=gh-tpubs-worker@" + PROJECT + ".iam.gserviceaccount.com",
                     "--scopes=https://www.googleapis.com/auth/cloud-platform",
                     "--provisioning-model=flex-start", "--max-run-duration=1h",
-                    "--valid-until-duration=10m", "--metadata-from-file=startup-script=" + str(STARTUP)],
+                    f"--valid-until-duration={queue_minutes}m", "--metadata-from-file=startup-script=" + str(STARTUP)],
                    check=True, timeout=110)
-    deadline = time.monotonic() + 13 * 60
+    deadline = time.monotonic() + (queue_minutes + 3) * 60
     started = None
     last_state = None
     control = False

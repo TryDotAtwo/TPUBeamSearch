@@ -36,7 +36,7 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
                               resident_reserve=0,shard_count=64,canonical_bank_tail=False,
                               compact_histograms=False,
                               score_scale=1024, score_max_q=300.0,
-                              interpret=False, s3_peer_batch_size=None):
+                              interpret=False, s3_peer_batch_size=None, ordinal_domain=None):
     """Uniform collective schedule, even when no new parents are admitted.
 
     A stop applies to the next batch: a batch already admitted finishes its
@@ -57,6 +57,7 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
         resident_reserve=resident_reserve,shard_count=shard_count,
         canonical_bank_tail=canonical_bank_tail,
         compact_histograms=compact_histograms, s3_peer_batch_size=s3_peer_batch_size,
+        ordinal_domain=ordinal_domain,
         interpret=interpret)
 
     fuse_admission = (hasattr(solved,'prepare') and hasattr(solved,'finish')

@@ -56,7 +56,7 @@ def make_stream_round_call(mesh, *, bins,period,clean_ready_threshold,dirty_trig
                             max_live_candidates=None,bank_capacity=None,
                             resident_reserve=0,shard_count=64,canonical_bank_tail=False,
                             compact_histograms=False,
-                            interpret=False,s3_peer_batch_size=None):
+                            interpret=False,s3_peer_batch_size=None,ordinal_domain=None):
     """One fixed-schedule round; every rank calls even with count zero/fatal.
 
     Local inputs use one fixed power-of-two candidate capacity; the existing
@@ -116,7 +116,7 @@ def make_stream_round_call(mesh, *, bins,period,clean_ready_threshold,dirty_trig
         clean_ready_threshold=clean_ready_threshold,dirty_trigger=dirty_trigger,
         force_dirty=force_dirty,force_clean=force_clean,
         receive_reserve=receive_capacity if multi_rank else 0,
-        defer_threshold_to_admission=multi_rank,
+        defer_threshold_to_admission=multi_rank, ordinal_domain=ordinal_domain,
         canonical_bank_tail=canonical_bank_tail,compact_histograms=compact_histograms,
         interpret=interpret)
     def call(state,words,payload,count,beam,force,neutral,valid_mask=None,

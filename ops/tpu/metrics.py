@@ -349,7 +349,7 @@ def archive_control():
 
 def portable_result(receipt, destination):
     """Publish only aggregate measurements, names of replayed moves and numeric profiler summaries."""
-    from controller import TYPE, ZONE
+    from controller import TYPE, ZONE, CHIPS
     if (receipt.get("launch"), receipt.get("sha")) != (NAME, SHA):
         raise ValueError("Portable result identity mismatch")
     requested = json.loads((BASE / "request.json").read_text())["case"]
@@ -381,10 +381,14 @@ def portable_result(receipt, destination):
     raw = receipt["search"]
     geometry = raw["geometry"]
     k = requested["beam"]
-    ranks = int(TYPE.rsplit("-", 1)[1])
+    # Accelerator names can count cores or chips. Count logical ranks
+    # from the installed mesh and compare unique chip coordinates to the
+    # requested physical footprint before reporting throughput.
+    ranks = len(raw["devices"])
+    coords = {tuple(d["coords"]) for d in raw["devices"] if d.get("coords")}
     if (raw["status"] != "complete" or raw["requested_beam"] != k or
             raw["max_steps"] != requested["depth"] or geometry["beam_width"] != k or
-            geometry["rank_count"] != ranks or len(raw["devices"]) != ranks or
+            geometry["rank_count"] != ranks or len(coords) != CHIPS or
             any(d["platform"] != "tpu" for d in raw["devices"])):
         raise ValueError("Requested TPU or problem size differs from installed execution")
     row, sample = raw["searches"]
@@ -412,8 +416,8 @@ def portable_result(receipt, destination):
     if not steps:
         raise ValueError("No ready full untraced layer without a backend compilation or load")
     out = select(raw, "requested_beam max_steps versions checkpoint scorer geometry devices "
-                      "graph peer_wave setup_seconds prepare_events seconds")
-    out.update(status="passed", variant="search", run=NAME, source=SHA, accelerator=TYPE,
+                      "graph peer_wave setup_seconds prepare_events seconds delivery_selection")
+    out.update(status="passed", variant="search", run=NAME, source=SHA, accelerator=TYPE, chips=len(coords),
                zone=ZONE, warm_full_layer_sample_depths=[v["depth"] for v in steps],
                warm_full_layer_median_seconds=median(v["seconds"] for v in steps),
                environment_seconds=receipt["prepare_seconds"], llo_flag=receipt.get("llo_flag", False))

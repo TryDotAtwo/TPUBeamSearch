@@ -287,3 +287,59 @@ def test_s4_dirty_merge_group_matches_serial_bytes_period_and_counter_limit(monk
             np.testing.assert_array_equal(got, want)
         jax.effects_barrier()
         assert batch_sizes == batches
+
+
+@pytest.mark.parametrize("width,ranks,moves,parents,bins", [
+    (16384, 4, 30, 262144, 307201),
+    (32768, 8, 32, 131072, 307201),
+    (16384, 3, 55, 65537, 4096),
+])
+def test_s4_ordinal_domain_preserves_full_winners_and_detects_hidden_collision(
+        width, ranks, moves, parents, bins):
+    from tpu_beam_search.beam_s4_merge import (
+        _sort_s4_ordinals, plan_s4_ordinals, sort_s4_batch,
+    )
+
+    layout = plan_s4_ordinals(width, bins=bins, ranks=ranks, moves=moves, parents=parents)
+    assert layout is not None
+    # Both multiplied rank fields, the last move, the high parent fragment,
+    # and maximal live hash must survive packing. The tail is poison.
+    hi = (1 << 32) - 1
+    route = ((ranks - 1) << 16) | ((ranks - 1) << 8) | (moves - 1)
+    words = np.full((8, width), hi, dtype=np.uint32)
+    words[:, :6] = np.array([
+        [hi, hi, hi, hi, parents-1, 0, bins-1, route],
+        [42, 13, 55, 22, parents-1, 0, 7, 0],
+        [42, 13, 55, 22, parents-2, 0, 7, route],
+        [42, 13, 55, 22, parents-2, 0, 7, 1 << 16],
+        [11,  0,  0,  1,  0, 0, 3, 1],
+        [42, 13, 55, 22, parents-2, 0, 7, 1 << 8],
+    ], dtype=np.uint32).T
+
+    @jax.jit
+    def evaluate(data, n):
+        _, failed = _sort_s4_ordinals(data, jnp.arange(width) < n, layout)
+        out, count = sort_s4_batch(data[None], jnp.uint32([2]), (n - 2)[None],
+                                   jnp.uint32([bins - 1]), ordinal_layout=layout)
+        return out[0, :, :4], count[0, 0, 0], failed
+
+    out, count, failed = evaluate(words, jnp.uint32(6))
+    assert not failed and int(count) == 3
+    np.testing.assert_array_equal(out[:, :3], words[:, [4, 5, 0]])
+    # Different low hash, same prefix. A cheaper key would move hash 43
+    # ahead of 42. The certifying comparison must trigger full-key sorting.
+    words[:, 6] = [43, 13, 55, 22, 0, 0, 0, 0]
+    out, count, failed = evaluate(words, jnp.uint32(7))
+    assert failed and int(count) == 4
+    np.testing.assert_array_equal(out, words[:, [4, 5, 6, 0]])
+    # A live parent outside the narrow representation still participates.
+    words[5, 5] = 1
+    out, count, failed = evaluate(words, jnp.uint32(6))
+    assert failed and int(count) == 3
+    np.testing.assert_array_equal(out[:, :3], words[:, [4, 3, 0]])
+    # The same physical tail must be harmless when masked.
+    words[5, 5] = 0
+    words[5, 6] = 1
+    assert not evaluate(words, jnp.uint32(6))[2]
+    assert plan_s4_ordinals(width, bins=1 << 30, ranks=128, moves=256,
+                            parents=1 << 30) is None

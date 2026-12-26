@@ -1,5 +1,7 @@
 """Merge newly sorted S4 records into a clean, Hash128-ordered prefix."""
 
+from typing import NamedTuple
+
 import jax
 from jax import lax
 import jax.numpy as jnp
@@ -331,23 +333,69 @@ def merge_sorted_dirty_batch(words, clean, cutoff, dirty, dirty_count, *, interp
     return lax.platform_dependent(*args, tpu=on_tpu, default=on_cpu)
 
 
-def _sort_s4_ordinals(words, live):
-    """Sort three u32 keys, then certify the full hash order after gathering.
+# The single-job gather and tiled compactor have been lowered for these
+# live spans. The resident bank may be any larger legal power of two.
+_SINGLE_ORDINAL_SPANS = (16384, 32768)
 
-    For equal Hash128 the remaining fields are score19, parent17, route11
-    and source ordinal15. The ordinal breaks ties only between identical
-    records. A collision on the first 34 hash bits is harmless iff the
-    complete live run is still nondecreasing in Hash128 order.
+
+class OrdinalLayout(NamedTuple):
+    score_bits: int
+    parent_bits: int
+    rank_bits: int
+    move_bits: int
+    lane_bits: int
+
+
+def plan_s4_ordinals(width, *, bins, ranks, moves, parents):
+    """Fit hash prefix, complete tie key and source ordinal into three u32s.
+
+    The leading word is h3. Keep the ordinal, then the route, in the low
+    word. The parent straddles the two words. Spare upper bits in the middle
+    word extend the hash prefix. Its score field reserves an all-ones code
+    to distinguish padded keys even at Hash128 = 2**128 - 1.
     """
+    if width not in _SINGLE_ORDINAL_SPANS:
+        return None
+    if not (1 <= ranks <= 256 and 1 <= moves <= 256 and bins >= 1 and parents >= 1):
+        return None
+    layout = OrdinalLayout(int(bins).bit_length(), (int(parents) - 1).bit_length(),
+                           (int(ranks) - 1).bit_length(), (int(moves) - 1).bit_length(),
+                           (width - 1).bit_length())
+    route_lane = 2 * layout.rank_bits + layout.move_bits + layout.lane_bits
+    if (route_lane >= 32 or layout.parent_bits > 32 or layout.score_bits >= 32
+            or layout.parent_bits + layout.score_bits + route_lane > 64):
+        return None
+    return layout
+
+
+def _sort_s4_ordinals(words, live, layout=None):
+    """Certify complete Hash128 order after sorting projected keys.
+
+    Every live tie field is packed losslessly or the caller uses the wide
+    path. The final ordinal orders only identical records. If distinct full
+    hashes share the prefix and produce an inversion, the caller retries
+    with a complete comparator. No probability of a collision is assumed.
+    """
+    if layout is None:
+        # Preserve the original low-level eight-rank 19/17/11/15 ABI.
+        layout = OrdinalLayout(19, 17, 3, 5, 15)
+    score_bits, parent_bits, rank_bits, move_bits, lane_bits = layout
     parent, high, score, route = words[4], words[5], words[6], words[7]
-    # Reserve the all-ones key for padding even on a maximal hash.
-    fits = ((high == 0) & (parent < 1 << 17) & (score < 0x7ffff)
-            & ((route & ~jnp.uint32(0x7071f)) == 0))
-    packed_route = ((route >> 8) & 0x700) | ((route >> 3) & 0xe0) | (route & 31)
     width = words.shape[1]
+    rank_mask = (1 << rank_bits) - 1
+    move_mask = (1 << move_bits) - 1
+    route_mask = (rank_mask << 16) | (rank_mask << 8) | move_mask
+    fits = ((high == 0) & ((parent & ~jnp.uint32((1 << parent_bits) - 1)) == 0)
+            & (score < jnp.uint32((1 << score_bits) - 1))
+            & ((route & ~jnp.uint32(route_mask)) == 0))
+    source, owner = (route >> 16) & rank_mask, (route >> 8) & rank_mask
+    packed_route = (((source << rank_bits) | owner) << move_bits) | (route & move_mask)
+    shift = 2 * rank_bits + move_bits + lane_bits
+    high_bits = max(0, parent_bits - (32 - shift))
+    spare_mask = jnp.uint32(0xffffffff ^ ((1 << (score_bits + high_bits)) - 1))
     lane = jnp.arange(width, dtype=jnp.uint32)
-    keys = (words[3], (words[2] & jnp.uint32(0xc0000000)) | (score << 11) | (parent >> 6),
-            (parent << 26) | (packed_route << 15) | lane)
+    keys = (words[3], (words[2] & spare_mask) | (score << high_bits) | (parent >> (32 - shift)),
+            (parent << shift) | (packed_route << lane_bits) | lane)
     masked = tuple(jnp.where(live, key, jnp.uint32(0xffffffff)) for key in keys)
     _, middle, last = lax.sort(masked, num_keys=3, is_stable=False)
     ordered = jnp.take(words, last & (width - 1), axis=1, mode='clip')
@@ -358,7 +406,7 @@ def _sort_s4_ordinals(words, live):
 
 
 def sort_s4_batch(records, clean, dirty, threshold, *, eight_rank_routes=False,
-                  ordinal_sort=False):
+                  ordinal_sort=False, ordinal_layout=None):
     """Sort bounded complete siblings and keep the best live row per Hash128."""
     sentinel = jnp.uint32(0xffffffff)
     lane = jnp.arange(records.shape[-1], dtype=jnp.uint32)
@@ -406,11 +454,13 @@ def sort_s4_batch(records, clean, dirty, threshold, *, eight_rank_routes=False,
     def original():
         return jax.lax.cond(jnp.all(~live | narrow), sort_packed, sort_wide)
 
-    if ordinal_sort:
-        if not eight_rank_routes or records.shape not in ((1, 8, 16384), (1, 8, 32768)):
-            raise ValueError('ordinal sort requires a single 16K or 32K eight-rank sibling')
+    if ordinal_sort or ordinal_layout is not None:
+        if records.shape[:2] != (1, 8) or records.shape[2] not in _SINGLE_ORDINAL_SPANS:
+            raise ValueError('ordinal sort requires one supported complete sibling')
+        if ordinal_layout is None and not eight_rank_routes:
+            raise ValueError('legacy ordinal sort requires eight-rank routes')
         with jax.named_scope(f's4_ordinal_sort_{records.shape[-1] // 1024}k'):
-            gathered, failed = _sort_s4_ordinals(records[0], live[0])
+            gathered, failed = _sort_s4_ordinals(records[0], live[0], ordinal_layout)
             sorted_records = lax.cond(failed, original, lambda: gathered[None])
     else:
         sorted_records = original()

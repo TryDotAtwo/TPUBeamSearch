@@ -10,7 +10,7 @@ from .beam_histogram_snapshot import histogram_version_width
 from .beam_s4_commit import make_s4_record_preparer, s4_batch_merge_widths, switch_s4_sort_width
 from .beam_s4_histogram import compact_score_histogram, score_histogram_width
 from .beam_s4_merge import (
-    _compact_bands, clean_prefix_is_sorted, merge_sorted_dirty_batch, sort_s4_batch,
+    _compact_bands, clean_prefix_is_sorted, merge_sorted_dirty_batch, plan_s4_ordinals, sort_s4_batch,
 )
 from .beam_s4_ready import s4_ready_choices
 from .beam_s4_service import claim_s4_job, commit_s4_job
@@ -169,10 +169,10 @@ def _prepare_s4_merge_batch(records, clean, dirty, threshold, *, dirty_width, in
 
 
 def _prepare_single_resident_s4(a, b, shard, slot, clean, count, threshold, *, bins,
-                                interpret):
+                                interpret, ordinal_domain=None):
     capacity = a.shape[2]
     prepare = make_s4_record_preparer(bins=bins, compact_histograms=True, interpret=interpret,
-        pack_wide_provenance=True, native_merge_32k=capacity == 131072,
+        pack_wide_provenance=True,
         packed_sort_tile_candidates=(
             _ORDINARY_PACKED_S4_SORT_TILE_CANDIDATES if capacity >= 1048576 else 128),
         direct_packed_reconstruction=_ORDINARY_PACKED_S4_DIRECT_RECONSTRUCTION)
@@ -184,31 +184,24 @@ def _prepare_single_resident_s4(a, b, shard, slot, clean, count, threshold, *, b
             shard_b = jax.lax.dynamic_slice(b, (shard, zero, zero), (1, 8, width))[0]
             words = jax.lax.select(slot == 0, shard_a, shard_b)
 
-            def prepare_default():
-                return prepare(words, count, clean, threshold, dirty_width=dirty_width)
-
-            if capacity in (65536, 131072) and width == 16384:
-                dirty = count - clean
-
-                def prepare_native():
-                    with jax.named_scope('s4_single_native_16k'):
-                        ordered, sizes = sort_s4_batch(
-                            words[None], clean[None], dirty, threshold,
-                            eight_rank_routes=capacity == 131072,
-                            ordinal_sort=capacity == 131072)
-                        histogram = compact_score_histogram(ordered[0], sizes[0, :, 0], bins=bins)
-                        return ordered[0], histogram, sizes[0]
-
-                if capacity == 131072:
-                    # This profile also spends full 16K networks on fresh
-                    # siblings. Use one native sort for the entire live span.
-                    records, histogram, unique = prepare_native()
-                else:
-                    use_native = (clean != 0) & (dirty[0] != 0) & (dirty[0] <= dirty_width)
-                    records, histogram, unique = jax.lax.cond(use_native, prepare_native,
-                                                              prepare_default)
+            layout = None
+            if ordinal_domain is not None:
+                ranks, moves, parents = ordinal_domain
+                layout = plan_s4_ordinals(width, bins=bins, ranks=ranks,
+                                          moves=moves, parents=parents)
+            if layout is not None:
+                # Sorting the entire live sibling includes fresh batches and
+                # rows duplicated across the clean/dirty boundary. Neither
+                # the job's bank capacity nor a presumed route is a proof.
+                with jax.named_scope(f's4_single_native_{width // 1024}k'):
+                    ordered, sizes = sort_s4_batch(
+                        words[None], clean[None], count - clean, threshold,
+                        eight_rank_routes=layout.rank_bits > 2, ordinal_layout=layout)
+                    records, unique = ordered[0], sizes[0]
+                    histogram = compact_score_histogram(records, unique[:, 0], bins=bins)
             else:
-                records, histogram, unique = prepare_default()
+                records, histogram, unique = prepare(
+                    words, count, clean, threshold, dirty_width=dirty_width)
             # The shared writer reads only complete live tiles from this span.
             # Its histogram count still lives at the physical bank offset.
             if width < capacity:
@@ -226,7 +219,7 @@ def make_s4_s5_service_call(mesh, *, bins, period, clean_ready_threshold,
                             dirty_trigger, force_dirty=False, force_clean=False,
                             receive_reserve=0, defer_threshold_to_admission=False,
                             canonical_bank_tail=False, compact_histograms=False, interpret=False,
-                            explicit_hbm_output=False):
+                            explicit_hbm_output=False, ordinal_domain=None):
     """Service rank-local banks while preserving shard and epoch order.
 
     The resident entry carries the original banks and committed histogram rows.
@@ -297,7 +290,7 @@ def make_s4_s5_service_call(mesh, *, bins, period, clean_ready_threshold,
                 count = (clean + claimed[slot + 2, 0])[None]
                 records, histogram, unique = _prepare_single_resident_s4(
                     a, b, shard, slot, clean, count, threshold, bins=bins,
-                    interpret=interpret)
+                    interpret=interpret, ordinal_domain=ordinal_domain)
                 retained = unique[0, 0]
                 pair = (claimed.at[slot, 0].set(retained)
                         .at[slot + 2, 0].set(0)

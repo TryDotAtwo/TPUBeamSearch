@@ -219,6 +219,9 @@ def make_sharded_search_calls(mesh, *, bins, period, clean_ready_threshold,
         candidate_capacity=candidate_capacity,
         receive_capacity=receive_capacity,
         max_live_candidates=max_live_candidates,
+        # Under surplus-only balancing all source-local parent ordinals
+        # are below ceil(K/R). Unexpected live rows always use the wide path.
+        ordinal_domain=(mesh.size, move_count, (max_beam_count + mesh.size - 1) // mesh.size),
         bank_capacity=bank_capacity,resident_reserve=resident_reserve,shard_count=shard_count,
         canonical_bank_tail=canonical_bank_tail,compact_histograms=compact_histograms,
         score_scale=score_scale, s3_peer_batch_size=s3_peer_batch_size,
