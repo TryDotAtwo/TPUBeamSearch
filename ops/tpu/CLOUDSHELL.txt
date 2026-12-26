@@ -1,12 +1,12 @@
 TPUBeamSearch · Google Cloud · tpubeamsearch
 
-Для первичной привязки GitHub Actions открой обычный терминал проекта Google
-https://shell.cloud.google.com/?project=tpubeamsearch&show=terminal
+Первая привязка GitHub к Google Cloud и Hugging Face выполняется в обычном
+терминале проекта https://shell.cloud.google.com/?project=tpubeamsearch&show=terminal
 
-Импорт внешнего репозитория через ссылку Cloud Shell открывает временную
-сессию без доступа к учётным данным владельца. В обычном терминале запусти
+Временную сессию с импортом стороннего репозитория использовать не нужно.
+Выполни в обычном терминале
 
-    setup=$(curl -fsSL https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/afbda9b317e97193efb73527e021ba0321432ff8/ops/tpu/bootstrap.sh) && bash -c "$setup"
+    setup=$(curl -fsSL https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/4309ba9dc3bae455b4d72aa403af268ccb99ba6e/ops/tpu/connect.py) && python3 -c "$setup"
 
-Скрипт создаёт учётные записи, доверие для одной ветки и закрытый бакет.
-Он не арендует TPU. Для запуска нужен только выведенный номер проекта.
+Подтверди вход в окне Google и на странице Hugging Face. Скрипт не арендует TPU.
+Нужен только напечатанный номер проекта TPUBS_PROJECT_NUMBER, без данных входа.

@@ -46,6 +46,16 @@ The first complete window uses the same physical locator and parent rows for bot
 
 #### First connection
 
+Open [the regular project terminal](https://shell.cloud.google.com/?project=tpubeamsearch&show=terminal) as the owner. For both connections in one session, review the [installer](https://github.com/TryDotAtwo/TPUBeamSearch/blob/4309ba9dc3bae455b4d72aa403af268ccb99ba6e/ops/tpu/connect.py) and run it in that terminal.
+
+```bash
+setup=$(curl -fsSL https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/4309ba9dc3bae455b4d72aa403af268ccb99ba6e/ops/tpu/connect.py) && python3 -c "$setup"
+```
+
+Confirm access with Google, then follow the [Hugging Face CLI browser login](https://huggingface.co/docs/huggingface_hub/v1.20.1/en/guides/cli) in the same private session. Login details stay out of Actions. The installer uses an isolated temporary Hub profile and removes it on exit. The [HF setup](../ops/tpu/bootstrap_hf.py) registers the repository, ref, push event and workflow against just this dataset. It leaves unrelated publishers intact. The Google script prints the project number for the workflow. Neither setup requests a TPU. [Hosted preparation](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/51953478588) verified the pinned downloads and CLI installation without account access.
+
+#### Connecting the providers separately
+
 1. Open [Google Cloud Shell](https://shell.cloud.google.com/?project=tpubeamsearch&show=terminal) normally as the owner of `tpubeamsearch`. Importing a third-party GitHub repository through the [Open in Cloud Shell link](https://docs.cloud.google.com/shell/docs/open-in-cloud-shell) starts an isolated session without the owner's credentials. Review [the pinned setup script](https://github.com/TryDotAtwo/TPUBeamSearch/blob/afbda9b317e97193efb73527e021ba0321432ff8/ops/tpu/bootstrap.sh). In the standard project terminal, run the following and accept Google's authorization prompt if shown.
 
    ```bash
