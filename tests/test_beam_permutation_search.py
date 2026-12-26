@@ -218,6 +218,37 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     assert pick()[0] == base  # cannot transfer the win across a cache regime
 
 
+def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(tmp_path):
+    from dataclasses import replace
+    from tpu_beam_search.beam_delivery_evidence import GatherEvidence
+
+    base = plan_permutation_search_geometry(
+        rank_count=1, beam_width=513, move_count=2, state_width=160, reuse_frontier=True,
+        parents_per_slot=128, rings_per_consume=2)
+    def fresh(plan=base, target="mesh"):
+        return GatherEvidence(tmp_path, target, plan, 3)
+
+    # Two full 256-parent windows at each of two completed transitions.
+    # The final singleton in each layer earns no assumed saving.
+    search = dict(status="depth_limit", history_mode="ram",
+                  verification=dict(layers=[dict(count=513)] * 3))
+    observed = dict(selected="aligned", checked_rows=256, input_depth=1,
+                    build_seconds={"aligned": 3.}, events={},
+                    gain_per_window={"expected_gain_seconds": 1.})
+    devices = [{"allocator": {"peak_bytes_in_use": 124}}]
+    assert not fresh().observe(0, [1], dict(status="depth_limit", history_mode="ram"), observed, devices)
+    assert fresh().observe(0, [1], search, observed, devices)
+    second = fresh()
+    assert second.select(0, 1)
+    assert second.decision["estimates"]["cold"]["expected_gain_seconds"] == 1.
+    assert not second.select(0, 2) and not second.select(1, 1)
+    assert not fresh(target="other").select(0, 1)
+    assert not fresh(replace(base, device_memory_budget_bytes=123)).select(0, 1)
+    stopped = dict(search, status="stop", verification=dict(layers=[dict(count=513)]))
+    assert fresh().observe(0, [2], stopped, observed, devices)
+    assert not fresh().select(0, 1)  # the early stop paid for a load but gained no full depth
+
+
 def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(monkeypatch):
     from dataclasses import replace
     from tpu_beam_search import GeometryTiming, beam_permutation_search as api

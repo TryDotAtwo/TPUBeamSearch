@@ -1,7 +1,8 @@
 """Private, passive evidence for the installed search.
 
-Only vary final materialization granularity. A change of S1 batch or S3
-ownership could change rounding or ties. This cache cannot authorize one.
+Only vary final materialization granularity or the exact packed reader.
+Keep their observations separate. A change of S1 batch or S3 ownership
+could change rounding or ties. This cache cannot authorize one.
 No links, states, logs or executable objects are written here.
 """
 from collections import defaultdict
@@ -183,6 +184,104 @@ class DeliveryEvidence:
                      seconds REAL, peak INTEGER)""")
                 db.execute("INSERT INTO trials VALUES (?, ?, ?, ?, ?, ?, ?)",
                            (self.scope, plan.final_chunk_width, problem, regime, outcome, seconds, peak))
+            return True
+        except (OSError, sqlite3.Error):
+            return False
+
+
+class GatherEvidence:
+    """Reuse an explicitly paid, label-checked comparison at saturation.
+
+    The original reader already serves the ramp. Charge the full measured
+    additional build or load of the alternative once. Count only complete
+    windows on accepted K -> K transitions, including zero for an early stop.
+    Extrapolating the first such window is a prediction of reader time only.
+    An explicit experiment is the only operation that buys a second reader.
+    """
+
+    def __init__(self, directory, target, plan, horizon):
+        self.path = Path(directory).absolute() / "readers.sqlite"
+        self.key = None
+        self.plan = plan
+        self.decision = dict(method="configured", selected="words")
+        if target and plan.frontier_arena_count == 1 and plan.rings_per_consume > 1:
+            self.key = (target, horizon, plan.beam_width, plan.rank_count, plan.shard_count,
+                        plan.bank_capacity, plan.parents_per_slot, plan.rings_per_consume,
+                        plan.frontier_capacity, plan.final_chunk_width)
+
+    def available(self):
+        try:
+            return self.key is not None and self.path.is_file()
+        except OSError:
+            return False
+
+    def _scope(self, task, depth):
+        return _key([self.key, task, depth])
+
+    def select(self, task, depth):
+        """Decide using just the prefix already published on this request."""
+        if not self.key:
+            return False
+        budget = self.plan.device_memory_budget_bytes
+        self.decision = dict(method="no_match", selected="words", input_depth=depth)
+        try:
+            if not self.path.is_file():
+                return False
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                rows = db.execute("""
+                    SELECT regime, AVG(net), MIN(peak), MAX(peak)
+                    FROM windows WHERE scope = ? GROUP BY regime, problem
+                """, (self._scope(task, depth),)).fetchall()
+            gains = defaultdict(list)
+            for regime, gain, low, high in rows:
+                if not isfinite(gain) or low <= 0 or (budget is not None and high > budget):
+                    return False
+                gains[regime].append(gain)
+            if not gains:
+                return False
+            estimates = {k: paired_posterior(v) for k, v in gains.items()}
+            adopt = all(v.expected_gain_seconds > 0 for v in estimates.values())
+            self.decision.update(method="verified_window_projection",
+                                 selected="aligned" if adopt else "words",
+                                 estimates={k: asdict(v) for k, v in estimates.items()})
+            return adopt
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            self.decision["cache_unavailable"] = True
+            return False
+
+    def observe(self, task, start, search, choice, devices):
+        plan = self.plan
+        rows = plan.rank_count * plan.parents_per_slot * plan.rings_per_consume
+        if (not self.key or choice.get("selected") not in ("aligned", "words")
+                or choice.get("checked_rows") != rows or rows > plan.beam_width
+                or search.get("status") not in ("depth_limit", "stop", "exhausted")
+                or search.get("history_mode") != "ram" or "verification" not in search):
+            return False
+        depth = choice["input_depth"]
+        sizes = [1] + [layer["count"] for layer in search["verification"]["layers"]]
+        if not 0 <= depth < len(sizes) or sizes[depth] != plan.beam_width:
+            return False
+        full = sum(a == b == plan.beam_width for a, b in zip(sizes[depth:], sizes[depth+1:]))
+        windows = full * (plan.beam_width // rows)
+        build = choice["build_seconds"]["aligned"]
+        gain = choice["gain_per_window"]["expected_gain_seconds"]
+        net = windows * gain - build
+        peaks = [d["allocator"].get("peak_bytes_in_use") for d in devices]
+        if (not isfinite(net) or build < 0 or len(peaks) != plan.rank_count
+                or any(not p or p < 0 for p in peaks)):
+            return False
+        events = choice["events"]
+        hits = events.get("cache_hits", 0)
+        regime = "cold" if not hits else (
+            "hits" if hits == events.get("compile_requests_use_cache") else "mixed")
+        problem = _key(np.asarray(start).tolist())
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS windows
+                    (scope TEXT, problem TEXT, regime TEXT, net REAL, peak INTEGER)""")
+                db.execute("INSERT INTO windows VALUES (?, ?, ?, ?, ?)",
+                           (self._scope(task, depth), problem, regime, net, max(peaks)))
             return True
         except (OSError, sqlite3.Error):
             return False

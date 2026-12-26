@@ -280,7 +280,7 @@ class PermutationSearchSession:
                     checked_links=sum(item["count"] for item in checks), layers=checks)
 
     def search(self, start, *, history_directory=None, on_depth=None,
-               on_gather_choice=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
+               on_gather_choice=None, _gather_prior=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
         """Return the ordinary search result and byte-verified logical paths.
 
         ``history_directory`` optionally retains accepted history in unique
@@ -323,25 +323,38 @@ class PermutationSearchSession:
                 move_count=self._generators.shape[0], replay=replay)
         clock = self._first_request.take() if self._first_request is not None else None
         extra = {} if on_depth is None else {'on_depth': on_depth}
-        if on_depth is not None or on_gather_choice is not None:
+        restore = None
+        if on_depth is not None or on_gather_choice is not None or _gather_prior is not None:
             clock = None
-        if on_gather_choice is not None:
-            if not callable(on_gather_choice):
+        if on_gather_choice is not None or _gather_prior is not None:
+            if on_gather_choice is not None and not callable(on_gather_choice):
                 raise TypeError('on_gather_choice must be callable')
             pending = True
 
             def before_depth(current):
-                nonlocal pending
+                nonlocal pending, restore
                 if pending and sum(current.counts) == self.geometry.beam_width:
                     pending = False
-                    on_gather_choice(dict(self.tune_paged_gather(current),
-                                          input_depth=int(current.depth)))
+                    if on_gather_choice is not None:
+                        on_gather_choice(dict(self.tune_paged_gather(current),
+                                              input_depth=int(current.depth)))
+                    else:
+                        block = self._session.calls.frontier_calls.consumer_block
+                        activate = getattr(block, 'activate_aligned', None)
+                        if activate is not None and _gather_prior(int(current.depth)):
+                            restore = activate()
 
             extra['before_depth'] = before_depth
-        result = self._session._search_from_root(
-            start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
-            solution_collection=collection, stop_on_depth_hit=self._first and self.geometry.rank_count > 1,
-            **extra)
+        try:
+            result = self._session._search_from_root(
+                start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
+                solution_collection=collection, stop_on_depth_hit=self._first and self.geometry.rank_count > 1,
+                **extra)
+        finally:
+            # Evidence on this request's full inputs does not cover a later
+            # root or the next ramp, even when the session is reused.
+            if restore is not None:
+                restore()
         if self._first:
             result = _select_first_hit(result, self._session.k1_neighborhood)
         solutions = (replay(result) if collection is None or result.status == 'already_at_goal'

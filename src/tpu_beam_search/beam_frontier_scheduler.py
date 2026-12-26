@@ -57,6 +57,7 @@ class _ConsumerBlock(NamedTuple):
     owned_call: object | None = None
     tune_gather: object | None = None
     owned_without_jobs: object | None = None
+    activate_aligned: object | None = None
 
 
 class ShardedFrontierCalls(NamedTuple):
@@ -306,6 +307,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
 
     produce_window = None
     tune_gather = None
+    activate_aligned = None
     if score_one_slot is not None:
         relative_options = {'ring_relative_payload': True} if ring_relative_payload else {}
 
@@ -516,6 +518,23 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
 
             if word_features and aligned_override is None:
                 reference_gather = gather_window
+                aligned_gather = None
+
+                def aligned_reader():
+                    nonlocal aligned_gather
+                    if aligned_gather is None:
+                        aligned_gather = build_gather(True)
+                    return aligned_gather
+
+                def activate_aligned():
+                    nonlocal gather_window
+                    previous = gather_window
+                    gather_window = aligned_reader()
+
+                    def restore():
+                        nonlocal gather_window
+                        gather_window = previous
+                    return restore
 
                 def tune_gather(frontier, counts, measure):
                     """Calibrate one live window outside the ring loop, without donation."""
@@ -536,7 +555,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     began = perf_counter()
                     args = (frontier, jnp.asarray(counts, jnp.uint32),
                             jnp.asarray([0], jnp.uint32), jnp.uint32(width))
-                    choices = {'words': reference_gather, 'aligned': build_gather(True)}
+                    choices = {'words': reference_gather, 'aligned': aligned_reader()}
                     cases, build_seconds = {}, {}
                     for name, call in choices.items():
                         started = perf_counter()
@@ -649,7 +668,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
             _, lean = _make_consumer_block(consumer, mesh, rings_per_consume, capture_jobs=False)
         consumer_block = _ConsumerBlock(
             rings_per_consume, producer, consumer, block_call, produce_window,
-            owned_block_call, tune_gather, lean)
+            owned_block_call, tune_gather, lean, activate_aligned)
     return ShardedFrontierCalls(
         producer, consumer, ranks, capacity, parents_per_slot, slot_count,
         move_count, bucket_count, suffix_count,

@@ -18,7 +18,7 @@ import numpy as np
 from .beam_permutation_search import local_tpu_mesh, prepare_permutation_search
 from .beam_remote_exchange import packed_peer_wave
 from .beam_history_budget import plan_history
-from .beam_delivery_evidence import DeliveryEvidence, installed_target
+from .beam_delivery_evidence import DeliveryEvidence, GatherEvidence, installed_target
 
 
 def _release(name):
@@ -194,13 +194,15 @@ def _run(args, events):
         options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
         result.update(scorer="hamming_q", distinct_hamming_targets=len(weights[0]))
     target = None
-    if args.trace_depth is None and args.history_dir is None and not args.tune_paged_gather:
+    if args.trace_depth is None and args.history_dir is None:
         target = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                   result.get("checkpoint"), timed=args.timings,
                                   storage=("ram", len(tasks)))
-    evidence = DeliveryEvidence(root, target, storage_eligible=lambda plan, graph: plan_history(
-        plan, actions=len(names), depth=args.max_steps, cache_dir=root,
-        history_directory=args.history_dir, structure=graph).mode == "ram")
+    evidence = DeliveryEvidence(
+        root, None if args.tune_paged_gather else target,
+        storage_eligible=lambda plan, graph: plan_history(
+            plan, actions=len(names), depth=args.max_steps, cache_dir=root,
+            history_directory=args.history_dir, structure=graph).mode == "ram")
     started_program = perf_counter()
     before_program = events.counters.copy()
     session = prepare_permutation_search(
@@ -233,6 +235,8 @@ def _run(args, events):
                             cache_dir=root, history_directory=args.history_dir, structure=structure)
 
     result["history_budget"] = asdict(history_budget())
+    readers = GatherEvidence(root, target, plan, args.max_steps)
+    used_prior = False
     if args.plan:
         result.update(status="prepared")
         return result
@@ -268,12 +272,22 @@ def _run(args, events):
             nonlocal last
             # The request includes calibration. The next ready-layer interval
             # excludes calibration and all compilation events it generated.
-            result["gather_choice"] = dict(data, task=name, events=dict(events.counters - last))
+            result["gather_choice"] = dict(data, task=name, task_index=index, events=dict(events.counters - last))
             last = events.counters.copy()
             if target == len(layers) + 1:
                 start_trace()
 
         budget = history_budget()
+        prior = None
+        if (not args.tune_paged_gather and budget.mode == "ram"
+                and readers.available()):
+            def prior(depth):
+                nonlocal used_prior
+                adopt = readers.select(index, depth)
+                result.setdefault("gather_selections", []).append(dict(readers.decision, task=name))
+                used_prior |= adopt
+                return adopt
+
         if budget.full_horizon_payload_fits is False:
             print("The complete history payload could exceed available storage. "
                   "An earlier solution may still fit.", file=sys.stderr)
@@ -290,6 +304,7 @@ def _run(args, events):
             try:
                 outcome, solutions = session.search(
                     start, history_directory=storage, on_depth=observe if args.timings else None,
+                    _gather_prior=prior,
                     on_gather_choice=(note_reader if args.tune_paged_gather
                                       and "gather_choice" not in result else None))
             finally:
@@ -318,7 +333,12 @@ def _run(args, events):
         if result["searches"][-1]["status"] in ("error", "solved_overflow"):
             result.update(status="failed", seconds=perf_counter() - started)
             return result
-    result["delivery_observation_saved"] = evidence.observe(
+    if "gather_choice" in result:
+        choice = result["gather_choice"]
+        index = choice["task_index"]
+        result["gather_observation_saved"] = readers.observe(
+            index, tasks[index][1], result["searches"][index], choice, result["devices"])
+    result["delivery_observation_saved"] = not used_prior and evidence.observe(
         plan, tasks, result["searches"], program_seconds, result["devices"], program_events)
     result.update(status="complete", seconds=perf_counter() - started)
     return result
