@@ -11,6 +11,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from .beam_stream3_capacity import uses_extent_table, uses_shard_directory
+
 
 def _bounded_transfer_tiles(count, capacity):
     """Round a uint32 live count to 128-record DMA tiles, bounded by storage."""
@@ -468,7 +470,7 @@ def _collect_stream3_groups(a,b,controls,local,local_count,segments,peer_counts,
                             compact_control_plan=False):
     """Plan local and incoming writes, agree on errors, then commit both."""
     if (compact_control_plan and shard_directory
-            and a.shape[0] * (segments.shape[0] + 1) <= 512):
+            and uses_extent_table(a.shape[0], segments.shape[0] + 1)):
         return _collect_packed_stream3_groups_lanes(
             a, b, controls, local, local_count, segments, peer_counts, agree_failure,
             receive_capacity=receive_capacity, s4_claim=s4_claim, source_active=source_active,
@@ -593,7 +595,7 @@ def make_stream3_collect_call(mesh, *, capacity=128, receive_capacity=None,
         if words.shape != (8,capacity) or neutral.shape != (8,capacity):
             raise ValueError('S3 words and neutral must match candidate capacity')
         shards = a.shape[0]
-        shard_directory = shards <= 127 and ranks * shards <= 512
+        shard_directory = uses_shard_directory(shards, ranks)
         if shard_directory:
             wire,local_count,wire_counts,send_controls = pack_stream3_shard_directory(
                 words,payload,count,threshold,local_rank=None,world_size=ranks,

@@ -714,7 +714,8 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
     source_count = received.grouped.shape[0] + 1
     # Keep the scalar-prefetched table bounded to 8 KiB for search meshes.
     # Larger standalone collector shapes retain the per-source scatter.
-    if shards * source_count > 512:
+    from .beam_stream3_capacity import uses_extent_table
+    if not uses_extent_table(shards, source_count):
         def apply_by_source():
             next_a, next_b = pallas_apply_collector_partition(
                 a, b, local, local_plan, local_offsets, interpret=interpret)

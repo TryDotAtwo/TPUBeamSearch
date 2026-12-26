@@ -436,7 +436,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         rings_per_consume=rings_per_consume, final_chunk_width=final_chunk_width,
         hbm_budget_bytes=hbm_budget_bytes,
         structure=structure, reuse_frontier=reuse_frontier,
-        window_scorer=score_mode == 'parent_q', immediate=not radius)
+        window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins)
     plan = plan_permutation_search_geometry(
         **options, weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
     if sparse_s2 is None:

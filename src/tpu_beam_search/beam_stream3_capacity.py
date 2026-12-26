@@ -12,6 +12,25 @@ SIGNED_HISTOGRAM_LIMIT = (1 << 31) - 1
 MAX_BANK_CAPACITY = 1 << ((SIGNED_HISTOGRAM_LIMIT // 2).bit_length() - 1)
 
 
+# (sibling, start, stop, source offset) in the existing scalar-prefetch
+# allocation. This is the collector's ABI, not a throughput crossover.
+EXTENT_WORDS = 4
+PREFETCH_BYTES = 8 * 1024
+
+
+def uses_extent_table(shards, sources):
+    return shards * sources * EXTENT_WORDS * 4 <= PREFETCH_BYTES
+
+
+def uses_shard_directory(shards, sources):
+    return sources > 1 and shards <= MAX_LOGICAL_SHARDS and uses_extent_table(shards, sources)
+
+
+def fits_score_ordinal(bins, pitch, capacity):
+    # All-ones is reserved for padding, including the maximum legal ordinal.
+    return 0 < bins and 0 < pitch <= capacity and bins * pitch <= 0xffffffff
+
+
 @dataclass(frozen=True)
 class Stream3CapacityPlan:
     rank_count: int

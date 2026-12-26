@@ -47,6 +47,7 @@ jobs:
       - run: >-
           python -m pytest -q -rs
           tests/test_beam_permutation_search.py::test_cube555_geometry_adapts_ring_to_rank_count_and_resident_reserve
+          tests/test_beam_permutation_search.py::test_structural_work_counts_every_shard_and_exact_key_word_limit
           tests/test_beam_permutation_search.py::test_search_automatically_prices_only_matching_ready_requests
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
           tests/test_beam_permutation_search.py::test_paired_cost_accounts_for_covariance_and_rules_out_expensive_pilots

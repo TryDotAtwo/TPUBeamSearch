@@ -10,7 +10,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from .beam_hash import hash128_owner, hash128_shard, pallas_route_hashes
-from .beam_stream3_capacity import MAX_BANK_CAPACITY
+from .beam_stream3_capacity import MAX_BANK_CAPACITY, fits_score_ordinal
 
 _STREAM3_HASH_ORDER = (3, 2, 1, 0, 4, 5, 6)
 NATIVE_WINNER_SORT_LIMIT = 8192
@@ -899,7 +899,7 @@ def pack_stream3_shard_directory(words, payload, count, threshold, *, local_rank
     if (native_pack and buckets <= 1 << 7 and 0 < pitch <= capacity <= 1 << 14
             and os.environ.get('TPUBS_EXPERIMENTAL_S3_RANK11') == '1'):
         return generic(rank11=True)
-    if not (0 < bins and 0 < pitch <= capacity and bins * pitch <= 0xffffffff):
+    if not fits_score_ordinal(bins, pitch, capacity):
         return generic()
 
     ordinal = jnp.arange(capacity, dtype=jnp.uint32)

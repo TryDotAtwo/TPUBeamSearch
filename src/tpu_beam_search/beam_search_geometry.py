@@ -18,7 +18,7 @@ from .beam_s4_commit import s4_sort_widths
 from .beam_s4_ready import clean_ready_threshold
 from .beam_stream3_capacity import (
     MAX_BANK_CAPACITY, MAX_CANDIDATE_CAPACITY, MAX_LOGICAL_SHARDS, SIGNED_HISTOGRAM_LIMIT,
-    make_stream3_capacity_plan,
+    EXTENT_WORDS, fits_score_ordinal, make_stream3_capacity_plan, uses_shard_directory,
 )
 
 _MAX_BEAM_WIDTH = (1 << 31) - 1
@@ -205,7 +205,37 @@ def _chunk_size(frontier, ranks, reuse_frontier):
     return max(128, min(limit, next_power_of_two(_ceil_div(frontier, ranks))))
 
 
-def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window, resident):
+@dataclass(frozen=True)
+class LayoutWork:
+    """One balanced full input on a critical rank, before threshold pruning.
+
+    Units are scalar positions in the named stages. This ranks cold
+    proposals only. It estimates neither elapsed time nor hardware traffic.
+    """
+    rings: int
+    windows: int
+    padded_parents: int
+    score_slots: int
+    sort_planes: int
+    sort_slots: int
+    admission_words: int
+    extent_words: int
+    partition_slots: int
+    route_slots: int
+    s4_span: int
+    s4_lane_passes: int
+    final_slots: int
+
+    @property
+    def order(self):
+        touches = (self.score_slots + self.sort_slots * self.sort_planes +
+                   self.admission_words + self.extent_words + self.partition_slots +
+                   self.route_slots + self.s4_lane_passes + self.final_slots)
+        return touches, self.windows, self.padded_parents, self.rings
+
+
+def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window,
+                 resident, bins=None, window_scorer=True):
     """Uncalibrated lane passes, solely for ordering unmeasured legal shapes.
 
     Include the last padded scorer window, S3 fan-out and directory tiles,
@@ -217,14 +247,26 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     slots = windows * window * parents
     live = parents * moves
     pitch = next_power_of_two(live)
-    directory = _ceil_div(ranks * shards, 128)
-    ready_groups = _ceil_div(shards, 4)
+    # S3 checks a complete [shard,8,128] control block on *each*
+    # ring. The optional four-job S4 sort does not batch this check.
+    admission = rings * shards * 8 * 128
+    direct = uses_shard_directory(shards, ranks)
+    extents = rings * ranks * shards * EXTENT_WORDS if direct else 0
+    # Outside the scalar-prefetched directory, partition each source's
+    # padded records separately. Single rank also uses a local partition.
+    partition = 0 if direct else rings * ranks * pitch
+    # Directory full-key selector: four hash words and one bucket, plus
+    # a score/ordinal word or separate words. Explicit payloads retain the
+    # input position as the last key. The non-directory prefix sorts
+    # hash, score, payload and input position.
+    implicit = window_scorer and window > 1
+    joint = direct and bins is not None and fits_score_ordinal(bins, live, pitch)
+    planes = (6 if joint else 6 + (1 if implicit else 2)) if direct else 7
+    directory = _ceil_div(ranks * shards, 128) if direct else 0
     # beam_hash._mod walks all bits of the 64-bit distribution for
     # non-power-of-two moduli. The mask path only visits each lane once.
     route_passes = 64 if shards & (shards - 1) else 1
-    route = rings * (pitch * route_passes + 128 * (ranks - 1 + directory + ready_groups))
-    # Both the producer and the consumer have a partial final window.
-    candidate = slots * moves + rings * pitch + route
+    route = rings * (pitch * route_passes + 128 * (ranks - 1 + directory))
     logical = _ceil_div(beam, ranks * shards * 1024) * 1024
     trigger = max(logical, 1 << (max(logical, live).bit_length() - 2))
     ready = clean_ready_threshold(capacity=bank, logical_shards=shards, stream3_batch=live)
@@ -240,7 +282,8 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     merge = jobs * shards * width * (width.bit_length() - 1)
     scan = 2 * shards * bank
     delivery = next_power_of_two(min(beam, scan))
-    return candidate + merge + scan + delivery, windows, slots, rings
+    return LayoutWork(rings, windows, slots, slots * moves, planes, rings * pitch,
+                      admission, extents, partition, route, width, merge, scan + delivery)
 
 
 def _full_layer_limit(beam, moves, depth, structure=None):
@@ -278,6 +321,7 @@ class PermutationSearchGeometry:
     frontier_arena_count: int = 2
     estimated_device_peak_bytes_per_rank: int = 0
     device_memory_phases: tuple[tuple[str, int], ...] = ()
+    work: LayoutWork | None = None
 
 
 @dataclass(frozen=True)
@@ -343,7 +387,7 @@ def plan_permutation_search_geometry(
         shard_count=None, rings_per_consume=None, final_chunk_width=None,
         hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False,
         geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None,
-        structure=None, window_scorer=True, immediate=True):
+        structure=None, window_scorer=True, immediate=True, score_bins=None):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -353,6 +397,8 @@ def plan_permutation_search_geometry(
     Additional XLA scratch, allocation peaks and full-depth execution remain
     outside this estimate; fitting it is not physical capacity verification.
     """
+    if score_bins is not None and (type(score_bins) is not int or score_bins < 1):
+        raise ValueError("score_bins must be a positive integer")
     maximum_requested = type(beam_width) is str and beam_width == 'max'
     if rings_per_consume is not None:
         validate_rings_per_consume(rings_per_consume)
@@ -505,8 +551,9 @@ def plan_permutation_search_geometry(
                 resident, bank, peak = bounds
                 work = _layout_work(
                     ranks=rank_count, beam=beam_width, live_rows=local_beam, moves=move_count,
-                    shards=shards, bank=bank, parents=parents, window=window, resident=resident)
-                cost = (*work, peak, shards, parents)
+                    shards=shards, bank=bank, parents=parents, window=window, resident=resident,
+                    bins=score_bins, window_scorer=window_scorer)
+                cost = (*work.order, peak, shards, parents)
                 if best_cost is None or cost < best_cost:
                     best = shards, resident, parents, bank, window, chunk
                     best_cost = cost
@@ -572,4 +619,8 @@ def plan_permutation_search_geometry(
         device_memory_budget_bytes=hbm_budget_bytes, frontier_storage_bytes_per_row=storage_width,
         frontier_arena_count=arena_count,
         estimated_device_peak_bytes_per_rank=max(size for _, size in phases),
-        device_memory_phases=phases)
+        device_memory_phases=phases,
+        work=_layout_work(ranks=rank_count, beam=beam_width, live_rows=local_beam,
+                          moves=move_count, shards=shard_count, bank=bank_capacity,
+                          parents=parents_per_slot, window=rings_per_consume,
+                          resident=resident_reserve, bins=score_bins, window_scorer=window_scorer))

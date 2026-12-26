@@ -82,6 +82,31 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
         plan(1_000_000, rings_per_consume=wide.rings_per_consume, **fixed)
 
 
+def test_structural_work_counts_every_shard_and_exact_key_word_limit():
+    from tpu_beam_search.beam_stream3_capacity import uses_shard_directory
+
+    def plan(ranks, shards, parents, bins):
+        return plan_permutation_search_geometry(
+            rank_count=ranks, beam_width=1 << 20, move_count=30, state_width=160,
+            shard_count=shards, parents_per_slot=parents, score_bins=bins, reuse_frontier=True)
+
+    # The last representable key is below the sentinel. One more bin
+    # requires separate score and ordinal, irrespective of example name.
+    limit = 0xffffffff // (30 * 512)
+    wide = plan(4, 16, 512, limit)
+    assert wide.work.sort_planes == 6
+    assert plan(4, 16, 512, limit + 1).work.sort_planes == 7
+    small = plan(4, 64, 128, limit)
+    assert small.work.sort_slots == wide.work.sort_slots == 8388608
+    assert small.work.admission_words == 2048 * 64 * 8 * 128
+    assert wide.work.admission_words == 512 * 16 * 8 * 128
+    assert small.work.extent_words == 2048 * 64 * 4 * 4
+    assert uses_shard_directory(64, 8) and not uses_shard_directory(65, 8)
+    direct, partition = plan(8, 64, 128, limit), plan(8, 65, 128, limit)
+    assert direct.work.partition_slots == 0 and direct.work.extent_words > 0
+    assert partition.work.partition_slots > 0 and partition.work.extent_words == 0
+
+
 def test_search_automatically_prices_only_matching_ready_requests(monkeypatch):
     from tpu_beam_search import beam_permutation_search as api
     from tpu_beam_search import beam_search_observations as observations
