@@ -108,7 +108,7 @@ def run(sha, bucket, launch):
                 raise RuntimeError("Portable search incomplete")
             if spec.get("profile"):
                 try:
-                    step("profile", [python, "ops/tpu/xprof_report.py", str(root)], 240)
+                    step("profile", [python, "ops/tpu/xprof_report.py", str(root)], 480)
                     receipt["profile"] = json.loads((root / "profile.json").read_text())
                 except Exception as exc:
                     if (root / "profile.json").is_file():

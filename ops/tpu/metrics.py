@@ -474,6 +474,7 @@ def portable_result(receipt, destination):
                        for item in trace.values()))
         out["profile"]["matched_window_and_paged_counts"] = covered
         print("Matched profile dispatch counts", covered, windows)
+        print("XPlane bytes", profile.get("xplane_bytes"))
         print("Profile", profile.get("status"), profile.get("llo"), profile.get("timeline_error"))
         for rank, summary in profile.get("ranks", {}).items():
             print("Device", rank, json.dumps(summary))
