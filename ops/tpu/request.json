@@ -3,10 +3,10 @@
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v5p8east"
+    "tpu7x4"
   ],
   "case": {
-    "beam": 8388609,
+    "beam": 1048576,
     "depth": 111,
     "row": 40,
     "scramble": 20,
@@ -16,9 +16,8 @@
     "budget_seconds": 41400,
     "verify_frontier": true,
     "estimate_capacity": true,
-    "cache_replay": false
+    "cache_replay": true
   },
-  "previous_commit": "b90e1fb5c85f505c3ce3b5cc162438c40aa3c7ca",
-  "queue_minutes": 30,
-  "provisioning": "spot"
+  "previous_commit": "7d81e6f34d30fb1edc0fdc1829ea9b6094824276",
+  "provisioning": "observe-spot"
 }

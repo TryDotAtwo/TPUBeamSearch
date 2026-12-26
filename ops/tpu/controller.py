@@ -18,6 +18,9 @@ TARGETS = {
     "v5e1": ("us-west4-a", "v5litepod-1", "v2-alpha-tpuv5-lite", 1),
     "v5e4": ("us-west4-a", "v5litepod-4", "v2-alpha-tpuv5-lite", 4),
     "v5e8": ("us-west4-a", "v5litepod-8", "v2-alpha-tpuv5-lite", 8),
+    # Read-only observer of an externally authorised, TTL-bound Compute
+    # Engine machine. Never send this entry to the Cloud TPU scheduler.
+    "tpu7x4": ("us-central1-c", "tpu7x-standard-4t", None, 4),
     "v6e1eu": ("europe-west4-a", "v6e-1", "v2-alpha-tpuv6e", 1),
     "v6e1asia": ("asia-northeast1-b", "v6e-1", "v2-alpha-tpuv6e", 1),
     "v6e4asia": ("asia-northeast1-b", "v6e-4", "v2-alpha-tpuv6e", 4),
@@ -277,7 +280,7 @@ def check():
         remove_request(name)
         return
     if request.get("mode") == "inspect":
-        run = request.get("run_id")
+        run = request.get("run_ids", {}).get(TARGET, request.get("run_id"))
         if type(run) is not int or run <= 0:
             raise ValueError("Expected a positive GitHub run ID")
         name = f"tpubs-gh-{run}-1{SUFFIX}"
@@ -315,11 +318,45 @@ def check():
         compute_inventory(request["compute_zones"])
     if request.get("mode") == "check" and request.get("zones"):
         capacity_inventory(request["zones"])
+    if RUNTIME is None:
+        # New TPU families may not exist in the legacy TPU API at all.
+        get(OUTBOX + "?prefix=actions%2F&maxResults=1&fields=kind")
+        return
     # Objects.list is covered by storage.objectViewer. Bucket admin is unnecessary.
     get(OUTBOX + "?prefix=actions%2F&maxResults=1&fields=kind")
     get(TPU + "/nodes?pageSize=1&fields=nextPageToken")
     get(TPU + "/queuedResources?pageSize=1&fields=nextPageToken")
     print("Federated login, TPU inventory and private outbox available", flush=True)
+
+
+def observe_compute():
+    """Read the single launch named by this run. No Compute write permissions."""
+    api = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/zones/{ZONE}/instances"
+    url = f"{api}/{NAME}?fields=status,machineType,scheduling(provisioningModel,instanceTerminationAction,maxRunDuration)"
+    until = time.monotonic() + 600
+    observed = False
+    while time.monotonic() < until:
+        machine = get(url, optional=True)
+        if machine is not None:
+            schedule = machine.get("scheduling", {})
+            duration = int(schedule.get("maxRunDuration", {}).get("seconds", 0))
+            if (machine["machineType"].rsplit("/", 1)[-1] != TYPE
+                    or schedule.get("provisioningModel") != "SPOT"
+                    or schedule.get("instanceTerminationAction") != "DELETE"
+                    or not 0 < duration <= 3600):
+                raise RuntimeError("Unexpected owner VM or missing automatic deletion")
+            if not observed:
+                until = time.monotonic() + duration + 180
+                print("Observing", NAME, TYPE, "TTL", duration, flush=True)
+                observed = True
+        result = fetch("result")
+        if result is not None:
+            RESULT.write_text(json.dumps(result))
+            return
+        if observed and machine is None:
+            raise RuntimeError("Owner VM ended before reporting")
+        time.sleep(20)
+    raise TimeoutError("No completed result for the TTL-bound owner VM")
 
 
 def start():
@@ -333,6 +370,10 @@ def start():
     elif TARGET != "default":
         raise ValueError("A paired comparison requires the original target")
     model = request.get("provisioning", "flex-start")
+    if RUNTIME is None:
+        if model != "observe-spot":
+            raise ValueError("Compute Engine targets are read-only")
+        return observe_compute()
     create = VMS
     if model == "spot":
         # v2 has a single tier. Alpha also sends a default provisioning
