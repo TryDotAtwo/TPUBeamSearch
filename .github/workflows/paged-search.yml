@@ -86,6 +86,7 @@ jobs:
           tests/test_beam_permutation_search.py::test_paged_geometry_budgets_the_selected_carrier_step_before_preparation
           tests/test_beam_permutation_search.py::test_paged_geometry_larger_bank_keeps_the_complete_resident_and_peer_reserve
           tests/test_beam_permutation_search.py::test_paged_capacity_counts_compact_history_until_first_wide_tile
+          tests/test_beam_permutation_search.py::test_selection_carrier_step_within_one_tile_and_wide_route_lifetime
           tests/test_beam_final_paged_arena.py::test_paged_history_word_uses_safe_geometry_by_default
           tests/test_beam_final_paged_arena.py::test_paged_delivery_validates_full_intervals_then_replays_only_balance
           tests/test_beam_checked_history_export.py::test_compact_history_matches_wire_layout_at_all_move_and_rank_boundaries

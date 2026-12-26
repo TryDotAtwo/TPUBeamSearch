@@ -452,14 +452,40 @@ def test_paged_capacity_counts_compact_history_until_first_wide_tile(monkeypatch
     # data, and 64 pairs of banks with resident histograms.
     resident = 2 * 64 * (10 * 32768 + 256) * 4
     budget = rows * (96 + 4 + 6 * 4) + rows // 128 * 4 + resident
-    limit = plan_permutation_search_geometry(**options, beam_width='max', hbm_budget_bytes=budget)
+    # With both raw banks still live, routing has six input and five
+    # output words per owner slot. It does not inherit the history discount.
+    route_peak = rows * 100 + rows // 128 * 4 + 64 * 64 * 32768 + 44 * (1 << 22)
+    assert (budget, route_peak) == (297_959_424, 423_657_472)
+    limit = plan_permutation_search_geometry(**options, beam_width='max', hbm_budget_bytes=route_peak)
     assert (limit.beam_width, limit.known_device_bytes_per_rank) == (8 * rows, budget)
+    assert dict(limit.device_memory_phases)['final_route'] == limit.estimated_device_peak_bytes_per_rank == route_peak
+    with pytest.raises(ValueError, match="final_route"):
+        plan_permutation_search_geometry(**options, beam_width=8 * rows, hbm_budget_bytes=route_peak - 1)
     wide = plan_permutation_search_geometry(**options, beam_width=8 * rows + 1)
     assert wide.frontier_capacity == rows + 128
     assert wide.known_device_bytes_per_rank == resident + (rows + 128) * (96 + 4 + 8 * 4) + (rows // 128 + 1) * 4
     monkeypatch.setenv('TPUBS_EXPERIMENTAL_R8_HISTORY', '0')
     control = plan_permutation_search_geometry(**options, beam_width=8 * rows)
     assert control.known_device_bytes_per_rank == budget + 8 * rows
+
+
+def test_selection_carrier_step_within_one_tile_and_wide_route_lifetime():
+    options = dict(rank_count=3, move_count=30, state_width=160, shard_count=64,
+                   parents_per_slot=64, reuse_frontier=True)
+    width = 1 << 21
+    budget = 699136 * 100 + 699136 // 128 * 4 + 2 * 64 * 32768 * 32 + 44 * width
+    permitted = plan_permutation_search_geometry(**options, beam_width="max", hbm_budget_bytes=budget)
+    assert permitted.beam_width == width
+    next_plan = plan_permutation_search_geometry(**options, beam_width=width + 1)
+    assert next_plan.frontier_capacity == permitted.frontier_capacity == 699136
+    assert dict(next_plan.device_memory_phases)["final_route"] == budget + 44 * width
+    # The split wide path parks the histograms after the request map is ready.
+    wide = dict(rank_count=8, move_count=10, state_width=32, shard_count=64,
+                parents_per_slot=128, beam_width=1 << 26)
+    plan = plan_permutation_search_geometry(**wide)
+    assert dict(plan.device_memory_phases)["final_route"] == 3_087_138_816
+    with pytest.raises(ValueError, match="final_route"):
+        plan_permutation_search_geometry(**wide, hbm_budget_bytes=3_087_138_815)
 
 
 def test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary():

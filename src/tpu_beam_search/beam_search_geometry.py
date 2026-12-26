@@ -6,7 +6,9 @@ from .beam_decision import matched_horizons
 from .beam_hash import modulo_lane_work
 
 from .beam_cube555_frontier_codec import CUBE555_PACKED_BYTES
-from .beam_final_depth import uses_split_paged_selection_geometry
+from .beam_final_depth import (
+    paged_split_boundary, uses_split_paged_selection_geometry, uses_split_wide_selection_geometry,
+)
 from .beam_final_materialization_round import _ROW_DMA_FRONTIER_LIMIT, use_indexed_final_rows
 from .beam_final_response import final_response_history_offset
 from .beam_final_exchange import MAX_VARIABLE_CHUNK
@@ -47,7 +49,14 @@ class GeometryCapacityError(ValueError):
     """A valid request does not fit the chosen representation."""
 
 
-def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, reuse_frontier):
+def _joint_history(rank_count, state_width, logical_width):
+    # Standalone sizing can use storage width as a conservative upper bound.
+    width = state_width if logical_width is None else logical_width
+    return rank_count > 1 and final_response_history_offset(width) + 3 <= _ceil_div(state_width, 128) * 32
+
+
+def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, reuse_frontier,
+                       logical_width=None):
     """Return frontier bytes and the total excluding weights and resident banks."""
     if reuse_frontier:
         frontier_bytes = frontier_capacity * (CUBE555_PACKED_BYTES + 4) + frontier_capacity // 128 * 4
@@ -60,8 +69,7 @@ def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, r
     # DMA may stage one extra aligned parent arena. Indexed delivery stages
     # only a chunk instead. The full stored state width bounds the wire.
     kernel_width = _ceil_div(state_width, 128) * 128
-    joint_history = (rank_count > 1
-                     and final_response_history_offset(state_width) + 3 <= kernel_width // 4)
+    joint_history = _joint_history(rank_count, state_width, logical_width)
     indexed = use_indexed_final_rows(frontier_capacity, direct_local=True, history_from_requests=joint_history)
     materialize_source_bytes = frontier_capacity * kernel_width if state_width % 128 and not indexed else 0
     return frontier_bytes, frontier_bytes + publication_bytes + materialize_source_bytes
@@ -87,14 +95,14 @@ def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate):
 
 def _device_array_phases(*, rank_count, move_count, state_width, frontier_capacity,
                          beam_width, shards, bank, weights_bytes, reuse_frontier,
-                         window_bytes=0):
+                         window_bytes=0, logical_width=None):
     """Source-visible arrays by phase, excluding additional compiler scratch.
 
     These are admission estimates, not an allocator upper bound. In particular,
     a small named total does not prove that the compiled program fits HBM.
     """
     frontier, fixed = _fixed_array_bytes(
-        rank_count, move_count, state_width, frontier_capacity, reuse_frontier)
+        rank_count, move_count, state_width, frontier_capacity, reuse_frontier, logical_width)
     resident = _resident_bytes(shards, bank)
     phases = [('named_arrays', fixed + weights_bytes + resident)]
     # The next frontier only becomes live at finalization.
@@ -111,85 +119,123 @@ def _device_array_phases(*, rank_count, move_count, state_width, frontier_capaci
         phases.append(('resident_work', frontier + weights_bytes + resident
                        + max(s4_core, pressure_core)))
         phases.append(('window_and_resident_work', active + max(s4_core, pressure_core)))
-    if reuse_frontier and uses_split_paged_selection_geometry(shards, bank, beam_width):
-        n = min(next_power_of_two(beam_width), next_power_of_two(2 * shards * bank))
-        if n >= 1 << 31:
-            raise ValueError('bounded selection capacity exceeds resident selection geometry')
+    capacity = max(128, next_power_of_two(beam_width))
+    n = min(capacity, next_power_of_two(2 * shards * bank))
+    if n >= 1 << 31:
+        raise ValueError('bounded selection capacity exceeds resident selection geometry')
+    if reuse_frontier:
         base = frontier + weights_bytes
-        table = _ceil_div(2 * shards * bank // 128, 128) * 128
-        plan = _ceil_div(n // 128, 128) * 128
-        clean = _ceil_div(2 * shards, 128) * 128
-        # Histograms are parked before freeze; raw A/B are retired afterwards.
-        phases.append(('final_freeze', base + 96 * shards * bank))
-        phases.append(('final_compact', base + 32 * shards * bank + 16 * n
-                       + 8 * table + 24 * plan + 4 * clean + 24))
-        # Frozen metadata dies BEFORE routing. Packed -> requests aliases;
-        # target indices, live, destination and retained positions add 4N each.
-        phases.append(('final_route', base + 32 * n))
+        if uses_split_paged_selection_geometry(shards, bank, beam_width):
+            table = _ceil_div(2 * shards * bank // 128, 128) * 128
+            plan = _ceil_div(n // 128, 128) * 128
+            clean = _ceil_div(2 * shards, 128) * 128
+            # Histograms are parked before freeze; raw A/B are retired afterwards.
+            phases.append(('final_freeze', base + 96 * shards * bank))
+            phases.append(('final_compact', base + 32 * shards * bank + 16 * n
+                           + 8 * table + 24 * plan + 4 * clean + 24))
+            # Frozen metadata dies BEFORE routing. Packed -> requests aliases;
+            # target indices, live, destination and retained positions add 4N each.
+            phases.append(('final_route', base + 32 * n))
+        else:
+            # Histograms are parked. A/B cannot be retired until the separate
+            # non-donating route returns four request planes plus ordinals.
+            # Its six input planes stay live even on the small-prefix arm.
+            raw_ab = 2 * shards * 8 * bank * 4
+            phases.append(('final_route', base + raw_ab + (6 + 4 + 1) * n * 4))
         # Prepared payload is four words plus one grouped ordinal. Stage
         # preserves it and the accepted arena, returning history, two
         # row vectors and four page vectors. Sort/copy temporaries are extra.
         history_planes = 1 if compact_paged_history_enabled(rank_count, move_count, frontier_capacity) else 3
         phases.append(('final_stage', base + 20 * n + 4 * (history_planes + 2) * frontier_capacity
                        + 16 * (frontier_capacity // 128)))
+    elif uses_split_wide_selection_geometry(shards, bank, capacity):
+        # The wide driver retains the original frontier, both siblings
+        # AND their histograms until prepare_epoch finishes its two JITs.
+        # Joint: projected metadata, requests and ordinals. Separate:
+        # complete selected rows, requests and the five-word history.
+        joint = _joint_history(rank_count, state_width, logical_width)
+        planes = (6 + 4 + 1) if joint else (11 + 4 + 5)
+        phases.append(('final_route', frontier // 2 + weights_bytes + resident + planes * n * 4))
     return tuple(phases)
 
 
-def _maximum_named_beam_width(*, rank_count, move_count, state_width, minimum_parents,
+def _maximum_named_beam_width(*, rank_count, move_count, state_width, parents_per_slot,
                               shard_count, hbm_budget_bytes, weights_bytes, reuse_frontier,
-                              minimum_window_bytes=0):
-    """Invert each layout and bank profile in aligned rank-local tiles."""
-    local_and_peer_reserve = rank_count * move_count * minimum_parents
-    if move_count * minimum_parents > 16384:
-        raise ValueError('no aligned parent ring fits the candidate capacity')
+                              window_payload, logical_width=None):
+    """Invert actual bank intervals in global K, including partial local tiles.
+
+    Within one bank and execution layout, raising K cannot shrink any
+    source footprint. Crossing the row-DMA or bank-retirement boundary
+    can reduce it. A selection carrier can also double *inside* a tile
+    when the number of ranks does not divide its power-of-two width.
+    """
+    alignment = 128 // gcd(128, move_count)
+    parents = (range(alignment, MAX_CANDIDATE_CAPACITY // move_count + 1, alignment)
+               if parents_per_slot is None else (parents_per_slot,))
     shards = range(1, MAX_LOGICAL_SHARDS + 1) if shard_count is None else (shard_count,)
-    largest_tiles = _ceil_div(_MAX_BEAM_WIDTH, rank_count * 128)
-    boundaries = {0, largest_tiles}
-    # Either publication layout can switch history ABI at the parent limit.
-    limits = [compact_final_history_parent_capacity(rank_count)]
-    if not reuse_frontier:
-        limits.append(_ROW_DMA_FRONTIER_LIMIT)
-    for capacity in limits:
-        if 0 < capacity // 128 < largest_tiles:
-            boundaries.add(capacity // 128)
-    bounds = sorted(boundaries)
-    best_tiles = 0
-    for lower, upper in zip(bounds, bounds[1:]):
-        first_tile = lower + 1
-        _, fixed_bytes = _fixed_array_bytes(rank_count, move_count, state_width, 128 * first_tile, reuse_frontier)
-        fixed_tile_bytes = fixed_bytes // first_tile
-        for count in shards:
-            bank_limit = _record_bank_limit(rank_count, count)
-            for exponent in range(7, bank_limit.bit_length()):
-                bank = 1 << exponent
-                resident_tiles = (bank - local_and_peer_reserve) * count // 128
-                available_bytes = hbm_budget_bytes - weights_bytes - _resident_bytes(count, bank)
-                capacity_tiles = min(upper, resident_tiles, available_bytes // fixed_tile_bytes)
-                if reuse_frontier and 2 * count * bank > 1 << 30:
-                    # The bounded compact output is signed32-addressed. A
-                    # power-of-two carrier may not round up to 2**31 slots.
-                    capacity_tiles = min(capacity_tiles, (1 << 30) // (rank_count * 128))
-                # Only this fixed bank/layout interval is monotone. Global
-                # bisection would miss the indexed-delivery discontinuity.
-                left, right = first_tile, capacity_tiles
-                while left <= right:
-                    middle = (left + right) // 2
+    tile = rank_count * 128
+    available = hbm_budget_bytes - weights_bytes
+    best = 0
+    for count in shards:
+        for exponent in reversed(range(7, _record_bank_limit(rank_count, count).bit_length())):
+            bank = 1 << exponent
+            # An even smaller bank cannot extend the current best.
+            if bank * count * rank_count <= best:
+                break
+            residual = available - _resident_bytes(count, bank)
+            if residual <= 0:
+                continue
+            # These are the only downward layout steps. Costs also jump
+            # *up* at powers of two and when compact history no longer fits.
+            transition = (paged_split_boundary(count, bank) if reuse_frontier
+                          else rank_count * _ROW_DMA_FRONTIER_LIMIT)
+            row_floor = (CUBE555_PACKED_BYTES + 4 if reuse_frontier else 2 * state_width)
+            ceiling = residual // (128 * row_floor) * tile
+            for p in parents:
+                reserve = rank_count * p * move_count
+                upper = min(ceiling, (bank - reserve) * count // 128 * tile)
+                if upper <= best:
+                    break
+                # Forward admission rounds the actual requirement up to
+                # the next power of two. Never credit an unrealizable bank.
+                lower = max(0, (bank // 2 - reserve) * count // 128 * tile)
+                if parents_per_slot is None:
+                    lower = max(lower, (p - alignment) * rank_count)
+                # On overlapping intervals the smaller P already fits
+                # this same bank with no larger window payload.
+                ceiling = min(ceiling, lower)
+                if upper <= lower:
+                    continue
+                payload = window_payload(p)
+
+                def fits(k):
                     phases = _device_array_phases(
                         rank_count=rank_count, move_count=move_count, state_width=state_width,
-                        frontier_capacity=128 * middle,
-                        beam_width=min(_MAX_BEAM_WIDTH, rank_count * 128 * middle),
+                        frontier_capacity=128 * _ceil_div(k, tile), beam_width=k,
                         shards=count, bank=bank, weights_bytes=weights_bytes,
-                        reuse_frontier=reuse_frontier, window_bytes=minimum_window_bytes)
-                    if max(size for _, size in phases) <= hbm_budget_bytes:
-                        left = middle + 1
-                    else:
-                        right = middle - 1
-                capacity_tiles = right
-                if capacity_tiles >= first_tile:
-                    best_tiles = max(best_tiles, capacity_tiles)
-    if best_tiles == 0:
+                        reuse_frontier=reuse_frontier, window_bytes=payload, logical_width=logical_width)
+                    return all(size <= hbm_budget_bytes for _, size in phases)
+
+                for left, right in ((max(transition, lower), upper), (lower, min(upper, transition))):
+                    lo = max(left, best) + 1
+                    if lo > right:
+                        continue
+                    if fits(right):
+                        best = right
+                        break
+                    if not fits(lo):
+                        continue
+                    while lo + 1 < right:
+                        middle = (lo + right) // 2
+                        if fits(middle):
+                            lo = middle
+                        else:
+                            right = middle
+                    best = lo
+                    break
+    if best == 0:
         raise ValueError('no beam fits the named device arrays within hbm_budget_bytes')
-    return min(_MAX_BEAM_WIDTH, best_tiles * rank_count * 128)
+    return best
 
 
 def _window_size(rings):
@@ -430,25 +476,27 @@ def plan_permutation_search_geometry(
         raise ValueError('parents_per_slot * move_count must be a multiple of 128 in [128, 16384]')
     if shard_count is not None and (type(shard_count) is not int or not 1 <= shard_count <= MAX_LOGICAL_SHARDS):
         raise ValueError(f'shard_count must be in [1, {MAX_LOGICAL_SHARDS}]')
-    minimum_parents = parents_per_slot if parents_per_slot is not None else alignment
+    logical_width = sum(map(len, structure.orbits)) if structure is not None else None
     def payload(parents, window):
         return _window_payload_bytes(parents, move_count, window,
                                      window_scorer=window_scorer, immediate=immediate)
 
-    minimum_payload = payload(minimum_parents, rings_per_consume or 1)
+    def minimum_payload(parents):
+        return payload(parents, rings_per_consume or 1)
+
     if maximum_requested:
         beam_width = _maximum_named_beam_width(
             rank_count=rank_count, move_count=move_count, state_width=state_width,
-            minimum_parents=minimum_parents, shard_count=shard_count,
+            parents_per_slot=parents_per_slot, shard_count=shard_count,
             hbm_budget_bytes=hbm_budget_bytes, weights_bytes=weights_bytes, reuse_frontier=reuse_frontier,
-            minimum_window_bytes=minimum_payload)
+            window_payload=minimum_payload, logical_width=logical_width)
 
     local_beam = _ceil_div(beam_width, rank_count)
     frontier_capacity = _ceil_div(local_beam, 128) * 128
     arena_count = 1 if reuse_frontier else 2
     storage_width = CUBE555_PACKED_BYTES if reuse_frontier else state_width
     frontier_bytes, fixed_array_bytes = _fixed_array_bytes(
-        rank_count, move_count, state_width, frontier_capacity, reuse_frontier)
+        rank_count, move_count, state_width, frontier_capacity, reuse_frontier, logical_width)
     fixed_bytes = fixed_array_bytes + weights_bytes
     if hbm_budget_bytes is not None and frontier_bytes + weights_bytes > hbm_budget_bytes:
         layout = 'the packed frontier' if reuse_frontier else 'the two padded frontiers'
@@ -496,7 +544,7 @@ def plan_permutation_search_geometry(
                 rank_count=rank_count, move_count=move_count, state_width=state_width,
                 frontier_capacity=frontier_capacity, beam_width=beam_width,
                 shards=shards, bank=bank, weights_bytes=weights_bytes,
-                reuse_frontier=reuse_frontier, window_bytes=window_bytes)
+                reuse_frontier=reuse_frontier, window_bytes=window_bytes, logical_width=logical_width)
             peaks[key] = max(phases, key=lambda phase: phase[1])
         peak = peaks[key]
         if hbm_budget_bytes is not None and peak[1] > hbm_budget_bytes:
@@ -581,9 +629,9 @@ def plan_permutation_search_geometry(
             try:
                 estimate = _maximum_named_beam_width(
                     rank_count=rank_count, move_count=move_count, state_width=state_width,
-                    minimum_parents=minimum_parents, shard_count=shard_count,
+                    parents_per_slot=parents_per_slot, shard_count=shard_count,
                     hbm_budget_bytes=hbm_budget_bytes, weights_bytes=weights_bytes,
-                    reuse_frontier=reuse_frontier, minimum_window_bytes=minimum_payload)
+                    reuse_frontier=reuse_frontier, window_payload=minimum_payload, logical_width=logical_width)
             except ValueError:
                 # Retain the original refusal when even the minimum layout cannot fit.
                 pass
@@ -612,7 +660,7 @@ def plan_permutation_search_geometry(
         frontier_capacity=frontier_capacity, beam_width=beam_width,
         shards=shard_count, bank=bank_capacity, weights_bytes=weights_bytes,
         reuse_frontier=reuse_frontier,
-        window_bytes=payload(parents_per_slot, rings_per_consume))
+        window_bytes=payload(parents_per_slot, rings_per_consume), logical_width=logical_width)
 
     return PermutationSearchGeometry(
         rank_count=rank_count, beam_width=beam_width, frontier_capacity=frontier_capacity,

@@ -25,13 +25,22 @@ _FUSED_FINAL_SELECTION_LIMIT = 1 << 23
 _FUSED_PAGED_SELECTION_LIMIT = 1 << 26
 
 
+def paged_split_boundary(shards, bank):
+    """Last K before eligible selection snapshots can retire their banks."""
+    compact = 2 * shards * _COMPACT_FINAL_BANK_SPAN if bank > _COMPACT_FINAL_BANK_SPAN else 0
+    return max(_FUSED_PAGED_SELECTION_LIMIT, compact)
+
+
 def uses_split_paged_selection_geometry(shards, bank, max_beam_count):
     """Static storage decision shared with the host capacity planner."""
     return (max_beam_count is not None
-            and max_beam_count > _FUSED_PAGED_SELECTION_LIMIT
-            and 2 * shards * bank > _FUSED_PAGED_SELECTION_LIMIT
-            and (bank <= _COMPACT_FINAL_BANK_SPAN
-                 or max_beam_count > 2 * shards * _COMPACT_FINAL_BANK_SPAN))
+            and max_beam_count > paged_split_boundary(shards, bank)
+            and 2 * shards * bank > _FUSED_PAGED_SELECTION_LIMIT)
+
+
+def uses_split_wide_selection_geometry(shards, bank, capacity):
+    return (capacity is not None and capacity > _FUSED_FINAL_SELECTION_LIMIT
+            and 2 * shards * bank > _FUSED_FINAL_SELECTION_LIMIT)
 
 
 def _rank_local_array(value, mesh, rank):
@@ -335,7 +344,7 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
 
         def uses_split_finalization(stream_state):
             shards, _, bank_capacity = stream_state.a.shape[1:]
-            return 2 * shards * bank_capacity > _FUSED_FINAL_SELECTION_LIMIT
+            return uses_split_wide_selection_geometry(shards, bank_capacity, capacity)
 
         def prepare_epoch(stream_state, prior_error, beam, parents, generators, *, owned=False):
             # Neither full-width resident A/B nor delivery planning is part of
