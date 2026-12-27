@@ -13,17 +13,20 @@ from .beam_history import (
 )
 
 
-def make_sharded_checked_history_export(mesh, *, move_count):
+def make_sharded_checked_history_export(mesh, *, move_count, extended_edges=False):
     """Export rank-local compact history or lo, hi, and route with a common flag.
 
     Slots are in target order after the final coverage check. Target counts
     and source parent bounds are replicated. Use only the prefix of each
-    returned plane, and discard it on invalid.
+    returned plane, and discard it on invalid. For extended graph edges the
+    bound is [0, previous_count] and the low word also identifies the source.
     """
     world_size = mesh.size
     if (mesh.axis_names != ('core',) or not 1 <= world_size <= 1 << 16
             or type(move_count) is not int or not 1 <= move_count <= 256):
         raise ValueError('invalid checked history mesh or move count')
+    if extended_edges and move_count != 1 << 8:
+        raise ValueError('extended graph edges require the full route byte')
     parent_capacity = compact_final_history_parent_capacity(world_size)
 
     def local_export(history, counts, previous_bounds):
@@ -53,6 +56,11 @@ def make_sharded_checked_history_export(mesh, *, move_count):
             bound_lo, bound_hi = jnp.moveaxis(previous_bounds[safe_source], -1, 0)
             parent_ok = (hi < bound_hi) | ((hi == bound_hi) & (lo < bound_lo))
             route_ok = (source < world_size) & ((route & jnp.uint32(255)) < move_count)
+            if extended_edges:
+                from .beam_adjacency import EDGE_GROUP_BITS
+
+                parent_ok &= bound_lo == 0
+                route_ok &= (lo >> jnp.uint32(EDGE_GROUP_BITS)) == source
             live_ok = (valid == 1) & (target == ordinals) & route_ok & parent_ok
             invalid = jnp.any(jnp.where(live, ~live_ok, valid != 0))
             compact = history[:, :3, :].transpose(1, 0, 2).reshape(3, capacity)
