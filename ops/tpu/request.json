@@ -3,11 +3,12 @@
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v5e8",
-    "v6e8eu"
+    "v6e8eu",
+    "v5e8"
   ],
   "run_ids": {
     "v5e8": 52121573818,
     "v6e8eu": 52121551081
-  }
+  },
+  "notebook_delivery": true
 }
