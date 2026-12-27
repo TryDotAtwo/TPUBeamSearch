@@ -8,7 +8,7 @@ from .beam_final_delivery_exchange import make_delivery_chunk_call
 from .beam_final_history_consumer import make_final_history_consumer, scatter_checked_final_history
 from .beam_final_materialize import pallas_materialize_local_final, pallas_materialize_final
 from .beam_final_receive import partition_final_requests
-from .beam_final_response import final_response_history_offset, pallas_unpack_response
+from .beam_final_response import final_response_history_offset, pallas_pack_response, pallas_unpack_response
 from .beam_final_response_plan import pallas_final_response_plan
 from .beam_final_response_chunk import make_final_response_chunk_call
 from .beam_final_response_consumer import make_final_response_consumer
@@ -24,6 +24,33 @@ _ROW_DMA_FRONTIER_LIMIT = 1 << 22
 
 def use_indexed_final_rows(frontier_capacity, *, direct_local, history_from_requests):
     return direct_local and history_from_requests and frontier_capacity > _ROW_DMA_FRONTIER_LIMIT
+
+
+class GraphFinal(NamedTuple):
+    """Replicated graph transitions and live parent counts of the accepted depth."""
+    table: object
+    previous_counts: jax.Array
+
+
+def final_wire_width(generators):
+    # The graph state is one uint32 in a 16-byte row. Only the response
+    # adapter needs a full Pallas tile for the target and provenance.
+    return 128 if isinstance(generators, GraphFinal) else generators.shape[1]
+
+
+def _materialize_graph_rows(graph, parents, requests, rank, count):
+    """Resolve both local and surplus requests on the original parent rank."""
+    live = jnp.arange(requests.shape[1], dtype=jnp.int32) < count
+    bound = graph.previous_counts[rank]
+    in_range = ((bound >= 0) & (bound <= parents.shape[0])
+                & (requests[0] < bound.astype(jnp.uint32)))
+    indices = jnp.where(live & in_range, requests[0], jnp.uint32(0))
+    moves = (requests[3] >> jnp.uint32(16)) & jnp.uint32(255)
+    children, valid = graph.table.materialize(parents, indices, moves)
+    if (children.shape != (requests.shape[1], 16) or children.dtype != jnp.uint8
+            or valid.shape != live.shape or valid.dtype != jnp.bool_):
+        raise ValueError('expected one 16-byte child and one validity bit per graph request')
+    return children, jnp.any(live & (~in_range | ~valid))
 
 
 class FinalMaterializationState(NamedTuple):
@@ -125,9 +152,16 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
     def call(state,parents,generators,prepared,target_counts,chunk,*,defer_local=False):
         if target_counts.shape!=(mesh.size,) or target_counts.dtype!=jnp.uint32:
             raise ValueError('invalid materialization target counts')
-        if generators.shape[0]!=move_count:
+        graph = isinstance(generators, GraphFinal)
+        if graph:
+            if (not direct_local or defer_local or state_len != 4
+                    or parents.shape[1:] != (16,) or state.frontier.shape[1:] != (16,)
+                    or generators.previous_counts.shape != (mesh.size,)
+                    or not jnp.issubdtype(generators.previous_counts.dtype, jnp.integer)):
+                raise ValueError('graph final requires 16-byte birth rows and one parent count per rank')
+        elif generators.shape[0] != move_count:
             raise ValueError('materialization move count mismatch')
-        wire_width = generators.shape[1]
+        wire_width = final_wire_width(generators)
         arena = state.history
         if (arena.ndim != 3 or arena.shape[1] not in (1, 5) or arena.shape[2] != 128
                 or not arena.shape[0] or arena.dtype != jnp.uint32):
@@ -141,14 +175,15 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
         rank=jnp.int32(0) if mesh.size==1 else lax.axis_index('core')
         target_count=target_counts[rank][None]
         history,hm,hc=state.history,state.history_marks,state.history_control
-        if not history_from_requests:
+        if not history_from_requests and not graph:
             history,hm,hc,error=consume_history(history,hm,hc,received_history,
                 history_status,target_count,error)
-        elif final_response_history_offset(state_len)+3>wire_width//4:
+        if history_from_requests and final_response_history_offset(state_len)+3>wire_width//4:
             raise ValueError('response rows require padding for final provenance')
         frontier,rm,rc=state.frontier,state.response_marks,state.response_control
-        indexed_rows = use_indexed_final_rows(frontier.shape[0], direct_local=direct_local,
-                                              history_from_requests=history_from_requests)
+        indexed_rows = graph or use_indexed_final_rows(
+            frontier.shape[0], direct_local=direct_local,
+            history_from_requests=history_from_requests)
         if history_from_requests and (rm.shape!=hm.shape or rm.shape[1]!=history.shape[0]*128):
             raise ValueError('joint history and frontier need the same coverage capacity')
         if direct_local:
@@ -157,6 +192,10 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
                 parent_capacity=parents.shape[0],move_count=move_count,
                 include_source=history_from_requests,interpret=interpret)
             bad|=target_count[0]>frontier.shape[0]
+            if graph:
+                children, invalid = _materialize_graph_rows(
+                    generators, parents, requests, rank, local_n + remote_n)
+                bad |= invalid | (generators.table.move_count != move_count)
             local_count=jnp.where(bad,jnp.int32(0),local_n).astype(jnp.uint32)[None]
             rm,rc=pallas_mark_final_targets(rm,rc,requests[2:3],local_count,
                                            target_count,interpret=interpret)
@@ -167,7 +206,16 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
                 decision=lax.pmax(decision,'core')
             fatal,any_local,any_remote=decision!=0
             error=jnp.zeros_like(error).at[0,0].set(fatal.astype(jnp.uint32))
-            if indexed_rows:
+            if graph:
+                # A single rank uses a separate history stream. Gate its writes
+                # on the same accepted transitions as the response stream.
+                if not history_from_requests:
+                    history,hm,hc,error=consume_history(history,hm,hc,received_history,
+                        history_status,target_count,error)
+                    fatal |= error[0,0] != 0
+                frontier = scatter_checked_final_rows(
+                    frontier, children, requests[2:3], local_count, error)
+            elif indexed_rows:
                 def materialize_indexed_local():
                     wire,validation=pallas_materialize_final(
                         parents,generators,requests[:4],local_count,target_count,
@@ -199,10 +247,18 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
                 lanes=jnp.arange(requests.shape[1],dtype=jnp.int32)
                 remote_requests=jnp.take(requests,lanes+local_n,axis=1,mode='clip')
                 control=jnp.zeros((2,128),jnp.uint32).at[0,0].set(remote_n.astype(jnp.uint32))
-                wire,validation=pallas_materialize_final(
-                    parents,generators,remote_requests[:4],control[0,:1],target_count,
-                    state_len=state_len,interpret=interpret,return_counts=target_counts,
-                    stage_parents=indexed_rows)
+                if graph:
+                    rows = jnp.take(children, lanes + local_n, axis=0, mode='clip')
+                    rows = jnp.pad(rows, ((0, 0), (0, wire_width - rows.shape[1])))
+                    wire = pallas_pack_response(
+                        rows, remote_requests[2:3], state_len=state_len, interpret=interpret)
+                    # Requests and transitions passed the collective check above.
+                    validation = jnp.zeros_like(control)
+                else:
+                    wire,validation=pallas_materialize_final(
+                        parents,generators,remote_requests[:4],control[0,:1],target_count,
+                        state_len=state_len,interpret=interpret,return_counts=target_counts,
+                        stage_parents=indexed_rows)
                 provenance=request_provenance(remote_requests,rank) if history_from_requests else None
                 grouped,intervals,error=pallas_prepare_final_response_exchange(
                     wire,remote_requests[:4],control,validation,world_size=mesh.size,
