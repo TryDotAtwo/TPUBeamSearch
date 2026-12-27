@@ -116,3 +116,36 @@ def test_extended_link_checks_origin_before_following_the_parent():
         resolve(packed ^ (1 << EDGE_GROUP_BITS))
     with pytest.raises(ValueError, match="move_count"):
         resolve(packed + 1)
+
+
+def test_graph_final_memory_and_csr_limit_match_forward_and_inverse_planning():
+    from tpu_beam_search.beam_search_geometry import (
+        GeometryCapacityError, plan_permutation_search_geometry as plan,
+    )
+
+    # Fix the same slot, bank and 16-byte rows. Only permutations expand
+    # the full parent arena. No device execution or allocator peak is assumed.
+    options = dict(rank_count=2, move_count=256, state_width=16,
+                   parents_per_slot=1, shard_count=1, rings_per_consume=1)
+    dense = AdjacencyGraph([[0] * 256]).structure
+    csr = AdjacencyGraph([list(range(513))] + [[]] * 512).structure
+    compact = plan(beam_width=512, structure=dense, **options)
+    generic = plan(beam_width=512, **options)
+    rows = 256
+    # Two frontiers, five history fields and two marks per row. The
+    # resident banks and both histogram versions have width 1024.
+    resident = 2 * (8 * 1024 + 2 * (1024 + 128)) * 4
+    fixed = resident + rows * (2 * 16 + (5 + 2) * 4)
+    assert compact.known_device_bytes_per_rank == fixed
+    assert generic.known_device_bytes_per_rank == fixed + rows * 128
+
+    # Two CSR directory words per row cost exactly as much as 128 more
+    # dense input rows. Losing the directory on refusal would suggest 768.
+    budget = dict(compact.device_memory_phases)['candidate_windows'] + rows * 2 * 4
+    options['hbm_budget_bytes'] = budget
+    exact = plan(beam_width=512, structure=csr, **options)
+    assert exact.known_device_bytes_per_rank == fixed
+    assert exact.estimated_device_peak_bytes_per_rank == budget
+    assert plan(beam_width='max', structure=csr, **options).beam_width == 512
+    with pytest.raises(GeometryCapacityError, match='largest named-array estimate beam_width=512 '):
+        plan(beam_width=513, structure=csr, **options)
