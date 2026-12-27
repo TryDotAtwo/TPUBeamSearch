@@ -4,27 +4,28 @@ Pallas/JAX port and TPU validation of the MultiGPUBeamSearch pipeline.
 
 [Remote execution](docs/REMOTE_WORKFLOW.md#hosted-execution) uses GitHub Actions for Google Cloud TPU runs and publishes verified measurements to [Hugging Face](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results).
 
-The Kaggle notebook loads a packaged source tree and a pinned model loader.
-The [profile matrix](docs/TPU_SUPPORTED_PROFILES.md) records which search
-modes have been exercised on CPU, TPU or matched CUDA and TPU inputs.
+The [selection audit](docs/research/2026-12-27-selection-audit.md) follows decisions from the graph through TPU memory, communication and publication. See the [profile matrix](docs/TPU_SUPPORTED_PROFILES.md) for CPU, physical TPU and native CUDA comparisons.
 
 ## Run a search
 
-On a Linux TPU VM with [uv](https://docs.astral.sh/uv/), run the released model
-on row 40 with all local TPU devices. This command installs an isolated Python
-environment and retrieves the pinned checkpoint and graph automatically.
+**Kaggle.** Import [cube555_portable.ipynb](notebooks/cube555_portable.ipynb), select TPU, enable Internet and use **Run All**. Edit `ROWS` for more puzzles. The first example solves row 40. The notebook discovers all addressable local TPU devices and checks every solution by replay. No manual staging of model files is needed.
+
+**Linux TPU host.** With [uv](https://docs.astral.sh/uv/), run the same release in a fresh environment. This installs the package and fetches the graph and model automatically.
 
 ```sh
-uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/3e3a671d3b5818d9a4cee7d641f7e01f0515cf1f/tpubeam.py cube555 --row 40 --beam 1048576 --max-steps 4
+uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/834c36a3fea72fedf831a83c626a67d07c647ee2/tpubeam.py \
+  cube555 --row 40 --beam 1048576 --max-steps 111 --cache-stats --timings \
+  --cache-seed \
+  https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/resolve/7d4fdc2a3537272b845424a85e032cba2f982aa8/cube555/portable/52131434065/v5e8/tpubeamsearch-xla-cache.zip \
+  e86716f70b9cde2160594e49e92ded9a1d29f5fbcb7e5be4433731a69ff04d1f \
+  59566cb9470589c0e9a687dbf20038b059910d3b60cdf18afd1990230d0204e2
 ```
 
-The [Linux installation check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52004873602)
-runs this URL outside the checkout. It loads the checkpoint with
-`--check-inputs`, solves a small graph on CPU, checks replay and reads
-the measured choice in a fresh process. The [earlier physical run](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/d956a6199d096ac295e1933708892db75dce91ce/cube555/portable/52000927378/v5e8)
-used the [preceding release](https://github.com/TryDotAtwo/TPUBeamSearch/blob/8e42f77717201f1dfe621cd1ac0bd08edf90db19/tpubeam.py) on eight Google Cloud v5e chips. The first search includes XLA compilation.
-Keep the private cache directory between runs. A cached program is specific
-to the executable, device topology, versions and compiler flags.
+The seed is executable code. Use a trusted release. Omit the entire `--cache-seed` option and its three arguments to compile locally. The installer skips a different target and verifies the archive digest before installing entries. Keep the writable cache for later invocations. JAX compiles any missing programs.
+
+**[Google Cloud verification](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/7d4fdc2a3537272b845424a85e032cba2f982aa8/cube555/portable/52131434065/v5e8).** The eight-chip v5e process found all 73 required keys in the 90-entry archive with zero misses. Row 40 replayed `f1,-f3,f0,d0` to the goal. Search took 72.96 s and the fresh process took 112.89 s with the archive on disk. Allow for the 866 MB download on a new host. This version has not been timed in Kaggle.
+
+On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 transition took **395.307 ms**. This is a single sample including history. The subsequent check walked 2,544,321 accepted links and replayed every final state. The short solve alone never filled the beam.
 
 * Repeat `--row` to reuse the same session. `--output result.json` saves
   geometry, devices, paths and independent solution replay results.
@@ -37,11 +38,17 @@ to the executable, device topology, versions and compiler flags.
   `--verify-frontier` additionally audits every accepted link, checks surplus
   balancing and replays all final rows. It reads data back and can cost
   substantially more than the solve. It is optional.
-* For a general labelled permutation graph install the project with
-  `uv pip install .` in an active virtual environment. Use a JSON file such as
+* For a general labelled permutation graph create a JSON file such as
   `{"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}`.
-  Run `tpubeam solve graph.json --beam 4 --max-steps 2 --cpu` for a small
-  interpreted example. On TPU install `'.[tpu]'` and omit `--cpu`.
+  Use [the same package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/fab60b8905e087407c55d4cc9e2b4dfd2241251c) without Torch or Cube555 assets on a TPU host.
+
+  ```sh
+  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/fab60b8905e087407c55d4cc9e2b4dfd2241251c.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
+  ```
+
+  For a small interpreted example install from the repository with
+  `uv pip install .` in a virtual environment and use
+  `tpubeam solve graph.json --beam 4 --max-steps 2 --cpu`.
   Generator order defines action IDs. The general CLI scorer is Hamming Q.
   The [Python API](#ordinary-rank-sharded-search-api) accepts a custom scorer.
 
@@ -50,12 +57,13 @@ to the executable, device topology, versions and compiler flags.
 | Boundary | Evidence and remaining limit |
 | --- | --- |
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
+| General graph | A [single Google Cloud v6e](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/3bb87188e7858d54eb1a320e3721ab2f66034f23/permutations/portable/52131440631/v6e1eu) used the automatic Hamming scorer with 256 positions and 255 generators. Both complete layers, all 65,026 accepted links, every 256-byte final state and the three-move solution passed replay checks. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
 | Trained short searches | Two T4 and two TPU ranks each solved all 12 inputs on the [fixed quality panel](benchmarks/beam_cube555_trained_quality_panel.py). All 24 paths replayed, 12 lengths matched and 8 move sequences matched. Three inputs are original rows and nine use fixed prefixes. |
 | Participant speed comparison | The [ordinary selector](docs/research/2026-12-26-portable-selector.md) on eight v5e chips produced a **385.872 ms** ready median at K=1,048,576, **2.225×** relative to the archived 858.408 ms. The two measurements use the same model and scramble on different dates. The participant uses a different selection and history scheme. |
 | Non-divisible beam | [Four v5e chips](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/fa904371c79e834e532ed7169db5461f0b7f1096/cube555/portable/52000933366/v5e4) published 8,388,609 states per full depth. Independent checks covered 42,390,214 accepted links and replayed all final rows. |
 | Ordered history and block retirement | [Paired ready latency](docs/REMOTE_WORKFLOW.md#page-retirement-and-pressure-on-the-compact-layout) decreased from 465.122 to 458.973 ms with the four-byte history held fixed. Ordered link digests cover all 5,690,049 entries at depths 1–9. The two processes shared a compilation cache. |
-| Precompiled notebook | On eight Google Cloud v5e chips the [shipped notebook](notebooks/cube555_tpu_beam_q.ipynb) loaded the S32 executable and recorded 72/72 fresh-process cache hits with zero new compilations. Row 40 took 30.26 s in search and 63.02 s for the fresh process. Replay reached the goal via `f1,-f3,f0,d0`. |
+| Earlier offline notebook | On eight Google Cloud v5e chips the [shipped notebook](notebooks/cube555_tpu_beam_q.ipynb) loaded the S32 executable and recorded 72/72 fresh-process cache hits with zero new compilations. Row 40 took 30.26 s in search and 63.02 s for the fresh process. Replay reached the goal via `f1,-f3,f0,d0`. |
 
 The measured search used the ordinary public path. The precompiled notebook
 has its own pinned source and cache. The
@@ -72,12 +80,40 @@ states in the last accepted frontier. These are startup and solution checks.
 
 ## Ordinary rank-sharded search API
 
-For an ordinary permutation graph, prepare the goal, move table and scorer
-once, then pass an unpadded starting state to each search:
+The public Python entry takes a matrix of permutations, a goal and the
+requested search size. Omitting the model uses exact integer Hamming keys.
+The mesh defaults to the local TPU devices. A session accepts several starts.
 
 ```python
 from tpu_beam_search import prepare_permutation_search
 
+moves = [[1, 0, 2, 3], [0, 1, 3, 2]]
+goal = [0, 1, 2, 3]
+session = prepare_permutation_search(moves, goal, beam_width=4, max_steps=2)
+result, solutions = session.search([1, 0, 3, 2])
+for solution in solutions:
+    print(solution.path.moves, solution.replay.reached_goal)
+```
+
+For an unfamiliar graph, compare the [structure and selection rules](docs/research/2026-12-27-selection-audit.md)
+with `session.structure` and `session.geometry`. The scorer shares equal
+inverse goals and can compute differences against a common vector of labels.
+Every labelled move remains available for child generation and history.
+Hamming distance need not equal the number of moves to the goal.
+
+The [star transposition example](examples/star_transpositions.py) exercises all
+256 byte labels. For m = 255 swaps, the first two layer sizes are m and
+1 + m(m−1). The second layer fits exactly at K = 64,771. No trained model or
+Cube555 data is needed. On an installed TPU host, run
+
+```sh
+python examples/star_transpositions.py 256 > star.json
+tpubeam solve star.json --beam 64771 --max-steps 3 --verify-frontier --timings --output star-result.json
+```
+
+To use a trained scorer, pass the callback and its weights explicitly.
+
+```python
 session = prepare_permutation_search(
     generators, goal, score_ring, weights, mesh=mesh,
     beam_width=1000, max_steps=4, touch_bfs_radius=1,
@@ -428,6 +464,10 @@ The low-level `max_depth` mode also accepts a K2 suffix table and replays its
 moves before the K1 route to the goal.
 
 ## Kaggle TPU notebook
+
+For a new session, import [the portable notebook](notebooks/cube555_portable.ipynb), select the TPU accelerator and enable Internet. The notebook retrieves the compatible public release automatically. The following instructions apply to the older offline package.
+
+### Earlier offline release
 
 [Cube555 TPU notebook](notebooks/cube555_tpu_beam_q.ipynb) uses the public
 session API, eight local TPU chips by default, the pinned ResMLPQ loader and
