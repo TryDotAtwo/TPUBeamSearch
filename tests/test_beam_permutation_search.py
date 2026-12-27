@@ -224,6 +224,19 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     assert add(base // 2, [2, 1], 4., hits=1)
     assert pick()[0] == base  # cannot transfer the win across a cache regime
 
+    # Matched cold and matched warm comparisons both favor the challenger.
+    # When only the control is a hit it wins by 97 seconds.
+    for width, cold, warm in ((base, 100., 2.), (base // 2, 99., 1.)):
+        assert add(width, [2, 1], cold, target="seeded")
+        assert add(width, [2, 1], warm, hits=1, target="seeded")
+    assert pick(target="seeded")[0] == base
+    # Divergent histories cannot count as evidence even when the same
+    # mismatch occurs in both methods on a cache hit.
+    for width, cold, warm in ((base, 100., 90.), (base // 2, 10., 9.)):
+        assert add(width, [2, 1], cold, target="drift")
+        assert add(width, [2, 1], warm, hits=1, target="drift", links="other")
+    assert pick(target="drift")[0] == base
+
     # A direct transfer can fit even when staging the full receive wave cannot.
     plan = plan_permutation_search_geometry(
         rank_count=8, beam_width=(1 << 20) + 1, move_count=30, state_width=160,
@@ -553,11 +566,31 @@ def test_window_admission_and_host_history_account_for_peak_lifetimes():
     # non-donating head retains labels, the hidden matrix and scores.
     from tpu_beam_search.beam_score_layout import SplitQLayout
     layout = SplitQLayout(12, 4, 256, 8, 2, 64, 64, 128, 128)
-    needed = banks + 256 * 16 + 8 * 128 * 10 * 4 + 128 * (12 + 2 * (256 + 8))
+    # The scheduler retains all 16 bytes for S2 while the logical
+    # 12-byte input is held by the split Q scorer through readout.
+    needed = banks + 256 * 16 + 8 * 128 * 10 * 4 + 128 * (16 + 12 + 2 * (256 + 8))
     sized = plan_permutation_search_geometry(
         **options, score_layout=layout, rings_per_consume=8, hbm_budget_bytes=needed)
     assert dict(sized.device_memory_phases)["candidate_windows"] == needed
     assert layout.report(sized)["readout_tiles"] == 2 * 2 * 2
+    # Step two sees eight parents even though it could produce 64.
+    from tpu_beam_search.beam_graph_structure import analyse_permutations
+    from tpu_beam_search.beam_search_geometry import _input_envelope
+    goal = np.arange(12, dtype=np.uint8)
+    moves = np.tile(goal, (8, 1))
+    for i in range(8):
+        moves[i, i:i+2] = [i + 1, i]
+    graph = analyse_permutations(moves, goal, state_width=16)
+    short = plan_permutation_search_geometry(
+        **options, structure=graph, score_layout=layout, forward_depth=2)
+    assert _input_envelope(64, 8, 2, graph) == (8, 0)
+    assert _input_envelope(64, 8, 3, graph) == (64, 1)
+    assert short.beam_width == short.frontier_capacity == sized.beam_width
+    assert short.bank_capacity == sized.bank_capacity
+    assert short.work.live_parents_upper_bound == 8
+    assert short.work.rings == short.rings_per_consume == 1
+    assert layout.report(short)["readout_tiles"] == 16 * 2
+    assert layout.report(short, rings=short.work.rings)["readout_tiles"] == 2
     with pytest.raises(ValueError, match="candidate_windows"):
         plan_permutation_search_geometry(
             **options, score_layout=layout, rings_per_consume=8, hbm_budget_bytes=needed-1)

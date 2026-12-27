@@ -273,9 +273,11 @@ def _choose(rows, baseline, budget, limit):
     Give each observed request one vote, not one vote per invocation. Repeated
     executions on the same input average within that input. A missing control,
     different terminal result or different accepted link invalidates a pair.
-    A change must have positive expected gain under *each* observed startup
-    regime. Use their worst expected gain to rank alternatives, since the
-    actual cache hits for the next run are unknown at decision time.
+    Cache hits can differ between programs on the next invocation. For
+    each input compare the cheapest observed reference regime to the
+    dearest trial regime. Require positive mean gain even under this
+    coupling, as well as under each matched regime. This only bounds
+    choices on observed support.
     """
     by_width = defaultdict(dict)
     blocked = set()
@@ -300,14 +302,20 @@ def _choose(rows, baseline, budget, limit):
         if trial.keys() != reference.keys():
             continue
         gains = defaultdict(list)
+        outcome, cheapest, dearest = {}, {}, {}
         for key, (links, cost) in reference.items():
+            case, regime = key
             other_links, other_cost = trial[key]
-            if links != other_links:
+            if links != other_links or outcome.setdefault(case, links) != links:
                 break
-            gains[key[1]].append(cost - other_cost)
+            cheapest[case] = min(cost, cheapest.get(case, cost))
+            dearest[case] = max(other_cost, dearest.get(case, other_cost))
+            gains[regime].append(cost - other_cost)
         else:
             results = {k: paired_posterior(v) for k, v in gains.items()}
             decision["comparable_alternatives"] += 1
+            results["unknown_cache_pairing"] = paired_posterior(
+                cheapest[c] - dearest[c] for c in cheapest)
             gain = min(v.expected_gain_seconds for v in results.values())
             if gain > best:
                 best = gain

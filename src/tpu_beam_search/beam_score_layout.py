@@ -26,15 +26,21 @@ class SplitQLayout:
         if any(type(x) is not int or x <= 0 for x in vars(self).values()):
             raise ValueError("positive integral scorer dimensions required")
 
-    def interface_bytes(self, rows):
-        # The caller keeps labels until S2. Hidden states cannot alias
-        # the non-donating readout, whose output is also needed by S2.
-        return rows * (self.state_len + (self.hidden + self.actions) * self.element_bytes)
+    def interface_bytes(self, rows, *, retained_width=None):
+        # The window owner keeps the full gather for S2. A narrower slice
+        # passed to the two-dispatch scorer lives across its readout too.
+        retained = self.state_len if retained_width is None else retained_width
+        if retained < self.state_len:
+            raise ValueError("retained labels shorter than the logical input")
+        labels = retained + (self.state_len if retained > self.state_len else 0)
+        return rows * (labels + (self.hidden + self.actions) * self.element_bytes)
 
-    def report(self, plan):
+    def report(self, plan, *, rings=None, retained_width=None):
+        """Default to the nominal full beam. A bounded search may need fewer rings."""
         w = plan.rings_per_consume
         rows = plan.parents_per_slot * w
-        rings = _tiles(plan.beam_width, plan.rank_count * plan.parents_per_slot)
+        if rings is None:
+            rings = _tiles(plan.beam_width, plan.rank_count * plan.parents_per_slot)
         windows = _tiles(rings, w)
         m = _tiles(rows, self.lookup_bm)
         bm, bk, bn = self.head_bm, self.head_bk, self.head_bn
@@ -48,7 +54,7 @@ class SplitQLayout:
             lookup_tiles=windows * m * _tiles(self.state_len * self.embed_dim, line),
             readout_padded_rows=_tiles(rows, bm) * bm * windows,
             readout_tiles=windows * _tiles(rows, bm) * _tiles(self.hidden, bk) * _tiles(self.actions, bn),
-            interface_bytes_per_window=self.interface_bytes(rows),
+            interface_bytes_per_window=self.interface_bytes(rows, retained_width=retained_width),
             lookup_block_operand_output_bytes=lookup_bytes,
             readout_block_operand_output_scratch_bytes=head_bytes,
         )

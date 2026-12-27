@@ -282,8 +282,14 @@ def _run(args, events):
     program_events = events.counters - before_program
     result["delivery_selection"] = evidence.decision
     plan, structure = session.geometry, session.structure
+    ring_capacity = plan.parents_per_slot * plan.rank_count
+    full_rings = (plan.beam_width + ring_capacity - 1) // ring_capacity
+    input_rings = plan.work.rings if args.max_steps else 0
     if getattr(scorer, "score_layout", None) is not None:
-        result["scorer_work"]["per_rank"] = scorer.score_layout.report(plan)
+        retained = plan.retained_label_bytes_per_parent
+        result["scorer_work"]["per_rank"] = scorer.score_layout.report(plan, retained_width=retained)
+        result["scorer_work"]["input_bound_per_rank"] = scorer.score_layout.report(
+            plan, rings=input_rings, retained_width=retained)
     result.update(geometry=asdict(plan), setup_seconds=perf_counter() - started,
                   prepare_events=dict(events.counters),
                   peer_wave=packed_peer_wave(mesh) if mesh.size > 1 else 0,
@@ -305,7 +311,10 @@ def _run(args, events):
                                  plan.parents_per_slot, plan.rings_per_consume),
                              s2_full_input_positions_per_rank=structure.s2_positions(
                                  160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
-                                 plan.parents_per_slot, plan.rings_per_consume, rings=plan.work.rings),
+                                 plan.parents_per_slot, plan.rings_per_consume, rings=full_rings),
+                             s2_input_bound_positions_per_rank=structure.s2_positions(
+                                 160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
+                                 plan.parents_per_slot, plan.rings_per_consume, rings=input_rings),
                              state_upper_bound=str(structure.state_upper_bound),
                              layer_upper_bound=str(structure.max_layer_states),
                              s2="delta" if session.sparse_s2 else "dense"))

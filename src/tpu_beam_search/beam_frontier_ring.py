@@ -1,4 +1,5 @@
 """Rank-local frontier slices for fixed-size donor candidate rings."""
+import os
 from typing import NamedTuple
 
 import jax
@@ -9,6 +10,13 @@ from jax.experimental.pallas import tpu as pltpu
 
 
 MAX_RINGS_PER_CONSUME = 16
+
+
+def word_feature_window(enabled, decoded_width, parents, slots, rings):
+    """The window reader can return 150 logical labels without the decoded tail."""
+    return (enabled and rings > 1 and slots == 1 and decoded_width == 160
+            and parents % 8 == 0
+            and os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES') in (None, '1'))
 
 
 def validate_rings_per_consume(width):

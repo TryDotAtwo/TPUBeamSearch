@@ -623,7 +623,8 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
             hbm_budget_bytes=hbm_budget_bytes,
             structure=structure, reuse_frontier=reuse_frontier,
             window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins,
-            score_layout=score_layout)
+            score_layout=score_layout,
+            direct_word_features=bool(reuse_frontier and word_abi and codec.arithmetic is not None))
         # Direct checking admits both exact hash layouts. With a folded
         # alphabet the correction table can be smaller than the dense one.
         # Neither implementation may veto the other before planning, including
@@ -768,7 +769,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         # The public parent-Q adapter already slices away the storage tail.
         # Only the validated arithmetic codec can provide all logical labels
         # directly. Raw low-level scorers keep their padded input ABI.
-        direct_words = reuse_frontier and word_abi and codec.arithmetic is not None
+        direct_words = options['direct_word_features']
         if direct_words and rings_per_consume > 1 and parents_per_slot % 8 == 0:
             from .beam_paged_word_gather import aligned_reader_bytes
             if os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES', '1') == '1':

@@ -13,6 +13,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from .beam_candidate_ring import CandidateRingBatch
 from .beam_frontier_ring import (
     FrontierRingInputs, gather_frontier_ring, gather_frontier_window, validate_rings_per_consume,
+    word_feature_window,
 )
 from .beam_stream2_batch import Stream2Batch
 from .beam_stream2_sparse import SparseHashPlan
@@ -474,14 +475,9 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
             window_slots = width * slot_count
             # Only a scorer accepting 150 logical labels may bypass the
             # 160-byte decode. S2 still receives its neutral ten-byte tail.
-            feature_override = os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES')
-            # Overrides may turn off a specialization. They cannot supply
-            # the missing tile ABI or authorize an unsupported scorer.
-            use_words = direct_word_features and feature_override in (None, '1')
-            word_features = (use_words
-                             and getattr(frontier_codec, 'arithmetic', None) is not None
-                             and slot_count == 1
-                             and decoded_state_width == 160 and parents_per_slot % 8 == 0)
+            word_features = word_feature_window(
+                direct_word_features and getattr(frontier_codec, 'arithmetic', None) is not None,
+                decoded_state_width, parents_per_slot, slot_count, width)
             window_specs = (input_specs._replace(parent_slots=P('core', None))
                             if word_features else input_specs)
             sparse_window_saves_tiles = (

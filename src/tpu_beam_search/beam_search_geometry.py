@@ -6,7 +6,7 @@ from .beam_decision import matched_horizons
 from .beam_score_layout import SplitQLayout
 from .beam_hash import modulo_lane_work
 
-from .beam_cube555_frontier_codec import CUBE555_PACKED_BYTES
+from .beam_cube555_frontier_codec import CUBE555_LOGICAL_BYTES, CUBE555_PACKED_BYTES
 from .beam_final_depth import (
     paged_split_boundary, uses_split_paged_selection_geometry, uses_split_wide_selection_geometry,
 )
@@ -14,7 +14,7 @@ from .beam_final_materialization_round import _ROW_DMA_FRONTIER_LIMIT, use_index
 from .beam_final_response import final_response_history_offset
 from .beam_final_exchange import MAX_VARIABLE_CHUNK
 from .beam_final_paged_delivery import MAX_DEFERRED_RESPONSE_ROWS
-from .beam_frontier_ring import MAX_RINGS_PER_CONSUME, validate_rings_per_consume
+from .beam_frontier_ring import MAX_RINGS_PER_CONSUME, validate_rings_per_consume, word_feature_window
 from .beam_history import (
     compact_final_history_allowed, compact_final_history_parent_capacity, compact_paged_history_enabled,
 )
@@ -77,7 +77,8 @@ def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, r
     return frontier_bytes, frontier_bytes + publication_bytes + materialize_source_bytes
 
 
-def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate, score_layout=None):
+def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate, score_layout=None,
+                          retained_width=None):
     """Size the candidate planes across the producer/consumer boundary.
 
     Reserve both sets of slots in the ordinary pool. Batched Q emits
@@ -99,8 +100,9 @@ def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate, 
     # one window. The hidden result dies before assembling the next S2.
     # The maximum keeps the two distinct lifetimes separate.
     rows = width * parents
-    score = score_layout.interface_bytes(rows)
-    assembly = rows * (score_layout.state_len + actions * score_layout.element_bytes)
+    retained = score_layout.state_len if retained_width is None else retained_width
+    score = score_layout.interface_bytes(rows, retained_width=retained)
+    assembly = rows * (retained + actions * score_layout.element_bytes)
     return max(slot_bytes + score, 2 * slot_bytes + assembly)
 
 
@@ -289,6 +291,7 @@ class LayoutWork:
     final_slots: int
     sort_prefix_bits: int
     sort_retry_planes: int
+    live_parents_upper_bound: int
 
     @property
     def order(self):
@@ -357,22 +360,32 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     delivery = next_power_of_two(min(beam, scan))
     return LayoutWork(rings, windows, slots, slots * moves, planes, rings * pitch,
                       admission, extents, partition, route, width, merge, scan + delivery,
-                      prefix_bits, retry_planes)
+                      prefix_bits, retry_planes, live_rows)
+
+
+def _input_envelope(beam, moves, depth, structure=None):
+    """Largest possible input and number of potentially full inputs from one root.
+
+    Step D consumes depth D-1. The final output cannot increase work for
+    this step. Saturate at the bound even for a very long horizon.
+    """
+    cap = beam
+    if structure is not None:
+        cap = min(cap, structure.max_layer_states)
+        moves = structure.effective_actions
+    if depth == 0:
+        return 0, 0
+    count, level = 1, 0
+    if moves > 1:
+        while count < cap and (depth is None or level + 1 < depth):
+            count = min(cap, count * moves)
+            level += 1
+    full = None if depth is None else (depth - level if count == beam else 0)
+    return count, full
 
 
 def _full_layer_limit(beam, moves, depth, structure=None):
-    """Optimistic count of full *inputs* starting from one root."""
-    if structure is not None:
-        if structure.max_layer_states < beam:
-            return 0
-        moves = structure.effective_actions
-    count = 1
-    if moves == 1 and beam > 1:
-        return 0
-    while depth and count < beam:
-        count *= moves
-        depth -= 1
-    return depth
+    return _input_envelope(beam, moves, depth, structure)[1]
 
 
 @dataclass(frozen=True)
@@ -396,6 +409,7 @@ class PermutationSearchGeometry:
     estimated_device_peak_bytes_per_rank: int = 0
     device_memory_phases: tuple[tuple[str, int], ...] = ()
     work: LayoutWork | None = None
+    retained_label_bytes_per_parent: int | None = None
 
 
 @dataclass(frozen=True)
@@ -469,7 +483,7 @@ def plan_permutation_search_geometry(
         hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False,
         geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None,
         structure=None, window_scorer=True, immediate=True, score_bins=None, score_layout=None,
-        _measured_only=False):
+        direct_word_features=False, _measured_only=False):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -514,8 +528,14 @@ def plan_permutation_search_geometry(
             or logical_width not in (None, score_layout.state_len)):
         raise ValueError("split Q layout does not match the parent scorer, state or actions")
 
+    def label_bytes(parents, window):
+        direct = word_feature_window(reuse_frontier and direct_word_features,
+                                     state_width, parents, 1, window)
+        return CUBE555_LOGICAL_BYTES if direct else state_width
+
     def payload(parents, window):
         return _window_payload_bytes(parents, move_count, window, score_layout=score_layout,
+                                     retained_width=label_bytes(parents, window),
                                      window_scorer=window_scorer, immediate=immediate)
 
     def minimum_payload(parents):
@@ -532,8 +552,14 @@ def plan_permutation_search_geometry(
     # Estimate work from a common-depth frontier. Do not narrow K, its
     # storage or any admission check. This bound applies after exact final
     # dedup and balancing, never to the raw candidate or hit streams.
-    live_rows = (min(local_beam, _ceil_div(structure.max_layer_states, rank_count))
-                 if structure is not None else local_beam)
+    if forward_depth is not None and (type(forward_depth) is not int or forward_depth < 0):
+        raise ValueError('forward_depth must be a nonnegative integer')
+    # Bare geometries can size prefilled multi-root replays. Only a
+    # graph-aware single-root call supplies this growth certificate.
+    possible = (beam_width if structure is None else
+                _input_envelope(beam_width, move_count, forward_depth, structure)[0])
+    # Keep one legal runner shape for a zero-step query.
+    live_rows = max(1, _ceil_div(possible, rank_count))
     frontier_capacity = _ceil_div(local_beam, 128) * 128
     arena_count = 1 if reuse_frontier else 2
     storage_width = CUBE555_PACKED_BYTES if reuse_frontier else state_width
@@ -550,8 +576,6 @@ def plan_permutation_search_geometry(
             type(final_chunk_width) is not int or final_chunk_width < 128
             or final_chunk_width & (final_chunk_width - 1)):
         raise ValueError('final_chunk_width must be a power of two of at least 128')
-    if forward_depth is not None and (type(forward_depth) is not int or forward_depth < 0):
-        raise ValueError('forward_depth must be a nonnegative integer')
     if expected_full_layers is not None and (
             type(expected_full_layers) not in (int, float)
             or not isfinite(expected_full_layers) or expected_full_layers < 0):
@@ -717,6 +741,7 @@ def plan_permutation_search_geometry(
         frontier_arena_count=arena_count,
         estimated_device_peak_bytes_per_rank=max(size for _, size in phases),
         device_memory_phases=phases,
+        retained_label_bytes_per_parent=label_bytes(parents_per_slot, rings_per_consume),
         work=_layout_work(ranks=rank_count, beam=beam_width, live_rows=live_rows,
                           moves=move_count, shards=shard_count, bank=bank_capacity,
                           parents=parents_per_slot, window=rings_per_consume,
