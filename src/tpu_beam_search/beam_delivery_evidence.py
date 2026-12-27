@@ -75,6 +75,9 @@ def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, ti
                  actions, target, scorer, checkpoint, timed, storage])
 
 
+_FIRST_READY = "first_ready_transition:"
+
+
 def delivery_target(program, *, timed, tasks, release_seed=None, measure_full_layer=False):
     """Separate stopping rules even when their maximum depth and timers match.
 
@@ -85,9 +88,9 @@ def delivery_target(program, *, timed, tasks, release_seed=None, measure_full_la
     if not program:
         return None
     scope = [program, timed, "ram", tasks, release_seed]
-    if measure_full_layer:
-        scope.append("first_ready_transition")
-    return _key(scope)
+    # Keep the stopping rule visible at ingestion too. An ordinary request
+    # must never train on a truncated prefix, even with the same task list.
+    return (_FIRST_READY if measure_full_layer else "") + _key(scope)
 
 
 def capacity_failure_kind(exc):
@@ -120,6 +123,14 @@ def ready_transition(layer, beam):
             and isfinite(layer["seconds"]) and layer["seconds"] > 0)
 
 
+def _sample_layer(search, beam):
+    if search["status"] == "sample_limit" and search.get("layers"):
+        last = search["layers"][-1]
+        if last["depth"] == search["depth"] and ready_transition(last, beam):
+            return last
+    return None
+
+
 def project_remaining(search, *, beam, horizon, elapsed, budget=None):
     """Extend this invocation only, with the most recent ready K -> K.
 
@@ -132,10 +143,8 @@ def project_remaining(search, *, beam, horizon, elapsed, budget=None):
     if search["status"] in ("stop", "already_at_goal", "exhausted"):
         out["status"] = "early_terminal"
         return out
-    if search["status"] != "sample_limit" or not search["layers"]:
-        return out
-    last = search["layers"][-1]
-    if not ready_transition(last, beam) or last["depth"] != search["depth"]:
+    last = _sample_layer(search, beam)
+    if last is None:
         return out
     remaining = horizon - search["depth"]
     if remaining < 0:
@@ -457,10 +466,18 @@ class DeliveryEvidence:
             pass  # Preserve the original device error.
 
     def observe(self, plan, tasks, searches, seconds, devices, events):
+        def complete(search):
+            if "verification" not in search or search["history_mode"] != "ram":
+                return False
+            if search["status"] != "sample_limit":
+                return search["status"] in ("depth_limit", "stop", "already_at_goal", "exhausted")
+            # Price the measured prefix through publication, never the extrapolation.
+            return (isinstance(self.target, str) and self.target.startswith(_FIRST_READY)
+                    and search["verification"].get("final_rows") == plan.beam_width
+                    and _sample_layer(search, plan.beam_width) is not None)
+
         if (self.scope is None or not searches or len(tasks) != len(searches) or
-                not isfinite(seconds) or seconds <= 0 or
-                any("verification" not in s or s["history_mode"] != "ram" or s["status"] not in
-                    ("depth_limit", "stop", "already_at_goal", "exhausted") for s in searches)):
+                not isfinite(seconds) or seconds <= 0 or not all(map(complete, searches))):
             return False
         # Match ordered starts privately. A receipt is solely an equality
         # check within a pair, never a feature used to predict throughput.
