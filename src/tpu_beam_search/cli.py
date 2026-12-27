@@ -13,13 +13,13 @@ import sys
 from time import perf_counter
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 from .beam_permutation_search import (
     _validated_start, estimate_permutation_capacity, local_tpu_mesh, prepare_permutation_search,
 )
 from .beam_depth_driver import _SAMPLE_READY
+from .beam_hamming import hamming_targets as _hamming_targets, hamming_q as _hamming_q
 from .beam_remote_exchange import packed_peer_wave
 from .beam_history_budget import plan_history
 from .beam_delivery_evidence import (
@@ -122,23 +122,6 @@ def _devices(mesh):
 def _tensorcore_info(mesh):
     from .beam_hardware import tensorcore_info
     return tensorcore_info(mesh)
-
-
-def _hamming_targets(moves, goal):
-    # Equal inverse goals imply the same Hamming cost for *every* parent,
-    # including when the permutations give different physical children.
-    targets = goal[np.argsort(moves, axis=1)].astype(np.uint8)
-    distinct, restore = np.unique(targets, axis=0, return_inverse=True)
-    if len(distinct) == len(targets):
-        return targets, None
-    return distinct, restore.reshape(-1).astype(np.int32)
-
-
-def _hamming_q(states, weights):
-    # H(x[g], goal) = H(x, goal[g^-1]). Expand scores in labelled order.
-    inverse_goals, restore = weights
-    scores = jnp.sum(states[:, None, :] != inverse_goals[None, :, :], axis=-1, dtype=jnp.uint32)
-    return scores if restore is None else jnp.take(scores, restore, axis=1, mode="clip")
 
 
 def _graph(path):
@@ -251,12 +234,15 @@ def _run(args, events):
             jax.block_until_ready(weights)
             result.update(status="inputs_verified", seconds=perf_counter() - started)
             return result
-        options = dict(reuse_frontier=True, packed_frontier_moves=True)
+        # Keep one frontier. Let the planner admit the register move
+        # table only on supported hardware with room under the live peak.
+        options = dict(reuse_frontier=True)
     else:
         names, moves, goal, tasks = _graph(args.graph)
         scorer, weights = _hamming_q, _hamming_targets(moves, goal)
         options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
-        result.update(scorer="hamming_q", distinct_hamming_targets=len(weights[0]))
+        result.update(scorer="hamming_q", distinct_hamming_targets=len(weights.values),
+                      scorer_work=weights.work(len(goal)))
     program = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                result.get("checkpoint"), timed=None, storage=None)
     capacity = FullInputEvidence(root, program)

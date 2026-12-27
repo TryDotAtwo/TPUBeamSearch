@@ -390,7 +390,7 @@ class PermutationCapacityEstimate:
     full_input_layers_upper_bound: int
 
 
-def estimate_permutation_capacity(generators, goal, score_ring, weights, *, max_steps, **options):
+def estimate_permutation_capacity(generators, goal, score_ring=None, weights=None, *, max_steps, **options):
     """Estimate the largest named-buffer beam without allocating a frontier.
 
     Takes the same placement and scorer options as prepare_permutation_search.
@@ -402,8 +402,8 @@ def estimate_permutation_capacity(generators, goal, score_ring, weights, *, max_
         beam_width='max', _capacity_only=True, **options)
 
 
-def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=None, beam_width,
-                               max_steps, score_scale=1024, score_max_q=300.0,
+def prepare_permutation_search(generators, goal, score_ring=None, weights=None, *, mesh=None, beam_width,
+                               max_steps, score_scale=None, score_max_q=None,
                                touch_bfs_radius=0, touch_bfs_max_entries=1_048_576,
                                parents_per_slot=None, shard_count=None, rings_per_consume=None,
                                final_chunk_width=None, zobrist_seed=0x555E4,
@@ -417,6 +417,9 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     """Bind a logical graph, scorer and static search plan to one local mesh.
 
     Row ``m`` of ``generators`` applies move ``m`` as ``state[generators[m]]``.
+    Omit both scorer and weights for exact Hamming keys on the logical
+    children. This default uses scale one and one bin per possible distance.
+    A supplied model retains scale 1024 and maximum Q 300 unless overridden.
     In ``score_mode='parent_q'``, ``score_ring(parents, weights)`` receives
     logical parent rows and returns ``[padded_parents, move_count]`` scores.
     In ``score_mode='scalar_children'``, it receives logical child rows for one
@@ -484,8 +487,19 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         if reuse_frontier is False:
             raise ValueError('packed_frontier_moves requires reuse_frontier')
         reuse_frontier = True
+    automatic_hamming = score_ring is None
+    if automatic_hamming:
+        if weights is not None or score_mode != 'parent_q':
+            raise ValueError('specify a scorer for custom weights or scalar children')
+        from .beam_hamming import hamming_q, hamming_targets
+        score_ring = hamming_q
+        weights = hamming_targets(generators, goal)
     if not callable(score_ring):
         raise TypeError('score_ring must be callable')
+    if score_scale is None:
+        score_scale = 1 if automatic_hamming else 1024
+    if score_max_q is None:
+        score_max_q = state_len if automatic_hamming else 300.0
     if not isinstance(score_mode, str) or score_mode not in ('parent_q', 'scalar_children'):
         raise ValueError("score_mode must be 'parent_q' or 'scalar_children'")
     if mesh is None:
@@ -521,6 +535,8 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                   int(np.rint(np.float32(score_scale) * np.float32(score_max_q))))
     if max_key >= (1 << 31) - 128:
         raise ValueError('the rounded score range exceeds the signed32 histogram size')
+    if automatic_hamming and max_key < state_len:
+        raise ValueError('Hamming keys must include the maximum logical distance')
     bins = max_key + 1
 
     base_width = (state_len + 4 + 15) // 16 * 16
@@ -660,8 +676,10 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
                 known_device_bytes_per_rank=plan.known_device_bytes_per_rank + extra,
                 estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
                 device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
+        # Built-in tables are a pure function of the already bound graph.
+        # Never identify a user-supplied model by its shape.
         timing_target = _geometry_target(
-            mesh, generators, goal, score_ring, weights,
+            mesh, generators, goal, score_ring, () if automatic_hamming else weights,
             (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
              stop_on_found, solution_mode, solved_capacity, reuse_frontier,
              move_plan is not None, interpret))

@@ -1001,10 +1001,13 @@ def test_public_permutation_search_reuses_preparation_and_replays_distinct_start
         moves, target = weights
         return jnp.sum(jnp.take(parents, moves, axis=1) != target, axis=2).astype(jnp.float32)
 
+    # Run the same search and history/replay assertions with a public
+    # default and with an explicit floating callback over the children.
+    model = {} if wide_disk else dict(score_ring=score_ring, weights=(generators, goal),
+                                     score_scale=1, score_max_q=width)
     session = prepare_permutation_search(
-        generators, goal, score_ring, (generators, goal), mesh=mesh,
-        beam_width=7, max_steps=3, touch_bfs_radius=radius,
-        score_scale=1, score_max_q=width, sparse_s2=radius == 0,
+        generators, goal, mesh=mesh, **model,
+        beam_width=7, max_steps=3, touch_bfs_radius=radius, sparse_s2=radius == 0,
         stop_on_found=not collect, interpret=True)
     expected_depth = 2 if collect else 2 - radius
     expected_status = 'depth_limit' if collect else 'stop'
@@ -1655,8 +1658,23 @@ def test_orbits_bound_growth_without_dropping_labelled_actions():
     states = np.array([[1, 0, 1], [0, 1, 1]], np.uint8)
     weights = _hamming_targets(actions, labels)
     assert len(weights[0]) == 2 and not np.array_equal(states[:, actions[0]], states[:, actions[1]])
+    assert weights.reference is None
     np.testing.assert_array_equal(_hamming_q(jnp.asarray(states), weights),
                                   np.count_nonzero(states[:, actions] != labels, axis=2))
+    # Inverse direction matters for the cycle. Include unequal supports,
+    # a duplicate action, an identity and the largest legal byte index.
+    goal256 = np.arange(256, dtype=np.uint8)
+    moves = np.tile(goal256.astype(np.int32), (131, 1))
+    for i in range(128):
+        moves[i, 2*i:2*i+2] = [2*i+1, 2*i]
+    moves[-2, [0, 7, 255]] = [7, 255, 0]
+    moves[-1] = moves[0]
+    sparse_q = _hamming_targets(moves, goal256)
+    assert sparse_q.columns.max() == 255
+    assert sparse_q.work(256)['comparisons'] == 256 + 2 * 130 * 3
+    inputs = np.stack([goal256, goal256[::-1], goal256[moves[0]], goal256[moves[-2]]])
+    actual = jax.jit(_hamming_q)(jnp.asarray(inputs), sparse_q)
+    np.testing.assert_array_equal(actual, np.count_nonzero(inputs[:, moves] != goal256, axis=2))
     plan = plan_permutation_search_geometry(rank_count=1, beam_width=1 << 20,
                                             move_count=3, state_width=16)
     assert _choose(plan, actions=3, depth=100, explicit=False, ram=None, disk=None,
