@@ -307,6 +307,7 @@ def _run(args, events):
                                  160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
                                  plan.parents_per_slot, plan.rings_per_consume, rings=plan.work.rings),
                              state_upper_bound=str(structure.state_upper_bound),
+                             layer_upper_bound=str(structure.max_layer_states),
                              s2="delta" if session.sparse_s2 else "dense"))
     # Already loaded weights and runtime allocations affect host availability.
     def history_budget():

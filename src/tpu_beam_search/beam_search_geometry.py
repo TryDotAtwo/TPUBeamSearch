@@ -269,7 +269,7 @@ def _chunk_size(frontier, ranks, reuse_frontier):
 
 @dataclass(frozen=True)
 class LayoutWork:
-    """One balanced full input on a critical rank, before threshold pruning.
+    """Largest plausible balanced input on a critical rank, before pruning.
 
     Units are scalar positions in the named stages. This ranks cold
     proposals only. It estimates neither elapsed time nor hardware traffic.
@@ -363,7 +363,7 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
 def _full_layer_limit(beam, moves, depth, structure=None):
     """Optimistic count of full *inputs* starting from one root."""
     if structure is not None:
-        if structure.state_upper_bound < beam:
+        if structure.max_layer_states < beam:
             return 0
         moves = structure.effective_actions
     count = 1
@@ -529,6 +529,11 @@ def plan_permutation_search_geometry(
             window_payload=minimum_payload, logical_width=logical_width)
 
     local_beam = _ceil_div(beam_width, rank_count)
+    # Estimate work from a common-depth frontier. Do not narrow K, its
+    # storage or any admission check. This bound applies after exact final
+    # dedup and balancing, never to the raw candidate or hit streams.
+    live_rows = (min(local_beam, _ceil_div(structure.max_layer_states, rank_count))
+                 if structure is not None else local_beam)
     frontier_capacity = _ceil_div(local_beam, 128) * 128
     arena_count = 1 if reuse_frontier else 2
     storage_width = CUBE555_PACKED_BYTES if reuse_frontier else state_width
@@ -557,7 +562,7 @@ def plan_permutation_search_geometry(
     # structural fallback discard widths beyond a single complete input.
     # Manual and measured widths can still request larger padded shapes.
     last_parent = MAX_CANDIDATE_CAPACITY // move_count // alignment * alignment
-    largest_useful = min(last_parent, _ceil_div(local_beam, alignment) * alignment)
+    largest_useful = min(last_parent, _ceil_div(live_rows, alignment) * alignment)
     parents_options = (range(alignment, largest_useful + 1, alignment)
                        if parents_per_slot is None else (parents_per_slot,))
     chunk = final_chunk_width or _chunk_size(frontier_capacity, rank_count, reuse_frontier)
@@ -622,7 +627,7 @@ def plan_permutation_search_geometry(
     else:
         for shards in shard_options:
             for parents in parents_options:
-                rings = _ceil_div(local_beam, parents)
+                rings = _ceil_div(live_rows, parents)
                 window = rings_per_consume or _window_size(rings)
                 bounds = admitted(shards, parents, window)
                 if bounds is None and rings_per_consume is None and window > 1:
@@ -642,7 +647,7 @@ def plan_permutation_search_geometry(
                     continue
                 resident, bank, peak = bounds
                 work = _layout_work(
-                    ranks=rank_count, beam=beam_width, live_rows=local_beam, moves=move_count,
+                    ranks=rank_count, beam=beam_width, live_rows=live_rows, moves=move_count,
                     shards=shards, bank=bank, parents=parents, window=window, resident=resident,
                     bins=score_bins, window_scorer=window_scorer)
                 cost = (*work.order, peak, shards, parents)
@@ -712,7 +717,7 @@ def plan_permutation_search_geometry(
         frontier_arena_count=arena_count,
         estimated_device_peak_bytes_per_rank=max(size for _, size in phases),
         device_memory_phases=phases,
-        work=_layout_work(ranks=rank_count, beam=beam_width, live_rows=local_beam,
+        work=_layout_work(ranks=rank_count, beam=beam_width, live_rows=live_rows,
                           moves=move_count, shards=shard_count, bank=bank_capacity,
                           parents=parents_per_slot, window=rings_per_consume,
                           resident=resident_reserve, bins=score_bins, window_scorer=window_scorer))

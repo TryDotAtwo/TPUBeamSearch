@@ -75,7 +75,7 @@ def _choose(plan, *, actions, depth, explicit, ram, disk, structure=None):
               else compact_final_history_allowed)(ranks, actions, cap)
     # Only the accepted histories are unique-state bounded. Raw candidates,
     # solved hits and the padded transfer retain their full labelled ABI.
-    unique = min(plan.beam_width, structure.state_upper_bound) if structure else plan.beam_width
+    unique = min(plan.beam_width, structure.max_layer_states) if structure else plan.beam_width
     rows = _rows(unique, structure.effective_actions if structure else actions, depth)
     # Canonical wide links have uint64 parent and uint32 route. On disk the
     # constrained three-field layout uses a uint32 and one byte per row.

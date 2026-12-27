@@ -78,6 +78,7 @@ jobs:
           tests/test_beam_permutation_search.py::test_mesh_capabilities_distinguish_chiplets_and_unknown_word_tiles
           tests/test_beam_permutation_search.py::test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets
           tests/test_beam_hash.py::test_word_arithmetic_matches_unsigned64_modulo
+          tests/test_beam_permutation_search.py::test_common_depth_images_size_work_and_history_without_changing_beam
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
           tests/test_beam_permutation_search.py::test_auto_hash_admission_uses_smaller_orbit_table_before_rejecting_beam
           tests/test_beam_permutation_search.py::test_scalar_s2_pads_one_parent_tile_per_ring_before_admission

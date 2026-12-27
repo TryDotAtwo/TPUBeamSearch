@@ -1,7 +1,7 @@
 """Permutation invariants for admission and exact S2 work accounting."""
 from collections import Counter
 from dataclasses import dataclass
-from math import factorial
+from math import factorial, gcd
 
 import numpy as np
 
@@ -213,6 +213,42 @@ def _orbit_column_map(orbits, goal):
     return int(allowed[0]) if allowed.size else None
 
 
+def _layer_images(moves, ways):
+    """Bound distinct images at a common word length, on one transitive orbit.
+
+    Edges advance one residue of the directed period. Every move is
+    bijective, so it maps each class onto the next, of equal size. At a
+    fixed depth only the within-class bijections can vary. If the moves
+    commute, a word is determined by the image of one point: for any
+    other point v=h(u), w(v)=h(w(u)). No group elements are enumerated.
+    """
+    if ways == 1:
+        return ways
+    n = moves.shape[1]
+    distance = [-1] * n
+    distance[0] = 0
+    queue = [0]
+    period = 0
+    for u in queue:
+        step = distance[u] + 1
+        for v in moves[:, u]:
+            if distance[v] < 0:
+                distance[v] = step
+                queue.append(v)
+            else:
+                period = gcd(period, step - distance[v])
+    size = n // period
+    bound = min(ways, factorial(size) ** period)
+    if bound > size:
+        for i, move in enumerate(moves):
+            others = moves[:i]
+            if not np.array_equal(others[:, move], move[others]):
+                break
+        else:
+            return size
+    return bound
+
+
 @dataclass(frozen=True)
 class GraphStructure:
     orbits: tuple[tuple[int, ...], ...]
@@ -228,6 +264,11 @@ class GraphStructure:
     reference_move: int | None = None
     s2_high_xor: int | None = None
     reference_permutation: tuple[int, ...] = ()
+    layer_upper_bound: int | None = None
+
+    @property
+    def max_layer_states(self):
+        return self.state_upper_bound if self.layer_upper_bound is None else self.layer_upper_bound
 
     def check_start(self, start, goal):
         for orbit in self.orbits:
@@ -260,7 +301,7 @@ def analyse_permutations(generators, goal, *, state_width):
     """Accept validated logical permutations, before extending them with identity padding."""
     n = len(goal)
     orbits, fixed = tuple(_orbits(generators)), []
-    upper = 1
+    upper = layer = 1
     equal = _position_classes(generators, goal)
     reps = _representatives(n, equal)
     counted = set()
@@ -276,6 +317,11 @@ def analyse_permutations(generators, goal, *, state_width):
             for count in counts.values():
                 ways //= factorial(count)
             upper *= ways
+            if ways > 1:
+                # Relabel the quotient orbit densely. The induced named
+                # permutations stay transitive even across coupled copies.
+                induced = np.searchsorted(projected, reps[generators[:, list(projected)]])
+                layer *= _layer_images(induced, ways)
         if len(counts) == 1 and len(orbit) > 1:
             # A singleton already maps to itself in all permutations.
             fixed.extend(orbit)
@@ -302,4 +348,4 @@ def analyse_permutations(generators, goal, *, state_width):
     if fold_equal:
         size += state_width  # One byte of comparison mask per physical position.
     return GraphStructure(tuple(orbits), supports, effective, upper, deltas, size,
-                          reorder, tuple(fixed), equal, fold_equal, reference, high_xor, permutation)
+                          reorder, tuple(fixed), equal, fold_equal, reference, high_xor, permutation, layer)

@@ -1388,6 +1388,36 @@ def test_common_action_is_removed_only_from_static_s2_tables():
             assert hits[0, 3*i+j] == np.array_equal(child, target)
 
 
+def test_common_depth_images_size_work_and_history_without_changing_beam():
+    from math import factorial
+    from tpu_beam_search.beam_graph_structure import analyse_permutations
+    from tpu_beam_search.beam_history_budget import _choose
+    from tpu_beam_search.beam_search_geometry import _full_layer_limit
+
+    # Translations by 1, 5, 9 all advance the same residue modulo four.
+    # All twelve translations occur over time, only three on any one layer.
+    goal = np.arange(12, dtype=np.uint8)
+    moves = np.array([(goal + step) % 12 for step in (1, 5, 9)])
+    graph = analyse_permutations(moves, goal, state_width=16)
+    assert graph.state_upper_bound == factorial(12)
+    assert graph.max_layer_states == 3
+    assert _full_layer_limit(4, 3, 100, graph) == 0
+    beam = 1 << 20
+    plan = plan_permutation_search_geometry(rank_count=1, beam_width=beam,
+        move_count=3, state_width=16, structure=graph)
+    assert plan.frontier_capacity == plan.beam_width == beam
+    assert plan.work.rings == plan.rings_per_consume == 1
+    assert plan.work.padded_parents == 128  # smallest aligned 3-move ring
+    assert _choose(plan, actions=3, depth=100, explicit=False, ram=None,
+                   disk=None, structure=graph).max_rows == 300
+
+    # The two swaps of blocks do not commute. At depth two both blocks
+    # can reverse independently, so the one-point bound would be unsafe.
+    moves = np.array([[2, 3, 0, 1], [2, 3, 1, 0]])
+    graph = analyse_permutations(moves, goal[:4], state_width=16)
+    assert graph.max_layer_states == len({tuple(a[b]) for a in moves for b in moves}) == 4
+
+
 def test_orbits_bound_growth_without_dropping_labelled_actions():
     from tpu_beam_search.beam_graph_structure import analyse_permutations
     from tpu_beam_search.beam_search_geometry import _full_layer_limit
