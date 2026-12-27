@@ -249,6 +249,8 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
         interpret=interpret)
     final_state_specs = FinalMaterializationState(*(P('core') for _ in range(7)))
     history_export = make_sharded_checked_history_export(mesh, move_count=move_count)
+    extended_export = (make_sharded_checked_history_export(
+        mesh, move_count=move_count, extended_edges=True) if move_count == 1 << 8 else None)
     ranked = P('core', None, None)
     output_specs = (final_state_specs, P(), P(), P(), ranked, ranked, ranked,
                     ranked, P('core'), ranked, ranked, ranked, ranked)
@@ -526,13 +528,22 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
             for rank in range(mesh.size)
         )
 
-    def publish(current, outputs):
+    def publish(current, outputs, *, extended_edges=False):
         from .beam_final_publication import commit_final_epoch_states
 
         states, target_counts, *_ = outputs
-        bounds = np.asarray([(count & 0xffffffff, count >> 32) for count in current.counts],
-                            dtype=np.uint32)
-        history, invalid = history_export(states.history, target_counts, bounds)
+        if extended_edges:
+            if extended_export is None:
+                raise ValueError('extended graph edges require the full route byte')
+            # Parent is the high word. All source and edge groups below the
+            # next parent must fit the same exclusive uint64 bound.
+            bounds = np.asarray([(0, count) for count in current.counts], dtype=np.uint32)
+            export = extended_export
+        else:
+            bounds = np.asarray([(count & 0xffffffff, count >> 32) for count in current.counts],
+                                dtype=np.uint32)
+            export = history_export
+        history, invalid = export(states.history, target_counts, bounds)
         return commit_final_epoch_states(
             current,
             states_by_rank=states_by_rank(states),

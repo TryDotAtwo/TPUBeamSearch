@@ -801,12 +801,35 @@ class RankHistoryStore:
         return _gather_history_arrays(*stored, indices)
 
 
+def decode_extended_edge(parents, routes, *, move_count):
+    """Decode one solved link or a vector of ordered CSR history links.
+
+    Wide graph records use [real parent | source | ordinal group] in the
+    uint64 slot. Keep the stored words unchanged through selection and
+    publication. Only the real parent is an index into an earlier layer.
+    """
+    from .beam_adjacency import EDGE_GROUP_BITS
+
+    if not 256 < move_count <= np.iinfo(np.int32).max:
+        raise ValueError('invalid extended graph degree')
+    source = (parents & 0xffffffff) >> EDGE_GROUP_BITS
+    if np.any(source != (routes >> 16)) or np.any(source >= 256):
+        raise ValueError('extended edge source disagrees with route')
+    moves = ((parents & ((1 << EDGE_GROUP_BITS) - 1)) << 8) | (routes & 255)
+    if np.any(moves >= move_count):
+        raise ValueError('extended edge exceeds move_count')
+    return parents >> 32, moves
+
+
 def replay_history_slice(history, root, root_rank, generators, depth, world_size, rank, first, stop):
     """Recover a bounded target interval solely through its committed links."""
+    from .beam_adjacency import AdjacencyGraph
+
+    extended = isinstance(generators, AdjacencyGraph) and generators.shape[0] > 256
     count = stop - first
     origin = np.full(count, rank, dtype=np.int32)
     parent = np.arange(first, stop, dtype=np.uint64)
-    moves = np.empty((depth, count), dtype=np.uint8)
+    moves = np.empty((depth, count), dtype=np.int32 if extended else np.uint8)
     routes = np.empty(count, dtype=np.uint32)
     for layer in range(depth - 1, -1, -1):
         for source in range(world_size):
@@ -824,12 +847,14 @@ def replay_history_slice(history, root, root_rank, generators, depth, world_size
             raise ValueError('accepted history references an unknown rank')
         if np.any(((routes >> 8) & 255) >= world_size):
             raise ValueError('accepted history references an unknown owner')
-        moves[layer] = routes & 255
+        if extended:
+            parent, moves[layer] = decode_extended_edge(parent, routes, move_count=generators.shape[0])
+        else:
+            moves[layer] = routes & 255
     if (np.any(origin != root_rank) or np.any(parent != 0)
             or np.any(moves >= generators.shape[0])):
         raise ValueError('accepted history has an invalid root or move')
 
-    from .beam_adjacency import AdjacencyGraph
     if isinstance(generators, AdjacencyGraph):
         return generators.walk(root, moves)
     rows = np.broadcast_to(root, (count, len(root)))
@@ -850,21 +875,28 @@ def reconstruct_history(solved: HistoryEntry, *, depth: int, world_size: int,
     """
     if not isinstance(depth,int) or depth < 0:
         raise ValueError('history depth must be nonnegative')
-    if not 1 <= world_size <= 65536 or not 1 <= move_count <= 256:
+    if not 1 <= world_size <= 65536 or not 1 <= move_count <= np.iinfo(np.int32).max:
         raise ValueError('invalid history rank/move geometry')
     moves, parents = [], []
     cursor = solved
     for remaining in range(depth,0,-1):
         if not isinstance(cursor,HistoryEntry):
             raise TypeError('history service must return HistoryEntry')
-        move = cursor.route_packed & 255
-        if move >= move_count:
-            raise ValueError('history move exceeds move_count')
         rank = cursor.route_packed >> 16
         if rank >= world_size:
             raise ValueError('history source rank exceeds world_size')
+        parent, move = cursor.parent_idx, cursor.route_packed & 255
+        if move_count > 256:
+            parent, move = decode_extended_edge(parent, cursor.route_packed, move_count=move_count)
+            if ((cursor.route_packed >> 8) & 255) >= world_size:
+                raise ValueError('extended edge has an invalid owner')
+            # Directed graph sessions always seed rank zero with one vertex.
+            if remaining == 1 and (rank or parent):
+                raise ValueError('extended edge references an invalid search root')
+        elif move >= move_count:
+            raise ValueError('history move exceeds move_count')
         moves.append(move)
-        parents.append(cursor.parent_idx)
+        parents.append(parent)
         if remaining > 1:
-            cursor = read_entry(rank,remaining-2,cursor.parent_idx)
+            cursor = read_entry(rank, remaining - 2, parent)
     return HistoryPath(tuple(reversed(moves)),tuple(reversed(parents)))

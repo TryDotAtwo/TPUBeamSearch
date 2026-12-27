@@ -18,6 +18,9 @@ _ID_BYTES = np.dtype(np.uint32).itemsize
 _ROW_BYTES = 16  # ordinary frontier row alignment, including response metadata
 _MAX_MOVES = 1 << 8  # low byte of route_packed
 _MAX_INDEX = np.iinfo(np.int32).max
+# The low route byte already carries the residue. All larger edge groups
+# fit the remaining signed int32 CSR index; the other bits repeat source.
+EDGE_GROUP_BITS = int(_MAX_INDEX).bit_length() - (_MAX_MOVES - 1).bit_length()
 
 
 def _device_codes(rows):
@@ -35,12 +38,18 @@ class GraphTransitions(NamedTuple):
     """Replicated transition data. Offsets are absent for a dense table."""
     targets: jax.Array
     offsets: jax.Array | None
-    ordinals: jax.Array
+    ordinals: jax.Array | None
     keys: jax.Array
 
     @property
+    def extended_edges(self):
+        # The edge-stream producer obtains ordinals from the live row
+        # prefix instead of broadcasting a rectangular move vector.
+        return self.ordinals is None
+
+    @property
     def move_count(self):
-        return self.ordinals.shape[0]
+        return _MAX_MOVES if self.extended_edges else self.ordinals.shape[0]
 
     @property
     def shape(self):
@@ -56,8 +65,8 @@ class GraphTransitions(NamedTuple):
         row = jnp.clip(codes, 1, self.vertex_count).astype(jnp.int32) - 1
         moves = moves.astype(jnp.int32)
         if self.offsets is None:
-            start = row * self.move_count
-            length = self.move_count
+            length = self.targets.shape[0] // self.vertex_count
+            start = row * length
         else:
             start = self.offsets[row]
             length = self.offsets[row + 1] - start
@@ -77,6 +86,8 @@ class GraphTransitions(NamedTuple):
 @jax.jit
 def successor_codes(parents, table):
     """Expand a complete rank-local Q window without a host adjacency walk."""
+    if table.extended_edges:
+        raise ValueError("use the live edge directory for rows wider than a route byte")
     child, ok = table._lookup(_device_codes(parents)[:, None], table.ordinals[None, :])
     # Invalid parents in the live part of the window are fatal. Inactive
     # parent rows are masked with exactly the usual S2 count.
@@ -138,6 +149,26 @@ class AdjacencyStructure:
     def effective_actions(self):
         return self.action_images
 
+    @property
+    def extended_edges(self):
+        return self.action_images > _MAX_MOVES
+
+    @property
+    def edge_directory_bytes_per_parent(self):
+        # One CSR row address and one inclusive end. A regular dense
+        # graph recovers the originating row by division with its stride.
+        return (2 * _ID_BYTES if self.extended_edges and self.layout == "csr" else 0)
+
+    def producer_rows(self, parents):
+        """Bound rank work independently from the storage of the frontier."""
+        if not self.extended_edges:
+            return parents
+        # The beam contains distinct vertex IDs after exact S4/S5. Even
+        # when all high-degree vertices meet on one rank, their rows are
+        # disjoint intervals of the original edge array.
+        edges = min(self.edge_count, parents * self.action_images)
+        return (edges + _MAX_MOVES - 1) // _MAX_MOVES
+
 
 class AdjacencyGraph:
     """Immutable ordered CSR for replay. Vertex scores are minimized per step.
@@ -177,8 +208,6 @@ class AdjacencyGraph:
         self.targets = np.array(targets, dtype=np.int32, copy=True)
         degrees = np.diff(self.indptr)
         degree = int(degrees.max())
-        if degree > _MAX_MOVES:
-            raise ValueError(f"outdegree {degree} exceeds the {_MAX_MOVES} ordinals of a route byte")
         # A graph with no edges has an entirely masked column.
         self.shape = (max(1, degree), _ID_BYTES)
         if scores is None:
@@ -200,7 +229,10 @@ class AdjacencyGraph:
         csr_bytes = self.indptr.nbytes + edges * code_bytes
         # A dense row requires no offset gathers, but its padding can
         # exceed the entire CSR directory. Compare bytes before allocating.
-        dense = n * self.shape[0] <= _MAX_INDEX and dense_bytes <= csr_bytes
+        # A wide graph streams *edges*, not a padded rectangle. Dense
+        # indexing can omit the prefix only if every row has equal degree.
+        dense = (n * self.shape[0] <= _MAX_INDEX and dense_bytes <= csr_bytes
+                 and (degree <= _MAX_MOVES or edges == n * degree))
         reachable = np.zeros(n, dtype=bool)
         reachable[self.targets] = True
         self.structure = AdjacencyStructure(
@@ -223,7 +255,8 @@ class AdjacencyGraph:
                 index = np.repeat(start, np.diff(self.indptr)) + np.arange(codes.size)
                 rows[index] = codes
             codes, offsets = rows, None
-        return GraphTransitions(codes, offsets, np.arange(len(self), dtype=np.int32), self.keys)
+        ordinals = None if self.structure.extended_edges else np.arange(len(self), dtype=np.int32)
+        return GraphTransitions(codes, offsets, ordinals, self.keys)
 
     def identity(self):
         """Device program identity for private matching, independent of start."""

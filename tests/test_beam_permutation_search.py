@@ -106,6 +106,51 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
     assert estimate.estimated_device_peak_bytes_per_rank <= limit
 
 
+def test_structural_parent_breakpoints_preserve_exhaustive_choice(monkeypatch):
+    from tpu_beam_search import beam_search_geometry as geometry
+    from tpu_beam_search.beam_graph_structure import analyse_permutations
+
+    # The two moves x -> 2x + bit act on each of three odd, coprime
+    # cycles. The offset of a length-10 word is its binary value modulo
+    # each size. 9*11*13 > 2**10, so all 1024 words are distinct before
+    # the first cut at depth 10. Depth 11 consumes a full input.
+    cycles = (9, 11, 13)
+    moves = np.concatenate([
+        sum(cycles[:i]) + (2 * np.arange(n) + np.arange(2)[:, None]) % n
+        for i, n in enumerate(cycles)], axis=1).astype(np.int32)
+    goal = np.arange(sum(cycles), dtype=np.uint8)
+    structure = analyse_permutations(moves, goal, state_width=48)
+    args = dict(rank_count=1, beam_width=768, move_count=len(moves), state_width=48,
+                score_bins=len(goal) + 1, forward_depth=11, structure=structure)
+    # At P=562 and 563, bank=pitch=2048 and two rings are needed.
+    # Ready reserve rises from 1405 to 1408, so clean+dirty drops from
+    # 1027 to 1024. The budget allows only one ring per window here.
+    single = plan_permutation_search_geometry(**args, parents_per_slot=563, shard_count=1,
+                                              rings_per_consume=1)
+    args["hbm_budget_bytes"] = single.estimated_device_peak_bytes_per_rank
+    evaluated = []
+    work = geometry._layout_work
+
+    def record(**kwargs):
+        result = work(**kwargs)
+        evaluated.append((kwargs["shards"], kwargs["parents"], kwargs["window"], result.s4_span))
+        return result
+
+    monkeypatch.setattr(geometry, "_layout_work", record)
+    reduced = plan_permutation_search_geometry(**args)
+    assert (1, 563, 1, 1024) in evaluated
+    calls = len(evaluated)
+    evaluated.clear()
+    # Restore the previous descending loop. All admission checks, the
+    # early break and tie resolution are shared by the two real calls.
+    monkeypatch.setattr(geometry, "_structural_parent_counts",
+                        lambda *, maximum, **kw: range(maximum, 0, -1))
+    exhaustive = plan_permutation_search_geometry(**args)
+    assert (1, 562, 1, 2048) in evaluated
+    assert reduced == exhaustive
+    assert calls < len(evaluated)
+
+
 def test_structural_work_counts_every_shard_and_exact_key_word_limit(monkeypatch):
     monkeypatch.delenv("TPUBS_EXPERIMENTAL_S3_RANK11", raising=False)
     from tpu_beam_search.beam_stream3_capacity import uses_shard_directory

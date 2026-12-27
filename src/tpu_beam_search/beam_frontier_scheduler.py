@@ -10,6 +10,7 @@ import numpy as np
 from jax import lax
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from .beam_adjacency import GraphTransitions
 from .beam_candidate_ring import CandidateRingBatch
 from .beam_frontier_ring import (
     FrontierRingInputs, gather_frontier_ring, gather_frontier_window, validate_rings_per_consume,
@@ -76,6 +77,7 @@ class ShardedFrontierCalls(NamedTuple):
     has_suffix_words: bool
     mesh: object
     consumer_block: _ConsumerBlock | None = None
+    prepare_edges: object | None = None
 
 
 def candidate_round_state_specs():
@@ -647,6 +649,18 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     inputs, reshape_scores(scores, states.shape[0], slots_shape),
                     generators, central, zobrist, k1_table, suffix_words)
 
+    prepare_edges = None
+    if isinstance(weights_example, GraphTransitions) and weights_example.extended_edges:
+        from .beam_edge_stream import make_edge_stream
+        if (slot_count != 1 or move_count != weights_example.move_count or score_ring is None
+                or k1_table_example is not None or frontier_codec is not None):
+            raise ValueError("edge streaming requires one immediate graph slot")
+        prepare_edges, producer, produce_window = make_edge_stream(
+            mesh, weights_example, _ring_specs(), assemble_ring,
+            parents_per_slot=parents_per_slot, rings_per_consume=rings_per_consume,
+            implicit_ordinals=implicit_window_ordinals, compact_immediate=compact_immediate_solutions,
+            ring_relative_payload=ring_relative_payload)
+
     def consume_local(state, ring, depth, beam, force, neutral):
         local_state = jax.tree.map(lambda value: value[0], state)
         local_ring = jax.tree.map(lambda value: value[0], ring)
@@ -677,7 +691,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
         producer, consumer, ranks, capacity, parents_per_slot, slot_count,
         move_count, bucket_count, suffix_count,
         k1_table_example is not None, suffix_words_example is not None, mesh,
-        consumer_block)
+        consumer_block, prepare_edges)
 
 
 def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
@@ -740,7 +754,7 @@ def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
     # Window production reads only the immutable frontier and scorer inputs.
     # Reserve room for both fixed-shape windows and use one controller to
     # submit whole-mesh calls in the same order on every rank.
-    frontier_array = getattr(frontier, 'arena', frontier)
+    frontier_array = getattr(frontier, 'arena', getattr(frontier, 'ends', frontier))
     lookahead = (block.produce_window is not None
                  and getattr(frontier_array, 'is_fully_addressable', False)
                  and pool.ring_count >= 2 * block.width)
@@ -846,7 +860,13 @@ def run_sharded_frontier_depth(calls, pool, state, frontier,
         raise ValueError('suffix table presence must match the compiled sharded calls')
 
     parents_per_ring = calls.parents_per_slot * calls.slot_count
-    ring_epochs = (max(frontier_counts) + parents_per_ring - 1) // parents_per_ring
+    prepare_edges = getattr(calls, 'prepare_edges', None)
+    if prepare_edges is None:
+        ring_epochs = (max(frontier_counts) + parents_per_ring - 1) // parents_per_ring
+    else:
+        frontier, edge_count = prepare_edges(frontier, frontier_counts, generators)
+        edges_per_ring = parents_per_ring * calls.move_count
+        ring_epochs = (edge_count + edges_per_ring - 1) // edges_per_ring
     block = getattr(calls, 'consumer_block', None)
     # Benchmark capture and caller-provided executables replace these fields.
     # Honor the overridden calls through the existing per-ring scheduler.

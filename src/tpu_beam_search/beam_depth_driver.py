@@ -558,8 +558,10 @@ def reconstruct_solved_paths(solved, history, suffix_table=None, *,
     """
     if not isinstance(solved, SolvedExtraction):
         raise TypeError('solved must be SolvedExtraction')
-    if type(move_count) is not int or not 1 <= move_count <= 256:
-        raise ValueError('move_count must fit the stored route byte')
+    if type(move_count) is not int or not 1 <= move_count <= np.iinfo(np.int32).max:
+        raise ValueError('invalid logical move count')
+    if move_count > 256 and (suffix_table is not None or k1_neighborhood is not None):
+        raise ValueError('extended graph edges require immediate goals')
     if suffix_table is not None and suffix_table.move_count != move_count:
         raise ValueError('K2 suffix table move count does not match the search')
 
@@ -611,7 +613,10 @@ def replay_sharded_search_result(result, initial_state, generators, goal_state,
     if not isinstance(result.solved, SolvedExtraction):
         raise TypeError('result.solved must be SolvedExtraction')
     shape = getattr(generators, 'shape', None)
-    if (shape is None or len(shape) != 2 or not 1 <= shape[0] <= 256):
+    # Physical expansion uses a byte of lanes even for a wider graph.
+    # Reconstruction must see the original degree and edge order.
+    limit = np.iinfo(np.int32).max if isinstance(generators, AdjacencyGraph) else 256
+    if (shape is None or len(shape) != 2 or not 1 <= shape[0] <= limit):
         raise ValueError('generators must be [move_count,state_width]')
     if result.status == 'already_at_goal':
         paths = (SolvedPath(None, HistoryPath((), ()), (), ()),)
@@ -814,8 +819,8 @@ def run_sharded_beam_depth(current, calls, pool, round_state,
         return _finish_paged_beam_depth(current, state, jobs, calls, final_depth_call,
                                        generators, beam, release_streams=own_streams)
 
+    from .beam_final_materialization_round import GraphFinal
     if isinstance(generators, GraphTransitions):
-        from .beam_final_materialization_round import GraphFinal
         counts = jax.device_put(np.asarray(current.counts, np.uint32), NamedSharding(calls.mesh, P()))
         generators = GraphFinal(generators, counts)
     if own_streams:
@@ -843,7 +848,10 @@ def run_sharded_beam_depth(current, calls, pool, round_state,
     state = state._replace(
         error=jnp.maximum(state.error, final_error),
         stop=jnp.maximum(state.stop, final_error))
-    published = final_depth_call.publish(current, outputs)
+    if isinstance(generators, GraphFinal) and generators.table.extended_edges:
+        published = final_depth_call.publish(current, outputs, extended_edges=True)
+    else:
+        published = final_depth_call.publish(current, outputs)
     if published is current:
         if _read_control_flag(state.error, 'error'):
             return BeamDepthResult(

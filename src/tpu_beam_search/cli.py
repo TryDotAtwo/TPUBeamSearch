@@ -148,7 +148,7 @@ def _graph(path):
                                targets=data.get("targets"), scores=data.get("scores"))
         graph.encode(data["start"])
         graph.encode(data["goal"])
-        return tuple(range(len(graph))), graph, data["goal"], [("start", data["start"])]
+        return range(len(graph)), graph, data["goal"], [("start", data["start"])]
     moves = data["generators"]
     if not isinstance(moves, dict) or not moves or not all(moves):
         raise ValueError("generators must map nonempty action names to permutations")

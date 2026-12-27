@@ -34,6 +34,9 @@ on:
       - 'src/tpu_beam_search/beam_search_observations.py'
       - 'src/tpu_beam_search/beam_graph_structure.py'
       - 'src/tpu_beam_search/beam_adjacency.py'
+      - 'src/tpu_beam_search/beam_edge_stream.py'
+      - 'src/tpu_beam_search/beam_final_receive.py'
+      - 'src/tpu_beam_search/beam_checked_history_export.py'
       - 'src/tpu_beam_search/beam_candidate_round.py'
       - 'src/tpu_beam_search/beam_stream2_batch.py'
       - 'src/tpu_beam_search/beam_final_materialization_round.py'
@@ -74,6 +77,7 @@ jobs:
           python -m pytest -q -x
           tests/test_beam_permutation_search.py::test_verified_delivery_rebuilds_only_compatible_layouts
           tests/test_beam_adjacency.py
+          tests/test_beam_permutation_search.py::test_structural_parent_breakpoints_preserve_exhaustive_choice
       - run: >-
           python -m pytest -q -rs
           tests/test_beam_s4_s5_service.py::test_s4_ordinal_domain_preserves_full_winners_and_detects_hidden_collision

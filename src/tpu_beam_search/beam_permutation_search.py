@@ -237,7 +237,7 @@ class PermutationSearchSession:
         This explicitly reads the accepted frontier. It verifies consistency
         and surplus placement, not optimality of the selected score keys.
         """
-        from .beam_history import replay_history_slice
+        from .beam_history import decode_extended_edge, replay_history_slice
 
         root = (self._generators.encode(start) if isinstance(self._generators, AdjacencyGraph)
                 else _byte_state(start, 'start'))
@@ -263,6 +263,8 @@ class PermutationSearchSession:
             def visit(rank, parents, routes):
                 nonlocal moved
                 sources = routes >> 16
+                if isinstance(self._generators, AdjacencyGraph) and self._generators.structure.extended_edges:
+                    parents, _ = decode_extended_edge(parents, routes, move_count=len(self._generators))
                 if (np.any(sources >= ranks) or np.any(((routes >> 8) & 255) >= ranks)
                         or np.any((routes & 255) >= len(self._generators))
                         or np.any(parents >= previous[sources])):
@@ -355,7 +357,7 @@ class PermutationSearchSession:
             extra_depths, max_solutions = self._collect_limits
             collection = _BoundedSolutionCollection(
                 extra_depths=extra_depths, max_solutions=max_solutions, rank_count=self.geometry.rank_count,
-                move_count=self._generators.shape[0], replay=replay)
+                move_count=self._session.calls.frontier_calls.move_count, replay=replay)
         clock = self._first_request.take() if self._first_request is not None else None
         extra = {} if on_depth is None else {'on_depth': on_depth}
         if _packed_ram is None and history_directory is None:
@@ -540,7 +542,9 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                 or not np.all(np.sort(generators, axis=1) == np.arange(state_len))):
             raise ValueError('generators must be nonempty integer permutations of the logical positions')
         generators = generators.astype(np.int32)
-    move_count = generators.shape[0]
+    # A high-degree row spans consecutive 256-wide groups. The table
+    # retains its original degree for validation and path reconstruction.
+    move_count = weights.move_count if explicit else generators.shape[0]
     if reuse_frontier is not None and type(reuse_frontier) is not bool:
         raise ValueError('reuse_frontier must be True, False or None')
     if packed_frontier_moves is not None and type(packed_frontier_moves) is not bool:
