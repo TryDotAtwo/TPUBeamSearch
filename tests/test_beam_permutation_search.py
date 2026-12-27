@@ -198,6 +198,22 @@ def test_search_automatically_prices_only_matching_ready_requests(monkeypatch):
     cheaper, _ = prepare(final_chunk_width=16 * base).search(root)
     assert prepare().geometry.final_chunk_width == built[-1] == 16 * base
     assert prepare(final_chunk_width=base).geometry.final_chunk_width == base
+    # A previous repeat of the same option used more HBM. A tighter
+    # allowance cannot keep just the fast repeat. Use the actual model
+    # estimates as the boundary so the trial itself fits exactly.
+    trial = observations._live[cheaper.published.history]
+    budget = max(control.geometry.estimated_device_peak_bytes_per_rank,
+                 trial.geometry.estimated_device_peak_bytes_per_rank)
+    observations._live[cheaper.published.history] = replace(trial, peaks=(budget,))
+    constrained = replace(control.geometry, device_memory_budget_bytes=budget)
+    def pick():
+        return observations.choose_observed(constrained, control.geometry_timing_target,
+                                             2, None, (None,) * 5).final_chunk_width
+    assert pick() == 16 * base
+    repeat, _ = prepare(final_chunk_width=16 * base).search(root)
+    observations._live[repeat.published.history] = replace(trial, peaks=(budget + 1,))
+    assert pick() == base
+    del repeat
     # Only callers own the actual data. No retained history means no live pair.
     del cheaper
     assert prepare().geometry.final_chunk_width == base
@@ -237,6 +253,15 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     width, report = pick()
     assert width == base // 2
     assert report["estimates"]["no_hits"]["samples"] == 2
+    # Same program, horizon and monitoring. Short measurements must
+    # not inherit savings earned by finishing all three layers.
+    from tpu_beam_search.beam_delivery_evidence import delivery_target
+    normal = delivery_target("host", timed=True, tasks=1)
+    sample = delivery_target("host", timed=True, tasks=1, measure_full_layer=True)
+    assert add(base, [2, 1], 10., target=normal)
+    assert add(base // 2, [2, 1], 4., target=normal)
+    assert pick(target=normal)[0] == base // 2
+    assert pick(target=sample)[0] == base
     assert report["estimates"]["no_hits"]["expected_gain_seconds"] == 2.
     assert pick(target="other")[0] == base
     assert pick(replace(plan, device_memory_budget_bytes=122))[0] == base
@@ -1642,6 +1667,29 @@ def test_common_action_is_removed_only_from_static_s2_tables():
             assert hit[0, i * 8 + move] == (move == i)
     assert not hashes[:, 64:].any() and not hit[:, 64:].any()
 
+    # The first orbit forbids masks 0..63 and the second 64..127.
+    # Aligned copies must still use their own original Zobrist columns.
+    ids = np.arange(16, dtype=np.int32)
+    cycles = np.stack([np.roll(ids, step) for step in (1, -1, 3)])
+    moves = np.column_stack((cycles, cycles + 16))
+    target = np.r_[0:8, 128:192:8, 8:16, 255:192:-8].astype(np.uint8)
+    search = prepare_permutation_search(
+        moves, target, mesh=mesh, beam_width=128, max_steps=2,
+        parents_per_slot=128, shard_count=1, interpret=True, zobrist_seed=13)
+    graph, plan = search.structure, search._session.zobrist
+    assert search.sparse_s2 and graph.fold_aligned and plan.base_keys.shape[1] == 1
+    assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
+    starts = target[np.argsort(moves, axis=1)]
+    parents = np.pad(starts, ((0, 1), (0, 16)))
+    hashes, hit, live = map(np.asarray, pallas_sparse_hash_goal(
+        jnp.asarray(parents), plan, jnp.uint32([3]), interpret=True))
+    table = np.random.default_rng(13).integers(2**32, size=(4, 48, 256), dtype=np.uint32)
+    children = starts[:, moves].reshape(-1, 32)
+    expected = np.bitwise_xor.reduce(table[:, np.arange(32), children], axis=-1)
+    np.testing.assert_array_equal(np.flatnonzero(live), np.arange(len(children)))
+    np.testing.assert_array_equal(hashes[:, :len(children)], expected)
+    np.testing.assert_array_equal(hit[0, :len(children)], (children == target).all(axis=1))
+
     # Two coupled copies, three different support widths. The common
     # cycle itself is absent. Each position votes for it twice out of
     # three. Best named basis costs 8+24+32, the assignment 8+16+24.
@@ -1704,6 +1752,29 @@ def test_common_depth_images_size_work_and_history_without_changing_beam():
     moves = np.array([[2, 3, 0, 1], [2, 3, 1, 0]])
     graph = analyse_permutations(moves, goal[:4], state_width=16)
     assert graph.max_layer_states == len({tuple(a[b]) for a in moves for b in moves}) == 4
+    from tpu_beam_search.beam_graph_structure import layer_bounds
+    assert not graph.commuting
+    assert layer_bounds(4, 2, 2, graph).last == 4
+
+    # A single word advances nine cycles. All d+1 exponents d..2d
+    # differ below their joint period. A repeated action still has its
+    # own labelled slot and no effect on the count of distinct images.
+    lengths = (2, 3, 5, 7, 11, 13, 17, 19, 23)
+    labels = np.arange(sum(lengths), dtype=np.uint8)
+    shift = np.concatenate([np.roll(part, 1) for part in
+                            np.split(labels, np.cumsum(lengths)[:-1])])
+    graph = analyse_permutations(np.stack([shift, shift[shift], shift]), labels, state_width=112)
+    assert graph.commuting and graph.action_images == 2
+    assert graph.max_layer_states > beam
+    limited = plan_permutation_search_geometry(rank_count=1, beam_width=beam,
+        move_count=3, state_width=112, structure=graph, forward_depth=111)
+    assert limited.beam_width == beam
+    assert limited.work.live_parents_upper_bound == 111
+    assert _full_layer_limit(beam, 3, 111, graph) == 0
+    assert _choose(limited, actions=3, depth=111, explicit=False, ram=None,
+                   disk=None, structure=graph).max_rows == sum(range(2, 113))
+    # A long horizon must count the capped tail without enumeration.
+    assert layer_bounds(4, 3, 10**12, graph).history_rows == 2 + 3 + 4 * (10**12 - 2)
 
 
 def test_orbits_bound_growth_without_dropping_labelled_actions():

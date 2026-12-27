@@ -70,9 +70,19 @@ def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, ti
                  generators.tolist(), goal.tolist(), scorer, checkpoint, timed, storage])
 
 
-def delivery_target(program, *, timed, tasks, release_seed=None):
-    """Planning-only observations can share a device scope without pooling timings."""
-    return _key([program, timed, "ram", tasks, release_seed]) if program else None
+def delivery_target(program, *, timed, tasks, release_seed=None, measure_full_layer=False):
+    """Separate stopping rules even when their maximum depth and timers match.
+
+    A sample stops on the first *ready* full transition. A compile/load can
+    postpone it, so neither the long-run horizon nor a fixed transition count
+    prices that request. Hardware capacity still uses the common program key.
+    """
+    if not program:
+        return None
+    scope = [program, timed, "ram", tasks, release_seed]
+    if measure_full_layer:
+        scope.append("first_ready_transition")
+    return _key(scope)
 
 
 def capacity_failure_kind(exc):

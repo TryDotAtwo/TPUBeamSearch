@@ -250,6 +250,7 @@ def _run(args, events):
     if args.trace_depth is None and args.history_dir is None:
         seeded = result.get("cache_seed", {}).get("status") in ("present", "installed")
         target = delivery_target(program, timed=args.timings, tasks=len(tasks),
+                                 measure_full_layer=args.measure_full_layer,
                                  release_seed=args.cache_seed[1] if seeded else None)
     evidence = DeliveryEvidence(
         root, None if args.tune_paged_gather else target,
@@ -285,7 +286,8 @@ def _run(args, events):
                   peer_wave=(plan.s3_peer_batch_size or packed_peer_wave(mesh)) if mesh.size > 1 else 0,
                   graph=dict(orbit_sizes=list(map(len, structure.orbits)),
                              support=list(structure.supports), actions=len(names),
-                             distinct_action_bound=structure.effective_actions,
+                             distinct_action_bound=structure.action_images,
+                             commuting_on_quotient=structure.commuting,
                              s2_corrections=structure.effective_actions if session.sparse_s2 else None,
                              fixed_orbit_positions=len(structure.fixed_positions),
                              coupled_positions=sum(len(g) - 1 for g in structure.equal_positions),

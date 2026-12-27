@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import shutil
 
+from .beam_graph_structure import layer_bounds
 from .beam_history import (compact_final_history_allowed, compact_paged_history_enabled,
                            packed_disk_history_allowed)
 
@@ -44,18 +45,6 @@ def _linux_free_bytes():
     return min(candidates, default=None)
 
 
-def _rows(beam, actions, depth):
-    """Upper bound before dedup or early exit, in logarithmic time in K."""
-    if actions == 1:
-        return depth
-    rows, total = 1, 0
-    while depth and rows < beam:
-        rows = min(beam, rows * actions)
-        total += rows
-        depth -= 1
-    return total + rows * depth
-
-
 @dataclass(frozen=True)
 class HistoryBudget:
     mode: str
@@ -76,8 +65,7 @@ def _choose(plan, *, actions, depth, explicit, ram, disk, structure=None):
               else compact_final_history_allowed)(ranks, actions, cap)
     # Only the accepted histories are unique-state bounded. Raw candidates,
     # solved hits and the padded transfer retain their full labelled ABI.
-    unique = min(plan.beam_width, structure.max_layer_states) if structure else plan.beam_width
-    rows = _rows(unique, structure.effective_actions if structure else actions, depth)
+    rows = layer_bounds(plan.beam_width, actions, depth, structure).history_rows
     # Canonical wide links have a uint64 parent and uint32 route. A checked
     # uint32 + byte layer can be retained either in RAM or on disk.
     per_link = 4 if packed else 12

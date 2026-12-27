@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import isfinite
 from .beam_decision import matched_horizons
+from .beam_graph_structure import layer_bounds
 from .beam_score_layout import SplitQLayout
 from .beam_hash import modulo_lane_work
 
@@ -395,19 +396,10 @@ def _input_envelope(beam, moves, depth, structure=None):
     Step D consumes depth D-1. The final output cannot increase work for
     this step. Saturate at the bound even for a very long horizon.
     """
-    cap = beam
-    if structure is not None:
-        cap = min(cap, structure.max_layer_states)
-        moves = structure.effective_actions
     if depth == 0:
         return 0, 0
-    count, level = 1, 0
-    if moves > 1:
-        while count < cap and (depth is None or level + 1 < depth):
-            count = min(cap, count * moves)
-            level += 1
-    full = None if depth is None else (depth - level if count == beam else 0)
-    return count, full
+    inputs = layer_bounds(beam, moves, None if depth is None else depth - 1, structure)
+    return inputs.last, inputs.full_layers
 
 
 def _full_layer_limit(beam, moves, depth, structure=None):

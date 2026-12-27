@@ -32,6 +32,7 @@ class SparseHashPlan(NamedTuple):
     restore_order: jax.Array | np.ndarray | None
     compare_positions: jax.Array | np.ndarray | None = None
     columns: _HashColumns | None = None
+    position_xor: jax.Array | np.ndarray | None = None
 
     @property
     def move_count(self):
@@ -56,21 +57,36 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), 
     positions = np.arange(width, dtype=np.int32)
     if np.any(np.sort(moves, axis=1) != positions):
         raise ValueError('sparse S2 requires full storage permutations')
-    columns = None
+    columns = position_xor = None
     if _checked_graph is not None and _checked_graph.s2_high_xor is not None:
         # Index the ORIGINAL random table by logical position and label.
         # Re-key before any change of basis or equal-position XOR reduction.
-        columns = _HashColumns(_checked_graph.s2_high_xor)
+        masks = _checked_graph.s2_high_xor
+        orbits = _checked_graph.orbits
+        if isinstance(masks, tuple):
+            # Precode this kernel's private input and target. The byte mask
+            # clears the high bit and permutes the low bits in one XOR.
+            position_xor = np.zeros(width, np.uint8)
+            columns = _HashColumns(0)
+        else:
+            columns = _HashColumns(masks)
+            masks = (masks,) * len(orbits)
         raw = zobrist.reshape(4, width, classes)
         one_bank = np.zeros((4, width, _CLASS_LANES), dtype=np.uint32)
-        for orbit in _checked_graph.orbits:
+        for orbit, mask in zip(orbits, masks, strict=True):
             pos = np.asarray(orbit, dtype=np.int32)
             alphabet = np.unique(goal[pos]).astype(np.int32)
             code = np.where(alphabet < _CLASS_LANES, alphabet,
-                            (alphabet - _CLASS_LANES) ^ columns.high_xor)
+                            (alphabet - _CLASS_LANES) ^ mask)
+            if position_xor is not None:
+                position_xor[pos] = _CLASS_LANES | mask
             if np.unique(code).size != len(code) or alphabet[-1] >= classes:
                 raise ValueError("sparse S2 projection disagrees with the checked orbit")
             one_bank[:, pos[:, None], code] = raw[:, pos[:, None], alphabet]
+        if position_xor is not None:
+            # Aligned corrections below now see the injective codes of
+            # their own source and target orbits, even with different masks.
+            goal = np.where(goal < _CLASS_LANES, goal, goal ^ position_xor)
         # Identity padding has zero keys in the public permutation ABI.
         zobrist, classes = one_bank, _CLASS_LANES
     basis = _checked_graph.reference_permutation if _checked_graph is not None else ()
@@ -148,7 +164,8 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), 
             goal_changes[slot, live] = (goal[source].astype(np.uint32)
                                         | (goal[dest].astype(np.uint32) << 8))
         buckets.append(_MoveBucket(deltas, sources, goal_changes))
-    return SparseHashPlan(np.ascontiguousarray(base), goal, tuple(buckets), restore_order, compare, columns)
+    return SparseHashPlan(np.ascontiguousarray(base), goal, tuple(buckets), restore_order,
+                          compare, columns, position_xor)
 
 
 def _hash_columns(values, mapping):
@@ -182,6 +199,10 @@ def pallas_sparse_hash_goal(parents, plan: SparseHashPlan, count, *, interpret=F
     physical_batch = pad_to_multiple(batch, parent_tile)
     groups = physical_batch // parent_tile
     capacity = pad_to_multiple(batch * moves, parent_tile)
+    if plan.position_xor is not None:
+        # Share the local codes between the parent and all move gathers.
+        # Scoring, the frontier and replay keep the original parent bytes.
+        parents = jnp.where(parents < _CLASS_LANES, parents, parents ^ plan.position_xor)
     padded = jnp.pad(parents, ((0, physical_batch - batch), (0, storage_width - width)))
     tiles = padded.reshape(groups, parent_tile, storage_width).transpose(0, 2, 1)
     goal = plan.goal

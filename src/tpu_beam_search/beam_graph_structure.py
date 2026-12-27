@@ -1,7 +1,7 @@
 """Permutation invariants for admission and exact S2 work accounting."""
 from collections import Counter
 from dataclasses import dataclass
-from math import factorial, gcd
+from math import comb, factorial, gcd
 
 import numpy as np
 
@@ -248,21 +248,27 @@ def _orbit_column_map(orbits, goal):
     Each half is injective. A cross-half pair can collide only at m = lo
     XOR (hi - 128). Exclude these differences *within each position orbit*.
     The checked root and permutations preserve those alphabets at all depths.
+    A common mask is cheapest. Otherwise use a mask per orbit, since no
+    move, including a lifted S2 basis, transfers labels between orbits.
     """
     if int(goal.max()) < _CLASS_LANES:
         return None  # already one bank, keep the ordinary input contract
-    forbidden = np.zeros(_CLASS_LANES, dtype=bool)
+    common = np.ones(_CLASS_LANES, dtype=bool)
+    local = []
     for orbit in orbits:
         alphabet = np.unique(goal[list(orbit)])
         if alphabet.size > _CLASS_LANES:
             return None
         low = alphabet[alphabet < _CLASS_LANES]
         high = alphabet[alphabet >= _CLASS_LANES] - _CLASS_LANES
-        forbidden[np.bitwise_xor.outer(low, high)] = True
-    allowed = np.flatnonzero(~forbidden)
-    # Zero eliminates the XOR and select. Other admissible masks use the
-    # same instructions, so take the first in the natural byte order.
-    return int(allowed[0]) if allowed.size else None
+        allowed = np.ones(_CLASS_LANES, dtype=bool)
+        allowed[np.bitwise_xor.outer(low, high)] = False
+        if not allowed.any():
+            return None
+        common &= allowed
+        local.append(int(allowed.argmax()))
+    # Prefer zero when legal, then the first admissible mask in byte order.
+    return int(common.argmax()) if common.any() else tuple(local)
 
 
 def _layer_images(moves, ways):
@@ -275,7 +281,7 @@ def _layer_images(moves, ways):
     other point v=h(u), w(v)=h(w(u)). No group elements are enumerated.
     """
     if ways == 1:
-        return ways
+        return ways, True
     n = moves.shape[1]
     distance = [-1] * n
     distance[0] = 0
@@ -291,14 +297,63 @@ def _layer_images(moves, ways):
                 period = gcd(period, step - distance[v])
     size = n // period
     bound = min(ways, factorial(size) ** period)
-    if bound > size:
-        for i, move in enumerate(moves):
-            others = moves[:i]
-            if not np.array_equal(others[:, move], move[others]):
-                break
+    # A single noncommuting factor prevents counting a word by its
+    # multiplicities across the graph, even if its own bound is small.
+    for i, move in enumerate(moves):
+        others = moves[:i]
+        if not np.array_equal(others[:, move], move[others]):
+            return bound, False
+    return min(size, bound), True
+
+
+@dataclass(frozen=True)
+class LayerBounds:
+    last: int
+    full_layers: int | None
+    history_rows: int | None
+
+
+def layer_bounds(beam, moves, depth, structure=None):
+    """Bound a single-root search through depth d, including depth zero.
+
+    Full layers count a possibly full root. Stored links exclude the root.
+    A commuting action of m distinct maps gives at most C(d+m-1,m-1)
+    images: each multiplicity vector fixes the word on *all* factors.
+    Otherwise count ordered words. These are bounds, never a visited set.
+    """
+    cap = beam
+    commuting = False
+    if structure is not None:
+        cap = min(cap, structure.max_layer_states)
+        moves = structure.action_images or structure.effective_actions
+        commuting = structure.commuting
+    if moves == 1:
+        cap = 1
+    if depth is None:
+        return LayerBounds(cap, None, None)
+    if cap == 1:
+        return LayerBounds(1, depth + 1 if beam == 1 else 0, depth)
+
+    def words(d):
+        return comb(d + moves - 1, moves - 1) if commuting else moves ** d
+
+    # For m >= 2 the two growth bounds reach cap no later than
+    # cap - 1 or ceil(log2(cap)) respectively. Never walk the horizon.
+    lo, hi = 0, (cap - 1 if commuting else (cap - 1).bit_length())
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if words(mid) < cap:
+            lo = mid + 1
         else:
-            return size
-    return bound
+            hi = mid
+    prefix = min(depth + 1, lo)
+    saturated = depth + 1 - prefix
+    # Sum unsaturated layers with the hockey-stick identity or a
+    # geometric series. Remove the root exactly once.
+    total = (comb(prefix + moves - 1, moves) if commuting
+             else (moves ** prefix - 1) // (moves - 1))
+    return LayerBounds(cap if saturated else words(depth),
+                       saturated if cap == beam else 0, total + saturated * cap - 1)
 
 
 @dataclass(frozen=True)
@@ -314,11 +369,13 @@ class GraphStructure:
     equal_positions: tuple[tuple[int, ...], ...] = ()
     fold_equal: bool = False
     reference_move: int | None = None
-    s2_high_xor: int | None = None
+    s2_high_xor: int | tuple[int, ...] | None = None
     reference_permutation: tuple[int, ...] = ()
     layer_upper_bound: int | None = None
     aligned_orbits: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
     fold_aligned: bool = False
+    commuting: bool = False
+    action_images: int | None = None
 
     @property
     def correction_classes(self):
@@ -369,6 +426,7 @@ def analyse_permutations(generators, goal, *, state_width):
     n = len(goal)
     orbits, fixed = tuple(_orbits(generators)), []
     upper = layer = 1
+    commuting, factors = True, []
     equal = _position_classes(generators, goal)
     reps = _representatives(n, equal)
     counted, primary, aligned = set(), {}, []
@@ -400,12 +458,18 @@ def analyse_permutations(generators, goal, *, state_width):
                 else:
                     representatives.append((projected, induced, palette))
                     upper *= ways
-                    layer *= _layer_images(induced, ways)
+                    common, abelian = _layer_images(induced, ways)
+                    layer *= common
+                    commuting &= abelian
+                    factors.append(induced)
         if len(counts) == 1 and len(orbit) > 1:
             # A singleton already maps to itself in all permutations.
             fixed.extend(orbit)
     # Products of orbit multinomials are upper bounds. A generator may
     # couple different orbits, so this does not decide reachability.
+    # Count distinct induced maps independently of the S2 layout. Its
+    # correction count can include redundant maps when folding is costly.
+    images = len(np.unique(np.concatenate(factors, axis=1), axis=0)) if factors else 1
     supports = tuple(map(int, np.count_nonzero(generators != np.arange(n), axis=1)))
     effective, deltas, reorder, reference, permutation = _reference_layout(generators, fixed, orbits)
     fold_equal = False
@@ -431,8 +495,10 @@ def analyse_permutations(generators, goal, *, state_width):
     size = (state_width + deltas) * classes * 4 * 4 + deltas * 8 + state_width
     if reorder:
         size += len(generators) * np.dtype(np.int32).itemsize
+    if isinstance(high_xor, tuple):
+        size += state_width  # Per-position uint8 XOR for sparse S2 only.
     if fold_equal or fold_aligned:
         size += state_width  # One byte of comparison mask per physical position.
     return GraphStructure(tuple(orbits), supports, effective, upper, deltas, size,
                           reorder, tuple(fixed), equal, fold_equal, reference, high_xor, permutation, layer,
-                          tuple(aligned), fold_aligned)
+                          tuple(aligned), fold_aligned, commuting=commuting, action_images=images)

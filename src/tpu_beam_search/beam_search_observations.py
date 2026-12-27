@@ -97,9 +97,6 @@ def choose_observed(plan, target, max_steps, limits, pins):
             continue
         if axes[:3] != baseline[:3]:
             continue
-        if budget is not None and (len(obs.peaks) != plan.rank_count or not all(obs.peaks) or max(obs.peaks) > budget
-                                   or obs.geometry.estimated_device_peak_bytes_per_rank > budget):
-            continue
         options.setdefault(axes, []).append((history, obs))
 
     def cases(samples):
@@ -113,6 +110,15 @@ def choose_observed(plan, target, max_steps, limits, pins):
     controls = cases(references)
     best, gain = plan, 0.0
     for samples in options.values():
+        # A peak belongs to an execution of this whole option. Dropping
+        # only that execution could hide a mismatched outcome and bias
+        # the posterior toward the cheapest surviving repeat.
+        if budget is not None and any(
+                len(obs.peaks) != plan.rank_count or
+                any(not 0 < peak <= budget for peak in obs.peaks) or
+                obs.geometry.estimated_device_peak_bytes_per_rank > budget
+                for _, obs in samples):
+            continue
         trials = cases(samples)
         if trials.keys() != controls.keys():
             continue
