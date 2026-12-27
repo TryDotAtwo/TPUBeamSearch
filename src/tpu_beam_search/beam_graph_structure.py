@@ -248,21 +248,27 @@ def _orbit_column_map(orbits, goal):
     Each half is injective. A cross-half pair can collide only at m = lo
     XOR (hi - 128). Exclude these differences *within each position orbit*.
     The checked root and permutations preserve those alphabets at all depths.
+    A common mask is cheapest. Otherwise use a mask per orbit, since no
+    move, including a lifted S2 basis, transfers labels between orbits.
     """
     if int(goal.max()) < _CLASS_LANES:
         return None  # already one bank, keep the ordinary input contract
-    forbidden = np.zeros(_CLASS_LANES, dtype=bool)
+    common = np.ones(_CLASS_LANES, dtype=bool)
+    local = []
     for orbit in orbits:
         alphabet = np.unique(goal[list(orbit)])
         if alphabet.size > _CLASS_LANES:
             return None
         low = alphabet[alphabet < _CLASS_LANES]
         high = alphabet[alphabet >= _CLASS_LANES] - _CLASS_LANES
-        forbidden[np.bitwise_xor.outer(low, high)] = True
-    allowed = np.flatnonzero(~forbidden)
-    # Zero eliminates the XOR and select. Other admissible masks use the
-    # same instructions, so take the first in the natural byte order.
-    return int(allowed[0]) if allowed.size else None
+        allowed = np.ones(_CLASS_LANES, dtype=bool)
+        allowed[np.bitwise_xor.outer(low, high)] = False
+        if not allowed.any():
+            return None
+        common &= allowed
+        local.append(int(allowed.argmax()))
+    # Prefer zero when legal, then the first admissible mask in byte order.
+    return int(common.argmax()) if common.any() else tuple(local)
 
 
 def _layer_images(moves, ways):
@@ -314,7 +320,7 @@ class GraphStructure:
     equal_positions: tuple[tuple[int, ...], ...] = ()
     fold_equal: bool = False
     reference_move: int | None = None
-    s2_high_xor: int | None = None
+    s2_high_xor: int | tuple[int, ...] | None = None
     reference_permutation: tuple[int, ...] = ()
     layer_upper_bound: int | None = None
     aligned_orbits: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
@@ -431,6 +437,8 @@ def analyse_permutations(generators, goal, *, state_width):
     size = (state_width + deltas) * classes * 4 * 4 + deltas * 8 + state_width
     if reorder:
         size += len(generators) * np.dtype(np.int32).itemsize
+    if isinstance(high_xor, tuple):
+        size += state_width  # Per-position uint8 XOR for sparse S2 only.
     if fold_equal or fold_aligned:
         size += state_width  # One byte of comparison mask per physical position.
     return GraphStructure(tuple(orbits), supports, effective, upper, deltas, size,

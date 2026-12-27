@@ -1642,6 +1642,29 @@ def test_common_action_is_removed_only_from_static_s2_tables():
             assert hit[0, i * 8 + move] == (move == i)
     assert not hashes[:, 64:].any() and not hit[:, 64:].any()
 
+    # The first orbit forbids masks 0..63 and the second 64..127.
+    # Aligned copies must still use their own original Zobrist columns.
+    ids = np.arange(16, dtype=np.int32)
+    cycles = np.stack([np.roll(ids, step) for step in (1, -1, 3)])
+    moves = np.column_stack((cycles, cycles + 16))
+    target = np.r_[0:8, 128:192:8, 8:16, 255:192:-8].astype(np.uint8)
+    search = prepare_permutation_search(
+        moves, target, mesh=mesh, beam_width=128, max_steps=2,
+        parents_per_slot=128, shard_count=1, interpret=True, zobrist_seed=13)
+    graph, plan = search.structure, search._session.zobrist
+    assert search.sparse_s2 and graph.fold_aligned and plan.base_keys.shape[1] == 1
+    assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
+    starts = target[np.argsort(moves, axis=1)]
+    parents = np.pad(starts, ((0, 1), (0, 16)))
+    hashes, hit, live = map(np.asarray, pallas_sparse_hash_goal(
+        jnp.asarray(parents), plan, jnp.uint32([3]), interpret=True))
+    table = np.random.default_rng(13).integers(2**32, size=(4, 48, 256), dtype=np.uint32)
+    children = starts[:, moves].reshape(-1, 32)
+    expected = np.bitwise_xor.reduce(table[:, np.arange(32), children], axis=-1)
+    np.testing.assert_array_equal(np.flatnonzero(live), np.arange(len(children)))
+    np.testing.assert_array_equal(hashes[:, :len(children)], expected)
+    np.testing.assert_array_equal(hit[0, :len(children)], (children == target).all(axis=1))
+
     # Two coupled copies, three different support widths. The common
     # cycle itself is absent. Each position votes for it twice out of
     # three. Best named basis costs 8+24+32, the assignment 8+16+24.
