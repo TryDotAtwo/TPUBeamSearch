@@ -303,7 +303,9 @@ def _run(args, events):
                              s2_corrections=structure.effective_actions if session.sparse_s2 else None,
                              fixed_orbit_positions=len(structure.fixed_positions),
                              coupled_positions=sum(len(g) - 1 for g in structure.equal_positions),
-                             s2_folded=bool(session.sparse_s2 and structure.fold_equal),
+                             aligned_orbit_copies=len(structure.aligned_orbits),
+                             s2_shared_orbits=bool(session.sparse_s2 and structure.fold_aligned),
+                             s2_folded=bool(session.sparse_s2 and structure.correction_classes),
                              s2_reference_move=structure.reference_move if session.sparse_s2 else None,
                              s2_high_xor=structure.s2_high_xor if session.sparse_s2 else None,
                              s2_basis=(None if not session.sparse_s2 else

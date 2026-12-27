@@ -109,8 +109,28 @@ def prepare_sparse_hash_inputs(generators, goal, zobrist, *, _checked_fixed=(), 
     compare = None
     if _checked_equal:
         corrections = base.copy()
+        if _checked_graph is not None and _checked_graph.fold_aligned:
+            # For each legal primary label x, consume the original
+            # Zobrist contribution at label rho(x) in every aligned copy.
+            # Apply this to correction keys only. The parent kernel still
+            # reads its original bytes and its own table at every position.
+            def codes(labels):
+                values = labels.astype(np.int32)
+                if columns is not None:
+                    values = np.where(values < _CLASS_LANES, values,
+                                      (values - _CLASS_LANES) ^ columns.high_xor)
+                return divmod(values, _CLASS_LANES)
+
+            copies = {g[0]: g for g in _checked_graph.equal_positions}
+            for source, target in _checked_graph.aligned_orbits:
+                alphabet, first = np.unique(goal[list(source)], return_index=True)
+                src_bank, src_lane = codes(alphabet)
+                dst_bank, dst_lane = codes(goal[list(target)][first])
+                for j in target:
+                    for pos in copies.get(j, (j,)):
+                        corrections[pos, src_bank, :, src_lane] = base[pos, dst_bank, :, dst_lane]
         for group in _checked_equal:
-            corrections[group[0]] = np.bitwise_xor.reduce(base[list(group)], axis=0)
+            corrections[group[0]] = np.bitwise_xor.reduce(corrections[list(group)], axis=0)
         compare = (_representatives(width, _checked_equal) == positions).astype(np.uint8)
 
     buckets = []

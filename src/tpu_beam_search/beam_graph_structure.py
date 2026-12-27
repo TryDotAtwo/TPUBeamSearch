@@ -111,6 +111,58 @@ def _orbits(rows):
         yield tuple(sorted(orbit))
 
 
+def _align_actions(left, right, source, target):
+    """Find a bijection commuting with every named move and with label equality.
+
+    These are transitive actions on the equal-position quotient. Once a
+    single position's image is fixed, the images along a spanning tree
+    are forced. Propagate all possible root images together. Check every
+    edge, including non-tree edges, before identifying any states.
+    """
+    size = len(source)
+    ids = np.arange(size)
+    roots = np.flatnonzero(np.all((left[:, :1] == 0) == (right == ids), axis=0))
+    if not len(roots):
+        return None
+    images = np.empty((size, len(roots)), np.int32)
+    images[0] = roots
+    seen = np.zeros(size, bool)
+    seen[0] = True
+    visit = [0]
+    for i in visit:
+        if len(visit) == size:
+            break
+        for move, dest in enumerate(left[:, i]):
+            if not seen[dest]:
+                seen[dest] = True
+                visit.append(dest)
+                images[dest] = right[move, images[i]]
+    if len(visit) != size:
+        raise ValueError("expected a transitive position action")
+    _, first, inverse = np.unique(source, return_index=True, return_inverse=True)
+    for image in images.T:
+        if not np.array_equal(image[left], right[:, image]):
+            continue
+        # Surjectivity follows from transitivity. Label bijectivity is
+        # separate and matters whenever a goal label occurs more than once.
+        values = target[image]
+        codes = values[first]
+        if len(np.unique(codes)) == len(codes) and np.array_equal(codes[inverse], values):
+            return image
+    return None
+
+
+def _joint_groups(equal, aligned):
+    """Place each primary position first, retaining all exact copies."""
+    if not aligned:
+        return equal
+    members = {group[0]: group for group in equal}
+    for source, target in aligned:
+        for i, j in zip(source, target, strict=True):
+            members[i] = members.get(i, (i,)) + members.pop(j, (j,))
+    return tuple(members.values())
+
+
 def _assignment_basis(rows):
     """Minimize the sum of unpadded supports over all reference permutations.
 
@@ -265,6 +317,14 @@ class GraphStructure:
     s2_high_xor: int | None = None
     reference_permutation: tuple[int, ...] = ()
     layer_upper_bound: int | None = None
+    aligned_orbits: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
+    fold_aligned: bool = False
+
+    @property
+    def correction_classes(self):
+        if self.fold_aligned:
+            return _joint_groups(self.equal_positions, self.aligned_orbits)
+        return self.equal_positions if self.fold_equal else ()
 
     @property
     def max_layer_states(self):
@@ -279,6 +339,10 @@ class GraphStructure:
         for group in self.equal_positions:
             if not np.all(start[list(group)] == start[group[0]]):
                 raise ValueError(f'start cannot reach the goal: positions must agree in {group}')
+        for source, target in self.aligned_orbits:
+            labels = dict(zip(goal[list(source)], goal[list(target)], strict=True))
+            if any(labels[start[i]] != start[j] for i, j in zip(source, target, strict=True)):
+                raise ValueError("start cannot reach the goal: aligned orbits violate their label map")
 
     def s2_positions(self, state_width, parents, window, *, window_scorer=True, rings=None):
         """Return dense and sparse position counts for the real producer calls.
@@ -304,7 +368,7 @@ def analyse_permutations(generators, goal, *, state_width):
     upper = layer = 1
     equal = _position_classes(generators, goal)
     reps = _representatives(n, equal)
-    counted = set()
+    counted, primary, aligned = set(), {}, []
     for positions in orbits:
         orbit = list(positions)
         # Each image is a whole orbit of the quotient action. Coincident
@@ -316,12 +380,24 @@ def analyse_permutations(generators, goal, *, state_width):
             ways = factorial(len(projected))
             for count in counts.values():
                 ways //= factorial(count)
-            upper *= ways
             if ways > 1:
-                # Relabel the quotient orbit densely. The induced named
-                # permutations stay transitive even across coupled copies.
+                # One word acts on all orbits. A conjugacy preserving
+                # every move and a fixed relabelling make a second copy
+                # a function of the first, also for inverse words.
                 induced = np.searchsorted(projected, reps[generators[:, list(projected)]])
-                layer *= _layer_images(induced, ways)
+                palette = goal[list(projected)]
+                family = (tuple(sorted(counts.values())), tuple(
+                    np.count_nonzero(induced == np.arange(len(projected)), axis=1)))
+                representatives = primary.setdefault(family, [])
+                for earlier, action, colours in representatives:
+                    image = _align_actions(action, induced, colours, palette)
+                    if image is not None:
+                        aligned.append((earlier, tuple(projected[i] for i in image)))
+                        break
+                else:
+                    representatives.append((projected, induced, palette))
+                    upper *= ways
+                    layer *= _layer_images(induced, ways)
         if len(counts) == 1 and len(orbit) > 1:
             # A singleton already maps to itself in all permutations.
             fixed.extend(orbit)
@@ -337,6 +413,13 @@ def analyse_permutations(generators, goal, *, state_width):
         if work < deltas:
             effective, deltas, reorder, reference, permutation = projected, work, order, base, perm
             fold_equal = True
+    fold_aligned = False
+    if aligned:
+        groups = _joint_groups(equal, aligned)
+        projected, work, order, base, perm = _reference_layout(generators, fixed, orbits, groups)
+        if work < deltas:
+            effective, deltas, reorder, reference, permutation = projected, work, order, base, perm
+            fold_equal, fold_aligned = bool(equal), True
     high_xor = _orbit_column_map(orbits, goal)
     classes = (_CLASS_LANES if high_xor is not None else
                (int(goal.max()) // _CLASS_LANES + 1) * _CLASS_LANES)
@@ -345,7 +428,8 @@ def analyse_permutations(generators, goal, *, state_width):
     size = (state_width + deltas) * classes * 4 * 4 + deltas * 8 + state_width
     if reorder:
         size += len(generators) * np.dtype(np.int32).itemsize
-    if fold_equal:
+    if fold_equal or fold_aligned:
         size += state_width  # One byte of comparison mask per physical position.
     return GraphStructure(tuple(orbits), supports, effective, upper, deltas, size,
-                          reorder, tuple(fixed), equal, fold_equal, reference, high_xor, permutation, layer)
+                          reorder, tuple(fixed), equal, fold_equal, reference, high_xor, permutation, layer,
+                          tuple(aligned), fold_aligned)

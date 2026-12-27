@@ -1418,6 +1418,60 @@ def test_move_stable_equalities_reduce_corrections_without_merging_scores():
     assert not hashes[:, 24:].any() and not hit[:, 24:].any()
 
 
+def test_conjugate_orbits_share_s2_only_after_label_and_named_edge_checks():
+    from math import factorial
+    from tpu_beam_search.beam_graph_structure import analyse_permutations
+    from tpu_beam_search.beam_stream2_sparse import pallas_sparse_hash_goal
+
+    # Two clocks advance by the same named odd steps. Position order,
+    # byte encoding and repeated labels all matter. Every common depth
+    # permits at most eight rotations, instead of the product 8*8.
+    ids = np.arange(16, dtype=np.int32)
+    rng = np.random.default_rng(13)
+    image = rng.permutation(ids) + len(ids)
+    moves = np.empty((3, 32), np.int32)
+    for row, step in zip(moves, (1, -1, 3), strict=True):
+        row[ids] = np.roll(ids, step)
+        row[image] = np.roll(image, step)
+    goal = np.zeros(32, np.uint8)
+    goal[ids] = np.r_[np.arange(15), 0]
+    goal[image] = np.r_[np.arange(127, 141), 255, 127]
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    session = prepare_permutation_search(
+        moves, goal, lambda rows, _: jnp.zeros((len(rows), 3), jnp.uint32), (),
+        mesh=mesh, beam_width=128, max_steps=20, parents_per_slot=128, shard_count=1,
+        score_scale=1, score_max_q=1, interpret=True, zobrist_seed=13)
+    graph, plan = session.structure, session._session.zobrist
+    assert session.sparse_s2 and graph.fold_aligned and not graph.equal_positions
+    assert graph.delta_positions == 8 + 16 + 16 and graph.reference_move == 0
+    assert graph.state_upper_bound == factorial(16) // 2 and graph.max_layer_states == 8
+    assert graph.s2_high_xor not in (None, 0)
+    assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
+    wrong = goal.copy()
+    wrong[image] = np.roll(wrong[image], 1)
+    with pytest.raises(ValueError, match="aligned orbits"):
+        session.search(wrong)
+    starts = np.stack([goal[np.roll(ids, i)] for i in ids])
+    parents = np.zeros((len(ids) + 1, 48), np.uint8)
+    parents[:-1, ids] = starts
+    parents[:-1, image] = np.stack([np.roll(goal[image], i) for i in ids])
+    table = np.random.default_rng(13).integers(2**32, size=(4, 48, 256), dtype=np.uint32)
+    hashes, hits, live = map(np.asarray, pallas_sparse_hash_goal(
+        jnp.asarray(parents), plan, jnp.uint32([16]), interpret=True))
+    np.testing.assert_array_equal(np.flatnonzero(live), np.arange(48))
+    for i, parent in enumerate(parents[:-1, :32]):
+        graph.check_start(parent, goal)
+        for m, move in enumerate(moves):
+            child = parent[move]
+            expected = np.bitwise_xor.reduce(table[:, np.arange(32), child], axis=1)
+            np.testing.assert_array_equal(hashes[:, 3*i+m], expected)
+            assert hits[0, 3*i+m] == np.array_equal(child, goal)
+    # Isomorphic unlabelled cycles cannot justify merging named actions.
+    moves[2, image] = np.roll(image, 5)
+    independent = analyse_permutations(moves, goal, state_width=48)
+    assert not independent.aligned_orbits and independent.max_layer_states == 64
+
+
 def test_common_action_is_removed_only_from_static_s2_tables():
     from tpu_beam_search.beam_stream2_sparse import pallas_sparse_hash_goal
 
