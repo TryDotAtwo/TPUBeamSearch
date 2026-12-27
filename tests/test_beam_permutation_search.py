@@ -87,7 +87,7 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
 
     # A three-peer transfer with 16,384 rows per peer needs 49,152 wire
     # rows and 65,536 compacted rows. Reduce only C if the wave will not fit.
-    odd = dict(rank_count=3, beam_width=3 * 3 * 16384, move_count=2, state_width=32,
+    odd = dict(rank_count=3, beam_width=3 * 3 * 16384, move_count=2, state_width=160,
                parents_per_slot=64, shard_count=1, reuse_frontier=True)
     full = plan_permutation_search_geometry(**odd)
     phases = dict(full.device_memory_phases)
@@ -264,7 +264,14 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
         reuse_frontier=True)
     base = plan.final_chunk_width
     assert base == 16384  # ceil(K/R²) capped at the variable DMA maximum
-    assert plan.deferred_response_rows > 0
+    # The structural arm can use all of its peak for the wire. A smaller
+    # measured arm has room for staging even above both former limits.
+    staged = plan_permutation_search_geometry(
+        rank_count=plan.rank_count, beam_width=plan.beam_width, move_count=30, state_width=160,
+        reuse_frontier=True, shard_count=plan.shard_count, parents_per_slot=plan.parents_per_slot,
+        final_chunk_width=8192)
+    assert staged.deferred_response_rows > 0
+    assert dict(staged.device_memory_phases)['final_deferred'] <= staged.estimated_device_peak_bytes_per_rank
     assert add(base, [2, 1], 10.)
     assert add(8192, [2, 1], 4.)
     assert pick(plan)[0] == 8192
