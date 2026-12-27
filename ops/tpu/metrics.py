@@ -490,7 +490,8 @@ def portable_result(receipt, destination):
         row, = raw["searches"]
         verify = row["verification"]
         first = (k - 1) // (b - 1) + k
-        expected = [b - 1] * (d - 1) + [b - 2, 1 + (k - 2) % (b - 2), 0]
+        prefix = requested.get("parallel_prefix", 0)
+        expected = [b - 1] * (d - 1) + [b - 2, prefix + 1 + (k - 2) % (b - 2), prefix]
         sizes = [b**i for i in range(1, d + 1)] + [k]
         # All K distinct IDs in this K-wide interval prove exact set
         # equality. History replay checks the original per-parent ordinals.
@@ -505,15 +506,24 @@ def portable_result(receipt, destination):
                 or sum(layer["counts"]) != k):
             raise ValueError("Missing complete directed transition")
         q, r = divmod(k, b - 2)
-        edges = k + q * ((b - 2) * (b - 1) // 2) + r * (r + 1) // 2
+        edges = k + q * ((b - 2) * (b - 1) // 2) + r * (r + 1) // 2 + prefix * (k // b)
+        epochs = layer["consumed_rings"]
+        slots = epochs * geometry["candidate_capacity"] * ranks
+        if not epochs or edges > slots:
+            raise ValueError("Consumed S3 rings could not hold every live edge")
+        if raw["graph"]["edge_count"] != b * ((k - 1) // (b - 1)) + edges + 1 + prefix:
+            raise ValueError("Edge stream size differs from the original adjacency construction")
         out = select(raw, "requested_beam max_steps versions scorer score_classes geometry devices "
                           "tensorcores graph peer_wave setup_seconds")
         out.update(status="passed", variant="search", run=NAME, source=SHA,
-                   accelerator=TYPE, zone=ZONE, chips=CHIPS, prefix_tree=[b, d],
+                   accelerator=TYPE, zone=ZONE, chips=CHIPS, prefix_tree=[b, d], parallel_prefix=prefix,
                    provisioning=launch_request.get("provisioning", "flex-start"),
                    elapsed_seconds=receipt["elapsed_seconds"],
                    full_layer=dict(ready=not (layer["events"].get("backend_events") or layer["traced"]),
-                                   seconds=layer["seconds"], live_edges=edges, logical_slots=k * b),
+                                   seconds=layer["seconds"], live_edges=edges,
+                                   rectangular_slots=k * raw["graph"]["action_images"],
+                                   consumed_s3_slots=slots, consumed_rings=epochs,
+                                   moved_records=verify["layers"][d]["moved"]),
                    search=select(row, "status depth counts seconds paths vertices replayed layers verification"))
         print("Verified search", TYPE, "directed", row["paths"], "cold s", row["seconds"])
         print("Geometry", json.dumps(geometry))

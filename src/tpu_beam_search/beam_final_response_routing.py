@@ -58,13 +58,9 @@ def pallas_prepare_final_response_exchange(wire,requests,control,validation,*,wo
     publication or slot reuse is implied by this preparation completing.
     """
     from .beam_final_transport import pallas_wire_to_planes
-    from .beam_final_group import pallas_group_final_records
-    from .beam_final_intervals import pallas_final_rank_intervals
     if (wire.ndim!=2 or requests.ndim!=2 or wire.shape[0]!=requests.shape[1]
             or type(world_size) is not int or not 1<=world_size<=128):
         raise ValueError('incompatible response exchange geometry')
-    ranks,valid,error=pallas_final_response_routing(requests,control,validation,
-        world_size=world_size,interpret=interpret)
     payload=pallas_wire_to_planes(wire,interpret=interpret)
     if history is not None:
         from .beam_final_response import final_response_history_offset
@@ -74,6 +70,21 @@ def pallas_prepare_final_response_exchange(wire,requests,control,validation,*,wo
                 or offset + 3 > payload.shape[0]):
             raise ValueError('invalid response provenance padding')
         payload = payload.at[offset:offset+3].set(history)
+    return prepare_response_planes(payload, requests, control, validation,
+                                   world_size=world_size, interpret=interpret)
+
+
+def prepare_response_planes(payload, requests, control, validation, *, world_size, interpret=False):
+    """Work directly in [fields, slots] for native integer response data."""
+    from .beam_final_group import pallas_group_final_records
+    from .beam_final_intervals import pallas_final_rank_intervals
+
+    if (payload.ndim != 2 or payload.dtype != jnp.uint32 or requests.ndim != 2
+            or payload.shape[1] != requests.shape[1] or type(world_size) is not int
+            or not 1 <= world_size <= 128):
+        raise ValueError('incompatible response planes')
+    ranks,valid,error=pallas_final_response_routing(requests,control,validation,
+        world_size=world_size,interpret=interpret)
     grouped=pallas_group_final_records(payload,ranks,valid,
         world_size=world_size,interpret=interpret)
     planes=payload.shape[0]

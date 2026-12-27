@@ -898,6 +898,7 @@ def run_sharded_search(current, calls, pool, round_state,
             before_depth(current)
         if on_depth is not None:
             before = tuple(map(int, current.counts))
+            previous_epoch = getattr(pool, "next_epoch", None)
             started = perf_counter()
         result = run_sharded_beam_depth(
             current, calls.frontier_calls, pool, round_state,
@@ -917,8 +918,10 @@ def run_sharded_search(current, calls, pool, round_state,
             wait = perf_counter()
             current.history.wait_for_transfers()
             end = perf_counter()
+            measured = ({} if previous_epoch is None else
+                        {"consumed_rings": int(pool.next_epoch - previous_epoch)})
             signal = on_depth(dict(
-                depth=int(current.depth), status=result.status, input_counts=before,
+                depth=int(current.depth), status=result.status, input_counts=before, **measured,
                 counts=tuple(map(int, current.counts)), seconds=end - started,
                 history_wait_seconds=end - wait))
             if (signal is _SAMPLE_READY and result.status == 'published'

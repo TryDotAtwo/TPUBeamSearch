@@ -6,7 +6,7 @@ from .beam_final_transport import pallas_planes_to_wire
 
 
 def make_final_response_chunk_call(mesh,*,wire_width,chunk_width=128,variable_tiles=False,
-                                   interpret=False):
+                                   interpret=False,return_planes=False):
     """All ranks must call the same epochs, including empty/error ranks.
 
     Input is prepared grouped response payload plus three routing planes.
@@ -17,7 +17,9 @@ def make_final_response_chunk_call(mesh,*,wire_width,chunk_width=128,variable_ti
     ``variable_tiles`` skips the unused snapshot tiles; the same compactor
     drops those slots by count and produces a zero-padded response.
     """
-    if type(wire_width) is not int or wire_width<=0 or wire_width%128:
+    # Byte rows occupy full vector tiles. Native uint32 records already
+    # have a tile-aligned minor (slot) axis, regardless of field count.
+    if type(wire_width) is not int or wire_width<=0 or wire_width%(4 if return_planes else 128):
         raise ValueError('expected aligned response wire width')
     planes=wire_width//4
     exchange=make_final_chunk_exchange(
@@ -32,5 +34,7 @@ def make_final_response_chunk_call(mesh,*,wire_width,chunk_width=128,variable_ti
         snapshots,counts,common_error=exchange(payload,controls)
         received,status=pallas_compact_final_received(snapshots,counts,common_error,
             interpret=interpret)
+        if return_planes:
+            return received, status
         return pallas_planes_to_wire(received,interpret=interpret),status
     return call

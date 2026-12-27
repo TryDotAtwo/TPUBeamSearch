@@ -16,7 +16,8 @@ if jq -e '.case.prefix_tree' "$spec" >/dev/null; then
     k=$(( b**d ))
     jq -e --argjson k "$k" --argjson d "$d" \
         '.case.beam == $k and .case.depth == $d+2 and .case.verify_frontier' "$spec" >/dev/null
-    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/layered_graph.py" "$b" "$d" graph.npz
+    prefix=$(jq -er '.case.parallel_prefix // 0' "$spec")
+    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/layered_graph.py" "$b" "$d" graph.npz --parallel-prefix "$prefix"
     "${cli[@]}" solve graph.npz --cpu --plan --beam "$k" --max-steps "$((d+2))" \
         --cache-dir "$root/data" --output plan.json
     jq -e --argjson k "$k" '.geometry.beam_width == $k and

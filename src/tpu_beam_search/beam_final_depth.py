@@ -263,7 +263,7 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
         local_parents = parents[0]
         local_state = jax.tree.map(lambda value: value[0], final_state)
         if isinstance(generators, GraphFinal):
-            # Lookup stays on compact birth rows. Expand only outbound responses.
+            # Birth rows and surplus vertex codes both stay compact.
             return local_parents, generators, local_state
         kernel_width = materialize_width(parents, generators)
         indexed_rows = use_indexed_final_rows(

@@ -8,11 +8,11 @@ from .beam_final_delivery_exchange import make_delivery_chunk_call
 from .beam_final_history_consumer import make_final_history_consumer, scatter_checked_final_history
 from .beam_final_materialize import pallas_materialize_local_final, pallas_materialize_final
 from .beam_final_receive import partition_final_requests
-from .beam_final_response import final_response_history_offset, pallas_pack_response, pallas_unpack_response
+from .beam_final_response import final_response_history_offset, pallas_unpack_response
 from .beam_final_response_plan import pallas_final_response_plan
 from .beam_final_response_chunk import make_final_response_chunk_call
 from .beam_final_response_consumer import make_final_response_consumer
-from .beam_final_response_routing import pallas_prepare_final_response_exchange
+from .beam_final_response_routing import pallas_prepare_final_response_exchange, prepare_response_planes
 from .beam_final_scatter import scatter_checked_final_rows
 from .beam_final_streaming_coverage import pallas_mark_final_targets
 from .beam_final_transport import pallas_wire_to_planes
@@ -37,9 +37,9 @@ class GraphFinal(NamedTuple):
 
 
 def final_wire_width(generators):
-    # The graph state is one uint32 in a 16-byte row. Only the response
-    # adapter needs a full Pallas tile for the target and provenance.
-    return 128 if isinstance(generators, GraphFinal) else generators.shape[1]
+    # Vertex code and target plus the two parent words and route.
+    # Tiles run along the slot axis, not along these five fields.
+    return (2 + 3) * 4 if isinstance(generators, GraphFinal) else generators.shape[1]
 
 
 def _materialize_graph_rows(graph, parents, requests, rank, count):
@@ -117,10 +117,10 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
         return jnp.stack((requests[0],requests[1],route))
 
     def deliver_responses(grouped,intervals,error,frontier,rm,rc,history,target_count,wire_width,
-                          *,indexed_rows=False,extended_parent_counts=None):
+                          *,indexed_rows=False,extended_parent_counts=None,vertex_limit=None):
         exchange=make_final_response_chunk_call(
             mesh,wire_width=wire_width,chunk_width=chunk_width,
-            interpret=interpret)
+            return_planes=vertex_limit is not None,interpret=interpret)
         starts,send_counts=intervals[:2,:mesh.size]
         capacity=jnp.uint32(grouped.shape[1])
         width=jnp.uint32(chunk_width)
@@ -142,12 +142,22 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
             frontier,rm,rc,history,error=carry
             wire,status=exchange(grouped,intervals,error,jnp.asarray([subepoch],jnp.uint32))
             targets = None
-            if history_from_requests:
+            if vertex_limit is not None:
+                from .beam_adjacency import _codes_to_rows
+
+                codes, targets = wire[0], wire[1:2]
+                provenance = wire[2:5]
+                live = jnp.arange(codes.size, dtype=jnp.uint32) < status[0, 0]
+                invalid = jnp.any(live & ((codes == 0) | (codes > vertex_limit)))
+                error = error.at[0, 0].set(error[0, 0] | invalid.astype(jnp.uint32))
+                wire = _codes_to_rows(codes)
+            elif history_from_requests:
                 _,targets=pallas_unpack_response(wire,state_len=state_len,interpret=interpret)
                 offset=final_response_history_offset(state_len)
                 provenance=pallas_wire_to_planes(wire,interpret=interpret)[offset:offset+3]
-                route=provenance[2]
                 live=jnp.arange(wire.shape[0],dtype=jnp.uint32)<status[0,0]
+            if history_from_requests:
+                route=provenance[2]
                 source = route >> jnp.uint32(16)
                 bad = source >= mesh.size
                 bad|=((route>>jnp.uint32(8))&jnp.uint32(255))>=mesh.size
@@ -163,7 +173,9 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
                 if history.shape[1] == 1:
                     bad |= provenance[0] >= compact_parent_capacity
                 error=error.at[0,0].set((jnp.any(live&bad)|(error[0,0]!=0)).astype(jnp.uint32))
-            options = {'targets': targets} if history_from_requests else {}
+            options = {'targets': targets} if targets is not None else {}
+            if vertex_limit is not None:
+                options['native_rows'] = True
             frontier,rm,rc,error=consume_response(
                 frontier,rm,rc,wire,status,target_count,error,indexed_rows=indexed_rows,**options)
             if history_from_requests:
@@ -275,26 +287,37 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
                 lanes=jnp.arange(requests.shape[1],dtype=jnp.int32)
                 remote_requests=jnp.take(requests,lanes+local_n,axis=1,mode='clip')
                 control=jnp.zeros((2,128),jnp.uint32).at[0,0].set(remote_n.astype(jnp.uint32))
+                provenance=request_provenance(remote_requests,rank) if history_from_requests else None
                 if graph:
-                    rows = jnp.take(children, lanes + local_n, axis=0, mode='clip')
-                    rows = jnp.pad(rows, ((0, 0), (0, wire_width - rows.shape[1])))
-                    wire = pallas_pack_response(
-                        rows, remote_requests[2:3], state_len=state_len, interpret=interpret)
-                    # Requests and transitions passed the collective check above.
-                    validation = jnp.zeros_like(control)
+                    from .beam_adjacency import _device_codes
+
+                    # A vertex is already a uint32. Keeping the checked
+                    # fields in planes avoids a byte broadcast in Mosaic
+                    # and the subsequent 128-byte wire round trip.
+                    codes = jnp.take(_device_codes(children), lanes + local_n, mode='clip')
+                    fields = (codes[None], remote_requests[2:3])
+                    if history_from_requests:
+                        fields += (provenance,)
+                    payload = jnp.concatenate(fields, axis=0)
+                    grouped, intervals, error = prepare_response_planes(
+                        payload, remote_requests[:4], control, jnp.zeros_like(control),
+                        world_size=mesh.size, interpret=interpret)
+                    return deliver_responses(
+                        grouped, intervals, error, frontier, rm, rc, history,
+                        target_count, payload.shape[0] * 4, indexed_rows=True,
+                        extended_parent_counts=generators.previous_counts if extended_edges else None,
+                        vertex_limit=generators.table.vertex_count)
                 else:
                     wire,validation=pallas_materialize_final(
                         parents,generators,remote_requests[:4],control[0,:1],target_count,
                         state_len=state_len,interpret=interpret,return_counts=target_counts,
                         stage_parents=indexed_rows)
-                provenance=request_provenance(remote_requests,rank) if history_from_requests else None
                 grouped,intervals,error=pallas_prepare_final_response_exchange(
                     wire,remote_requests[:4],control,validation,world_size=mesh.size,
                     history=provenance,state_len=state_len,interpret=interpret)
                 return deliver_responses(
                     grouped,intervals,error,frontier,rm,rc,history,
-                    target_count,wire_width,indexed_rows=indexed_rows,
-                    extended_parent_counts=generators.previous_counts if extended_edges else None)
+                    target_count,wire_width,indexed_rows=indexed_rows)
 
             frontier,rm,rc,history,error=lax.cond(
                 any_remote&~fatal,remote,lambda: (frontier,rm,rc,history,error))

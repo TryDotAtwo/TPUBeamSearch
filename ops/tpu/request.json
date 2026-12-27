@@ -5,7 +5,7 @@
   "targets": [
     "v5e8"
   ],
-  "previous_commit": "ca287839f57d6ddda3978eff8389a81e64dd63f7",
+  "previous_commit": "7a0c6591dde5dd8fff16cc254b1db8c263490ef3",
   "case": {
     "prefix_tree": [
       32,
@@ -13,6 +13,7 @@
     ],
     "beam": 1048576,
     "depth": 6,
-    "verify_frontier": true
+    "verify_frontier": true,
+    "parallel_prefix": 256
   }
 }
