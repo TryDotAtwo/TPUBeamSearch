@@ -221,7 +221,8 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
                                   state_len, move_count,max_beam_count=None,
                                   selection_capacity=None,final_chunk_width=128,
                                   final_birth_placement=False,compact_delivery_metadata=True,
-                                  paged_capacity=None, interpret=False, packed_move_plan=None):
+                                  paged_capacity=None, interpret=False, packed_move_plan=None,
+                                  deferred_response_rows=None):
     """Wrap exact finalization in the same rank-leading ``shard_map`` ABI.
 
     ``stream_state``, ``prior_error``, ``parents`` and each private materializing
@@ -451,7 +452,7 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
         stage_paged, apply_paged = make_paged_final_delivery(
             mesh, capacity=paged_capacity, final_chunk_width=final_chunk_width,
             move_count=move_count, include_balance_intervals=True, interpret=interpret,
-            packed_move_plan=packed_move_plan)
+            packed_move_plan=packed_move_plan, deferred_rows=deferred_response_rows)
 
         def route_paged_selection(packed, keep, error, counts, threshold, flush_error, *, routing=paged_routing):
             prepared, target_tile = routing(packed, keep, error, counts)

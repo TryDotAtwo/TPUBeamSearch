@@ -732,12 +732,19 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         peer = _delivery_evidence.decision.get("s3_peer_batch_size", plan.s3_peer_batch_size)
         if (chunk, peer) != (plan.final_chunk_width, plan.s3_peer_batch_size):
             # Re-enter ordinary admission with all semantic dimensions fixed.
-            plan = plan_permutation_search_geometry(
-                **(options | dict(parents_per_slot=plan.parents_per_slot,
-                                  shard_count=plan.shard_count,
-                                  rings_per_consume=plan.rings_per_consume,
-                                  final_chunk_width=chunk, s3_peer_batch_size=peer)),
-                weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+            try:
+                plan = plan_permutation_search_geometry(
+                    **(options | dict(parents_per_slot=plan.parents_per_slot,
+                                      shard_count=plan.shard_count,
+                                      rings_per_consume=plan.rings_per_consume,
+                                      final_chunk_width=chunk, s3_peer_batch_size=peer)),
+                    weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+            except GeometryCapacityError:
+                # The sampled allocator peak can understate the new phase bound.
+                # A stale alternative must never displace a legal structural plan.
+                _delivery_evidence.decision.update(
+                    method="structural", selected=plan.final_chunk_width,
+                    s3_peer_batch_size=plan.s3_peer_batch_size, trial_exceeds_budget=True)
     elif expected_full_layers is None and not peer_pinned:
         axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width, None)
         preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
@@ -810,6 +817,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         parents_per_slot=parents_per_slot, slot_count=1,
         move_count=move_count, state_len=state_len, max_beam_count=beam_width,
         final_chunk_width=plan.final_chunk_width, weights_example=weights,
+        deferred_response_rows=plan.deferred_response_rows,
         score_scale=score_scale, score_max_q=score_max_q, rings_per_consume=rings_per_consume,
         k1_table_example=None if neighborhood is None else neighborhood.table.words,
         bucket_count=0 if neighborhood is None else neighborhood.table.bucket_count,

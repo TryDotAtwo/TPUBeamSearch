@@ -13,7 +13,9 @@ from .beam_final_depth import (
 from .beam_final_materialization_round import _ROW_DMA_FRONTIER_LIMIT, use_indexed_final_rows
 from .beam_final_response import final_response_history_offset
 from .beam_final_exchange import MAX_VARIABLE_CHUNK
-from .beam_final_paged_delivery import MAX_DEFERRED_RESPONSE_ROWS
+from .beam_final_paged_delivery import (
+    PENDING_ROW_BYTES, RESPONSE_WIRE_BYTES, deferred_response_rows,
+)
 from .beam_frontier_ring import MAX_RINGS_PER_CONSUME, validate_rings_per_consume, word_feature_window
 from .beam_history import (
     compact_final_history_allowed, compact_final_history_parent_capacity, compact_paged_history_enabled,
@@ -108,7 +110,7 @@ def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate, 
 
 def _device_array_phases(*, rank_count, move_count, state_width, frontier_capacity,
                          beam_width, shards, bank, weights_bytes, reuse_frontier,
-                         window_bytes=0, logical_width=None):
+                         window_bytes=0, logical_width=None, final_chunk_width=128):
     """Source-visible arrays by phase, excluding additional compiler scratch.
 
     These are admission estimates, not an allocator upper bound. In particular,
@@ -159,8 +161,22 @@ def _device_array_phases(*, rank_count, move_count, state_width, frontier_capaci
         # preserves it and the accepted arena, returning history, two
         # row vectors and four page vectors. Sort/copy temporaries are extra.
         history_planes = 1 if compact_paged_history_enabled(rank_count, move_count, frontier_capacity) else 3
-        phases.append(('final_stage', base + 20 * n + 4 * (history_planes + 2) * frontier_capacity
-                       + 16 * (frontier_capacity // 128)))
+        stage = (base + 20 * n + 4 * (history_planes + 2) * frontier_capacity
+                 + 16 * (frontier_capacity // 128))
+        phases.append(('final_stage', stage))
+        # One request tile per peer is live during source-major
+        # compaction. The receive output includes the sender plane and
+        # rounds to a power of two even on a non-power-of-two mesh.
+        wave = rank_count * min(n, final_chunk_width)
+        compacted = next_power_of_two(wave)
+        if compacted >= 1 << 31:
+            raise ValueError('final receive output width must fit signed int32')
+        phases.append(('final_requests', base + 20 * n + 12 * frontier_capacity
+                       + 4 * (4 * wave + 5 * compacted)))
+        if rank_count > 1:
+            # At the response compaction boundary the schedule, current
+            # generation, wire snapshots and compacted response coexist.
+            phases.append(('final_balance', stage + RESPONSE_WIRE_BYTES * (wave + compacted)))
     elif uses_split_wide_selection_geometry(shards, bank, capacity):
         # The wide driver retains the original frontier, both siblings
         # AND their histograms until prepare_epoch finishes its two JITs.
@@ -174,7 +190,7 @@ def _device_array_phases(*, rank_count, move_count, state_width, frontier_capaci
 
 def _maximum_named_beam_width(*, rank_count, move_count, state_width, parents_per_slot,
                               shard_count, hbm_budget_bytes, weights_bytes, reuse_frontier,
-                              window_payload, logical_width=None):
+                              window_payload, logical_width=None, final_chunk_width=128):
     """Invert actual bank intervals in global K, including partial local tiles.
 
     Within one bank and execution layout, raising K cannot shrink any
@@ -226,7 +242,8 @@ def _maximum_named_beam_width(*, rank_count, move_count, state_width, parents_pe
                         rank_count=rank_count, move_count=move_count, state_width=state_width,
                         frontier_capacity=128 * _ceil_div(k, tile), beam_width=k,
                         shards=count, bank=bank, weights_bytes=weights_bytes,
-                        reuse_frontier=reuse_frontier, window_bytes=payload, logical_width=logical_width)
+                        reuse_frontier=reuse_frontier, window_bytes=payload, logical_width=logical_width,
+                        final_chunk_width=final_chunk_width)
                     return all(size <= hbm_budget_bytes for _, size in phases)
 
                 for left, right in ((max(transition, lower), upper), (lower, min(upper, transition))):
@@ -257,16 +274,14 @@ def _window_size(rings):
     return _ceil_div(rings, launches)
 
 
-def _chunk_size(frontier, ranks, reuse_frontier):
-    # The ordinary variable-span wire admits power-of-two chunks. A balanced
-    # destination gets about frontier/ranks requests per source. Larger skew
-    # is streamed over additional epochs, never dropped or used as a cap.
-    limit = MAX_VARIABLE_CHUNK
-    if reuse_frontier:
-        # Keep the incoming wave eligible for deferred response staging.
-        per_peer = MAX_DEFERRED_RESPONSE_ROWS // ranks
-        limit = min(limit, 1 << (per_peer.bit_length() - 1))
-    return max(128, min(limit, next_power_of_two(_ceil_div(frontier, ranks))))
+def _chunk_size(outputs, ranks):
+    """Cover balanced requests with the fewest variable-transfer waves.
+
+    For the same wave count prefer less padding. The target is a workload
+    estimate. Actual peer counts determine the loop bounds under skew.
+    """
+    per_peer = _ceil_div(outputs, ranks * ranks)
+    return min(MAX_VARIABLE_CHUNK, max(128, next_power_of_two(max(1, per_peer))))
 
 
 @dataclass(frozen=True)
@@ -411,6 +426,7 @@ class PermutationSearchGeometry:
     work: LayoutWork | None = None
     retained_label_bytes_per_parent: int | None = None
     s3_peer_batch_size: int | None = None  # normalized override, None uses mesh coordinates
+    deferred_response_rows: int = 0  # allowance for direct balance within the named peak
 
 
 @dataclass(frozen=True)
@@ -547,12 +563,19 @@ def plan_permutation_search_geometry(
     def minimum_payload(parents):
         return payload(parents, rings_per_consume or 1)
 
+    if final_chunk_width is not None and (
+            type(final_chunk_width) is not int or final_chunk_width < 128
+            or final_chunk_width & (final_chunk_width - 1)):
+        raise ValueError('final_chunk_width must be a power of two of at least 128')
     if maximum_requested:
+        # Without a pin, the smallest wire tile is sufficient to prove
+        # feasibility. Forward planning can widen it using remaining space.
         beam_width = _maximum_named_beam_width(
             rank_count=rank_count, move_count=move_count, state_width=state_width,
             parents_per_slot=parents_per_slot, shard_count=shard_count,
             hbm_budget_bytes=hbm_budget_bytes, weights_bytes=weights_bytes, reuse_frontier=reuse_frontier,
-            window_payload=minimum_payload, logical_width=logical_width)
+            window_payload=minimum_payload, logical_width=logical_width,
+            final_chunk_width=final_chunk_width or 128)
 
     local_beam = _ceil_div(beam_width, rank_count)
     # Estimate work from a common-depth frontier. Do not narrow K, its
@@ -578,10 +601,6 @@ def plan_permutation_search_geometry(
             f'beam {beam_width} needs at least {frontier_bytes + weights_bytes:,} bytes per '
             f'rank for {layout} and weights, budget {hbm_budget_bytes:,}')
 
-    if final_chunk_width is not None and (
-            type(final_chunk_width) is not int or final_chunk_width < 128
-            or final_chunk_width & (final_chunk_width - 1)):
-        raise ValueError('final_chunk_width must be a power of two of at least 128')
     if expected_full_layers is not None and (
             type(expected_full_layers) not in (int, float)
             or not isfinite(expected_full_layers) or expected_full_layers < 0):
@@ -595,12 +614,17 @@ def plan_permutation_search_geometry(
     largest_useful = min(last_parent, _ceil_div(live_rows, alignment) * alignment)
     parents_options = (range(alignment, largest_useful + 1, alignment)
                        if parents_per_slot is None else (parents_per_slot,))
-    chunk = final_chunk_width or _chunk_size(frontier_capacity, rank_count, reuse_frontier)
+    # A request refers to the OUTPUT of this depth, one level beyond
+    # the parent scorer. No padded row or impossible graph state needs
+    # to drive the automatic balanced transfer width.
+    outputs = (beam_width if structure is None else _input_envelope(
+        beam_width, move_count, None if forward_depth is None else forward_depth + 1, structure)[0])
+    preferred_chunk = _chunk_size(outputs, rank_count)
     wave_per_parent = rank_count * move_count
     phase_refusal = None
     peaks = {}
 
-    def admitted(shards, parents, window):
+    def admitted(shards, parents, window, transfer=final_chunk_width):
         nonlocal phase_refusal
         resident = _ceil_div(frontier_capacity, shards)
         bank = next_power_of_two(resident + wave_per_parent * parents)
@@ -610,20 +634,29 @@ def plan_permutation_search_geometry(
                 and min(beam_width, 2 * shards * bank) > 1 << 30):
             return None
         window_bytes = payload(parents, window)
-        key = (shards, bank, window_bytes)
-        if key not in peaks:
-            phases = _device_array_phases(
-                rank_count=rank_count, move_count=move_count, state_width=state_width,
-                frontier_capacity=frontier_capacity, beam_width=beam_width,
-                shards=shards, bank=bank, weights_bytes=weights_bytes,
-                reuse_frontier=reuse_frontier, window_bytes=window_bytes, logical_width=logical_width)
-            peaks[key] = max(phases, key=lambda phase: phase[1])
-        peak = peaks[key]
-        if hbm_budget_bytes is not None and peak[1] > hbm_budget_bytes:
+        chunk = transfer or preferred_chunk
+        while True:
+            key = (shards, bank, window_bytes, chunk)
+            if key not in peaks:
+                phases = _device_array_phases(
+                    rank_count=rank_count, move_count=move_count, state_width=state_width,
+                    frontier_capacity=frontier_capacity, beam_width=beam_width,
+                    shards=shards, bank=bank, weights_bytes=weights_bytes,
+                    reuse_frontier=reuse_frontier, window_bytes=window_bytes,
+                    logical_width=logical_width, final_chunk_width=chunk)
+                peaks[key] = max(phases, key=lambda phase: phase[1])
+            peak = peaks[key]
+            if hbm_budget_bytes is None or peak[1] <= hbm_budget_bytes:
+                return resident, bank, peak[1], chunk
+            # Only these two phase estimates can shrink with the transfer.
+            # A measurement or explicit pin must be checked at its real width.
+            if (transfer is None and chunk > 128
+                    and peak[0] in ('final_requests', 'final_balance')):
+                chunk //= 2
+                continue
             if phase_refusal is None or peak[1] < phase_refusal[1]:
                 phase_refusal = peak
             return None
-        return resident, bank, peak[1]
 
     def viable(timing):
         plan = timing.geometry
@@ -643,7 +676,8 @@ def plan_permutation_search_geometry(
                 or final_chunk_width not in (None, plan.final_chunk_width)
                 or (hbm_budget_bytes is not None and max(timing.peak_bytes_by_rank) > hbm_budget_bytes)):
             return False
-        bounds = admitted(plan.shard_count, plan.parents_per_slot, plan.rings_per_consume)
+        bounds = admitted(plan.shard_count, plan.parents_per_slot, plan.rings_per_consume,
+                          plan.final_chunk_width)
         return bounds is not None and bounds[:2] == (plan.resident_reserve, plan.bank_capacity)
 
     chosen = _measured_choice(
@@ -678,7 +712,7 @@ def plan_permutation_search_geometry(
                         bounds = admitted(shards, parents, window)
                 if bounds is None:
                     continue
-                resident, bank, peak = bounds
+                resident, bank, peak, chunk = bounds
                 work = _layout_work(
                     ranks=rank_count, beam=beam_width, live_rows=live_rows, moves=move_count,
                     shards=shards, bank=bank, parents=parents, window=window, resident=resident,
@@ -708,7 +742,8 @@ def plan_permutation_search_geometry(
                     rank_count=rank_count, move_count=move_count, state_width=state_width,
                     parents_per_slot=parents_per_slot, shard_count=shard_count,
                     hbm_budget_bytes=hbm_budget_bytes, weights_bytes=weights_bytes,
-                    reuse_frontier=reuse_frontier, window_payload=minimum_payload, logical_width=logical_width)
+                    reuse_frontier=reuse_frontier, window_payload=minimum_payload,
+                    logical_width=logical_width, final_chunk_width=final_chunk_width or 128)
             except ValueError:
                 # Retain the original refusal when even the minimum layout cannot fit.
                 pass
@@ -737,7 +772,22 @@ def plan_permutation_search_geometry(
         frontier_capacity=frontier_capacity, beam_width=beam_width,
         shards=shard_count, bank=bank_capacity, weights_bytes=weights_bytes,
         reuse_frontier=reuse_frontier,
-        window_bytes=payload(parents_per_slot, rings_per_consume), logical_width=logical_width)
+        window_bytes=payload(parents_per_slot, rings_per_consume), logical_width=logical_width,
+        final_chunk_width=final_chunk_width)
+    deferred = 0
+    if reuse_frontier and rank_count > 1:
+        # Deficit ranks can postpone retirement without increasing the
+        # admitted peak. Larger deficits use the same stream with early
+        # retirement. Never require this optimization to fit a beam.
+        balance = dict(phases)['final_balance']
+        spare = max(size for _, size in phases) - balance
+        requests = next_power_of_two(min(beam_width, 2 * shard_count * bank_capacity))
+        wire_chunk = min(final_chunk_width, max(128, requests))
+        if wire_chunk <= MAX_VARIABLE_CHUNK:
+            deferred = deferred_response_rows(frontier_capacity, rank_count, wire_chunk,
+                                              spare_bytes=spare)
+        if deferred:
+            phases += (('final_deferred', balance + 2 * PENDING_ROW_BYTES * deferred),)
 
     return PermutationSearchGeometry(
         rank_count=rank_count, beam_width=beam_width, frontier_capacity=frontier_capacity,
@@ -749,7 +799,7 @@ def plan_permutation_search_geometry(
         device_memory_budget_bytes=hbm_budget_bytes, frontier_storage_bytes_per_row=storage_width,
         frontier_arena_count=arena_count,
         estimated_device_peak_bytes_per_rank=max(size for _, size in phases),
-        device_memory_phases=phases,
+        device_memory_phases=phases, deferred_response_rows=deferred,
         retained_label_bytes_per_parent=label_bytes(parents_per_slot, rings_per_consume),
         s3_peer_batch_size=s3_peer_batch_size,
         work=_layout_work(ranks=rank_count, beam=beam_width, live_rows=live_rows,

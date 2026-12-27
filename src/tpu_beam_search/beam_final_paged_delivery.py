@@ -34,7 +34,25 @@ from .beam_history import (
 
 
 _UNWRITTEN = jnp.uint32(0xffffffff)
-MAX_DEFERRED_RESPONSE_ROWS = 32768
+
+# Deferred balance retains the packed state and its logical destination.
+# Provenance has already passed the live checks and goes straight to history.
+PENDING_ROW_BYTES = PACKED_BYTES + 4
+RESPONSE_WIRE_BYTES = 128
+
+
+def deferred_response_rows(capacity, ranks, chunk, *, spare_bytes=None):
+    """Cover at most one aggregate incoming wave, within the plan's spare bytes.
+
+    A rank cannot send itself a balance row. A deficit larger than this
+    optional span uses early retirement and the same ICI epochs. One extra
+    span keeps a full update at any valid cursor from shifting backwards.
+    """
+    limit = min(capacity, (ranks - 1) * chunk)
+    if spare_bytes is not None:
+        limit = min(limit, max(0, spare_bytes) // (2 * PENDING_ROW_BYTES))
+    return limit // 128 * 128
+
 
 
 class PagedFinalPlan(NamedTuple):
@@ -110,7 +128,8 @@ def _response_chunk(words, peer, ordinal, live, counts, subepoch, bad, chunk):
 
 
 def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
-                               include_balance_intervals=False, interpret=False, packed_move_plan=None):
+                               include_balance_intervals=False, interpret=False, packed_move_plan=None,
+                               deferred_rows=None):
     """Return immutable preflight and donated materialization mesh calls.
 
     The first pass validates all requests and records metadata for local births.
@@ -119,6 +138,9 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
     until all DMA acknowledgements arrive and retire their pages in parallel
     with surplus ranks. Larger deficits retire early and append on receipt.
     """
+    if deferred_rows is not None and (type(deferred_rows) is not int
+            or deferred_rows < 0 or deferred_rows % 128):
+        raise ValueError('deferred_rows must contain whole response tiles')
     if packed_move_plan is not None and any(leaf.shape[0] != move_count for leaf in packed_move_plan):
         raise ValueError('packed move plan must have one row per generator')
     ranks = mesh.size
@@ -267,8 +289,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             exchange = make_final_chunk_exchange(mesh, planes=32, chunk_width=chunk,
                                                  variable_tiles=True, interpret=interpret)
         else:
-            respond = make_final_response_chunk_call(mesh, wire_width=128,
-                chunk_width=chunk, variable_tiles=True, interpret=interpret)
+            respond = make_final_response_chunk_call(mesh, wire_width=RESPONSE_WIRE_BYTES,
+                chunk_width=chunk, variable_tiles=chunk <= MAX_VARIABLE_CHUNK, interpret=interpret)
         common_outgoing = agree(plan.outgoing != 0)
         request_intervals = prepared[5] if include_balance_intervals else prepared[1]
         n, error = epoch_schedule(request_intervals, prepared[3], prepared[4])
@@ -282,18 +304,13 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                                                  line_moves=line_moves, interpret=interpret)
             return materialize_paged_locals(value, schedule, generators, packed_move_plan=move_plan)
 
-        # Bound staging independently of K. A second span is scratch for
-        # a full DMA tile starting at any earlier partial receive offset.
-        # No collective is conditional on the rank-local deficit.
-        span = (min(ranks * chunk, max(128, capacity // 512 * 128))
-                if include_balance_intervals and move_plan is not None
-                and ranks > 1 and capacity <= 131072 and ranks * chunk <= MAX_DEFERRED_RESPONSE_ROWS else 0)
+        # No collective is conditional on the rank-local deficit. The
+        # generic wire path always retires deficit pages before appending.
+        span = deferred_response_rows(capacity, ranks, chunk) if direct else 0
+        if deferred_rows is not None:
+            span = min(span, deferred_rows)
         defer = (deficit & (quota - plan.local_count <= span)) if span else None
-        if direct:
-            # Only the state and target need to survive local page retirement.
-            pending = jnp.zeros((25, 2 * span), jnp.uint32) if span else None
-        else:
-            pending = jnp.zeros((2 * span, 128), jnp.uint8) if span else None
+        pending = jnp.zeros((PENDING_ROW_BYTES // 4, 2 * span), jnp.uint32) if span else None
         early = (deficit & ~defer) if span else deficit
         with jax.named_scope('paged_final_deficit_locals'):
             frontier = write_local(frontier, early & ~bad)
@@ -401,11 +418,11 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
                 if span:
                     # The receive prefix is contiguous. The ignored part
                     # can extend into scratch but never over earlier rows.
-                    staged = planes[:25, :span] if direct else wire[:span]
+                    staged = planes[:PENDING_ROW_BYTES // 4, :span]
                     pending = lax.cond(
                         defer & ~bad & (delivered > 0),
                         lambda buf: lax.dynamic_update_slice_in_dim(
-                            buf, staged, cursor - plan.local_count, axis=1 if direct else 0),
+                            buf, staged, cursor - plan.local_count, axis=1),
                         lambda buf: buf, pending)
                 indices = jnp.where(lanes < delivered, targets, jnp.uint32(capacity))
                 if compact:
@@ -427,13 +444,8 @@ def make_paged_final_delivery(mesh, *, capacity, final_chunk_width, move_count,
             frontier = write_local(frontier, ~early & ~bad)
         if span:
             with jax.named_scope('paged_final_deferred_append'):
-                if direct:
-                    rows = _words_to_bytes(pending[:24, :span].T)
-                    targets = pending[24, :span]
-                else:
-                    rows = pending[:span]
-                    targets = pallas_wire_to_planes(rows, interpret=interpret)[24]
-                    rows = rows[:, :96]
+                rows = _words_to_bytes(pending[:-1, :span].T)
+                targets = pending[-1, :span]
                 count = jnp.where(defer & ~bad, cursor - plan.local_count, 0)
                 frontier, invalid = append_paged_balance(
                     frontier, rows, targets, count, plan.local_count, target_count=quota)

@@ -85,6 +85,26 @@ def test_paged_geometry_trades_a_directory_tile_for_reserve_within_budget():
     with pytest.raises(ValueError, match="cannot fit"):
         plan(1_000_000, rings_per_consume=wide.rings_per_consume, **fixed)
 
+    # A three-peer transfer with 16,384 rows per peer needs 49,152 wire
+    # rows and 65,536 compacted rows. Reduce only C if the wave will not fit.
+    odd = dict(rank_count=3, beam_width=3 * 3 * 16384, move_count=2, state_width=32,
+               parents_per_slot=64, shard_count=1, reuse_frontier=True)
+    full = plan_permutation_search_geometry(**odd)
+    phases = dict(full.device_memory_phases)
+    assert full.final_chunk_width == 16384
+    assert phases['final_balance'] - phases['final_stage'] == 128 * (49152 + 65536)
+    assert full.deferred_response_rows == 0
+    limit = phases['final_balance'] - 1
+    reduced = plan_permutation_search_geometry(**odd, hbm_budget_bytes=limit)
+    assert reduced.final_chunk_width == 8192
+    assert reduced.beam_width == full.beam_width and reduced.bank_capacity == full.bank_capacity
+    with pytest.raises(ValueError, match='final_balance'):
+        plan_permutation_search_geometry(**odd, hbm_budget_bytes=limit, final_chunk_width=16384)
+    estimate = plan_permutation_search_geometry(
+        **(odd | dict(beam_width='max')), hbm_budget_bytes=limit)
+    assert estimate.beam_width >= full.beam_width
+    assert estimate.estimated_device_peak_bytes_per_rank <= limit
+
 
 def test_structural_work_counts_every_shard_and_exact_key_word_limit(monkeypatch):
     monkeypatch.delenv("TPUBS_EXPERIMENTAL_S3_RANK11", raising=False)
@@ -237,11 +257,14 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
         assert add(width, [2, 1], warm, hits=1, target="drift", links="other")
     assert pick(target="drift")[0] == base
 
-    # A direct transfer can fit even when staging the full receive wave cannot.
+    # The previously hard-coded staging ceiling was 32K rows. All legal
+    # transfer widths compete even when a balanced layer exceeds it.
     plan = plan_permutation_search_geometry(
         rank_count=8, beam_width=(1 << 20) + 1, move_count=30, state_width=160,
         reuse_frontier=True)
     base = plan.final_chunk_width
+    assert base == 16384  # ceil(K/R²) capped at the variable DMA maximum
+    assert plan.deferred_response_rows > 0
     assert add(base, [2, 1], 10.)
     assert add(8192, [2, 1], 4.)
     assert pick(plan)[0] == 8192

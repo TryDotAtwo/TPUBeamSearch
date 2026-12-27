@@ -311,6 +311,15 @@ def test_direct_balance_and_retirement_have_independent_layout_bounds():
     assert not _use_direct_response(8, 131072, 4096, False, plan)
     assert not _use_direct_response(8, 131072, 4096, True, None)
 
+    from tpu_beam_search.beam_final_paged_delivery import deferred_response_rows
+    # One deficit rank and two possible senders. A packed row plus the
+    # target uses 100 bytes, with room for an unaligned last update.
+    assert deferred_response_rows(big, 3, 512) == 1024
+    assert deferred_response_rows(384, 3, 512) == 384
+    assert deferred_response_rows(big, 3, 512, spare_bytes=2 * 100 * 256) == 256
+    assert deferred_response_rows(big, 3, 512, spare_bytes=2 * 100 * 256 - 1) == 128
+    assert deferred_response_rows(big, 1, 512) == 0
+
 
 def test_direct_balance_keeps_peer_order_across_chunks_and_suppresses_invalid_live():
     from tpu_beam_search.beam_final_paged_delivery import _response_chunk, _response_slots
