@@ -37,7 +37,8 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
                               resident_reserve=0,shard_count=64,canonical_bank_tail=False,
                               compact_histograms=False,
                               score_scale=1024, score_max_q=300.0,
-                              interpret=False, s3_peer_batch_size=None, ordinal_domain=None):
+                              interpret=False, s3_peer_batch_size=None, ordinal_domain=None,
+                              reduce_first=False):
     """Uniform collective schedule, even when no new parents are admitted.
 
     A stop applies to the next batch: a batch already admitted finishes its
@@ -50,7 +51,7 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
             or candidate_capacity > 16384 or candidate_capacity & (candidate_capacity-1)):
         raise ValueError('candidate_capacity must be a power of two in [128,16384]')
     solved = make_solved_batch_service(mesh,local_rank=0 if mesh.size == 1 else None,
-        stop_on_found=stop_on_found,interpret=interpret)
+        stop_on_found=stop_on_found,interpret=interpret,reduce_first=reduce_first)
     streams = make_stream_round_call(mesh,bins=bins,period=period,
         clean_ready_threshold=clean_ready_threshold,dirty_trigger=dirty_trigger,
         candidate_capacity=candidate_capacity,receive_capacity=receive_capacity,
@@ -496,6 +497,7 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
     call.consume_outer_ring = consume_outer_ring
     call.run_frontier_depth = run_frontier_depth
     call.candidate_capacity = candidate_capacity
+    call.reduce_first = reduce_first
     call.stream_round_call = streams
     call.make_outer_ring_pool = lambda ring_count: CandidateOuterRingPool(
         ring_count=ring_count,candidate_capacity=candidate_capacity)

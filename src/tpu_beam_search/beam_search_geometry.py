@@ -355,14 +355,15 @@ def _s4_work(ranks, beam, live_rows, moves, shards, bank, resident, live):
     return width, merge
 
 
-def _structural_parent_counts(*, maximum, live_rows, moves, ranks, beam, shards, frontier_capacity):
+def _structural_parent_counts(*, maximum, live_rows, moves, ranks, beam, shards, frontier_capacity,
+                              resident_floor=0):
     """Descending representatives for the unsplit scorer's structural order.
 
     Keep pitch, bank and dirty trigger fixed. Within such a band a larger
     parent count can only reduce the available dirty span. The job count
     cannot fall, but crossing a smaller S4 sort width can still win.
     """
-    resident = _ceil_div(frontier_capacity, shards)
+    resident = max(_ceil_div(frontier_capacity, shards), resident_floor)
     wave = ranks * moves
     limit = _record_bank_limit(ranks, shards)
     high = maximum
@@ -505,6 +506,8 @@ class PermutationSearchGeometry:
     retained_label_bytes_per_parent: int | None = None
     s3_peer_batch_size: int | None = None  # normalized override, None uses mesh coordinates
     deferred_response_rows: int = 0  # allowance for direct balance within the named peak
+    clean_bucket_bound: int | None = None  # proven bound for one physical sibling after flush
+    reserve_certified: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -579,7 +582,7 @@ def plan_permutation_search_geometry(
         geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None,
         structure=None, window_scorer=True, immediate=True, score_bins=None, score_layout=None,
         direct_word_features=False, s3_peer_batch_size=None, _measured_only=False,
-        _hash_tables=(), _hamming_comparisons=0):
+        _hash_tables=(), _hamming_comparisons=0, _resident_bounds=None):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -724,7 +727,8 @@ def plan_permutation_search_geometry(
 
     def admitted(shards, parents, window, transfer=final_chunk_width, *, extra=0):
         nonlocal phase_refusal
-        resident = _ceil_div(frontier_capacity, shards)
+        resident = max(_ceil_div(frontier_capacity, shards),
+                       0 if _resident_bounds is None else _resident_bounds[shards])
         bank = max(128, next_power_of_two(resident + wave_per_parent * parents))
         if bank > _record_bank_limit(rank_count, shards):
             return None
@@ -845,7 +849,8 @@ def plan_permutation_search_geometry(
             else:
                 parents_options = _structural_parent_counts(
                     maximum=largest_useful, live_rows=live_rows, moves=move_count, ranks=rank_count,
-                    beam=beam_width, shards=shards, frontier_capacity=frontier_capacity)
+                    beam=beam_width, shards=shards, frontier_capacity=frontier_capacity,
+                    resident_floor=0 if _resident_bounds is None else _resident_bounds[shards])
             for parents in parents_options:
                 rings = _ceil_div(live_rows, parents)
                 if best_cost is not None:
@@ -947,4 +952,6 @@ def plan_permutation_search_geometry(
         device_memory_phases=phases, deferred_response_rows=deferred,
         retained_label_bytes_per_parent=label_bytes(parents_per_slot, rings_per_consume),
         s3_peer_batch_size=s3_peer_batch_size,
+        clean_bucket_bound=None if _resident_bounds is None else _resident_bounds[shard_count],
+        reserve_certified=None if _resident_bounds is None else True,
         work=best_work)

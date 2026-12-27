@@ -97,6 +97,52 @@ def test_extended_csr_ordinals_survive_published_history_and_solved_hit(tmp_path
     assert session.verify_frontier(0, result.published)["vertex_range"] == [2, 2]
 
 
+def test_routed_capacity_covers_every_target_when_ties_make_the_cut_ineffective():
+    from tpu_beam_search.beam_hash import hash128_owner, hash128_shard
+
+    # Targets include a second ID byte, repeats and unreachable vertices.
+    graph = AdjacencyGraph([list(range(513)) + [511] * 19] + [[]] * 514)
+    table = np.random.default_rng(42).integers(0, 1 << 32, (4, 16, 256), dtype=np.uint32)
+    for i in range(4):
+        table[0, i] = np.arange(256, dtype=np.uint32) << (8 * i)
+    words = np.bitwise_xor.reduce(
+        np.stack([table[:, i, :][:, ((np.arange(1, 514) >> (8 * i)) & 255)]
+                  for i in range(4)]), axis=0)
+    routed = graph.routed_target_bounds(table, 3, (1, 2, 3, 6, 8))
+    owners = np.asarray(hash128_owner(jnp.asarray(words), 3))
+    for shards, bound in routed.items():
+        bucket = np.asarray(hash128_shard(jnp.asarray(words), shards))
+        assert bound == np.bincount(owners * shards + bucket).max()
+
+    # With one rank, one shard, the old 128 balanced rows + a 256-edge
+    # producer would choose B=512. All 513 targets can tie in this shard.
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    plan = prepare_graph_search(graph, 514, mesh=mesh, beam_width=1, max_steps=1,
+                                parents_per_slot=1, shard_count=1, interpret=True).geometry
+    assert plan.reserve_certified and plan.clean_bucket_bound == plan.resident_reserve == 513
+    assert plan.max_live_candidates == 256 and plan.bank_capacity == 1024
+
+
+def test_first_graph_hit_keeps_the_earliest_ordinal_and_counts_every_attempt():
+    # A single physical ring spans edge groups. Goal arcs all have the
+    # same priority and solution hash. Ordinal 256 is the actual winner.
+    graph = AdjacencyGraph([[2] * 256 + [1] * 1025, [], []])
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    options = dict(mesh=mesh, beam_width=1, max_steps=1, parents_per_slot=8,
+                   shard_count=1, interpret=True)
+    automatic = prepare_graph_search(graph, 1, **options)
+    done, solutions = automatic.search(0)
+    assert done.status == "stop" and done.solved.attempted_by_rank == (1025,)
+    assert done.solved.overflow_by_rank == (False,)
+    solution, = solutions
+    assert solution.path.moves == (256,) and solution.replay.reached_goal
+
+    bounded = prepare_graph_search(graph, 1, **options, solution_mode="first", solved_capacity=1024)
+    failed, solutions = bounded.search(0)
+    assert failed.status == "solved_overflow" and failed.solved.attempted_by_rank == (1025,)
+    assert failed.solved.overflow_by_rank == (True,) and not solutions
+
+
 def test_extended_link_checks_origin_before_following_the_parent():
     from tpu_beam_search.beam_adjacency import EDGE_GROUP_BITS
     from tpu_beam_search.beam_history import HistoryEntry, reconstruct_history

@@ -6,6 +6,30 @@ native uint64 TPU operation, or owner assignment before dedup is required.
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+import numpy as np
+
+
+_OWNER_SALT = 0x243f6a8885a308d3
+_SHARD_SALT = 0x13198a2e03707344
+_MIX_INCREMENT = 0x9e3779b97f4a7c15
+_MIX_MULTIPLIERS = (0xbf58476d1ce4e5b9, 0x94d049bb133111eb)
+
+
+def host_distributions(words):
+    """The two exact unsigned words before owner/shard modulo on the host.
+
+    Use native uint64 only here. TPU code below continues to use the
+    four physical uint32 planes. No JAX dispatch is needed for planning.
+    """
+    def mix(x):
+        x = (x ^ (x >> 30)) * np.uint64(_MIX_MULTIPLIERS[0])
+        x = (x ^ (x >> 27)) * np.uint64(_MIX_MULTIPLIERS[1])
+        return x ^ (x >> 31)
+
+    a, b, c, d = np.asarray(words, dtype=np.uint64)
+    lo, hi = a | (b << 32), c | (d << 32)
+    value = lo ^ d ^ (c << 32) ^ mix(hi + np.uint64(_MIX_INCREMENT))
+    return mix(value ^ np.uint64(_OWNER_SALT)), mix(value ^ np.uint64(_SHARD_SALT))
 
 
 def _xor(a, b):
@@ -34,15 +58,15 @@ def _mul_constant(a, value):
 
 
 def _mix(a):
-    a = _mul_constant(_xor(a, _shr(a, 30)), 0xbf58476d1ce4e5b9)
-    a = _mul_constant(_xor(a, _shr(a, 27)), 0x94d049bb133111eb)
+    a = _mul_constant(_xor(a, _shr(a, 30)), _MIX_MULTIPLIERS[0])
+    a = _mul_constant(_xor(a, _shr(a, 27)), _MIX_MULTIPLIERS[1])
     return _xor(a, _shr(a, 31))
 
 
 def _distribution(words, salt):
     lo = (words[0], words[1])
     hi = (words[2], words[3])
-    c = _constant(0x9e3779b97f4a7c15)
+    c = _constant(_MIX_INCREMENT)
     added_lo = hi[0] + c[0]
     added = added_lo, hi[1] + c[1] + (added_lo < hi[0]).astype(jnp.uint32)
     return _mix(_xor(_xor(_xor(lo, (hi[1], hi[0])), _constant(salt)), _mix(added)))
@@ -116,12 +140,12 @@ def _mod(a, modulus):
 
 def hash128_owner(words, world_size):
     """Route four uint32 Hash128 planes with the donor owner salt."""
-    return _mod(_distribution(words, 0x243f6a8885a308d3), world_size)
+    return _mod(_distribution(words, _OWNER_SALT), world_size)
 
 
 def hash128_shard(words, shard_count):
     """Route four uint32 Hash128 planes with the donor shard salt."""
-    return _mod(_distribution(words, 0x13198a2e03707344), shard_count)
+    return _mod(_distribution(words, _SHARD_SALT), shard_count)
 
 
 def pallas_route_hashes(words, *, world_size, shard_count, tile_candidates=128, interpret=False):

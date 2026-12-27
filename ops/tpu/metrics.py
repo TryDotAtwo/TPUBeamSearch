@@ -183,7 +183,9 @@ def show_timings(receipt):
         raw = receipt["search"]
         dims = ("beam_width", "rank_count", "shard_count", "bank_capacity", "resident_reserve",
                 "parents_per_slot", "rings_per_consume", "candidate_capacity", "final_chunk_width")
-        print("Physical layout", {k: int(v) for k, v in raw.get("geometry", {}).items() if k in dims})
+        dims += ("clean_bucket_bound", "reserve_certified")
+        print("Physical layout", {k: int(v) for k, v in raw.get("geometry", {}).items()
+                                  if k in dims and v is not None})
         for case in raw.get("searches", ()):
             for layer in case.get("layers", ()):
                 status = layer.get("status")
@@ -193,6 +195,13 @@ def show_timings(receipt):
                       list(map(int, layer["input_counts"])), "output", list(map(int, layer["counts"])),
                       "epochs", int(layer.get("consumed_rings", -1)), "seconds", float(layer["seconds"]),
                       "backend events", int(layer["events"].get("backend_events", 0)))
+                if "failure_controls" in layer:
+                    safe = ("rank", "shard", "clean_a", "clean_b", "dirty_a", "dirty_b", "busy_a",
+                            "busy_b", "dirty_sum", "sticky_flags", "cutoff", "materialization_error",
+                            "response_error", "history_error", "selection_error", "delivery_error",
+                            "prior_error", "flush_error")
+                    print("Failure controls", {k: int(v) for k, v in layer["failure_controls"].items()
+                                               if k in safe})
         return
     phases = ("driver_entry", "reset_round", "candidate_s1_s5", "candidate_exit",
               "final_freeze_and_retire_banks", "final_compaction_and_routing_dispatch",

@@ -435,7 +435,12 @@ def prepare_graph_search(graph, goal, *args, **options):
     For directed graphs, call session.search(vertex_id). The returned
     moves index outgoing rows in original order. Use graph.vertex_path
     to recover the vertex list. For permutations use a logical byte root.
+    A directed graph defaults to a single answer unless a caller requested
+    raw hits, a different stop rule or an explicit collection policy.
     """
+    if isinstance(graph, AdjacencyGraph) and not any(
+            key in options for key in ("solution_mode", "stop_on_found", "solved_capacity")):
+        options["solution_mode"] = "first"
     return prepare_permutation_search(graph, goal, *args, **options)
 
 
@@ -488,8 +493,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     unique replayed paths reaches ``max_collected_solutions`` or the search
     has processed ``collect_extra_depths`` forward depths after its first hit.
     ``solved_capacity`` separately bounds the raw hits on each rank. In
-    bounded collect it applies per depth. Explicit solution modes default
-    to 1024 entries per rank. With ``solution_mode=None`` the default is 128.
+    bounded collect it applies per depth. For a directed graph, automatic
+    first stores just the rank winner and counts all its attempted hits.
+    Other explicit solution modes default to 1024 entries per rank. With
+    ``solution_mode=None`` the default is 128.
     Unspecified geometry is sized from the beam, mesh and local/peer reserve.
     Fresh preparations can reuse matched complete requests on this process,
     while the corresponding in-memory result histories are alive. Only a
@@ -586,8 +593,11 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         # CUDA's multirank dispatcher checks the global stop after draining
         # the depth. Legacy callers still use their own ring-level policy.
         stop_on_found = first and mesh.size == 1
+    # Directed in-degree (including parallel arcs) is not bounded by the
+    # number of move columns. Keep one rank winner in a physical record tile.
+    reduce_first = explicit and first and solved_capacity is None
     if solved_capacity is None:
-        solved_capacity = 1024 if solution_mode is not None else 128
+        solved_capacity = 128 if reduce_first or solution_mode is None else 1024
     if (type(solved_capacity) is not int or not 128 <= solved_capacity < 1 << 31
             or solved_capacity % 128):
         raise ValueError('solved_capacity must be a positive multiple of 128 within signed32')
@@ -679,6 +689,19 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         score_layout = None
 
     reuse_pin, sparse_pin = reuse_frontier, sparse_s2
+    routed_bounds = {}
+
+    def certify(plan):
+        # Even with all ties, a cleaned sibling has at most one copy of
+        # each destination. First use the cheap start-independent bound.
+        uniform = min(graph.max_layer_states, plan.beam_width * graph.action_images)
+        room = plan.bank_capacity - mesh.size * plan.max_live_candidates
+        if uniform > room and plan.shard_count not in routed_bounds:
+            from .beam_stream3_capacity import MAX_LOGICAL_SHARDS
+            choices = (shard_count,) if shard_count is not None else range(1, MAX_LOGICAL_SHARDS + 1)
+            routed_bounds.update(generators.routed_target_bounds(hash_rows, mesh.size, choices))
+        upper = min(uniform, routed_bounds.get(plan.shard_count, uniform))
+        return replace(plan, clean_bucket_bound=upper, reserve_certified=upper <= room)
 
     def layout(reuse_frontier, sparse_s2=sparse_s2, *,
                packed_frontier_moves=packed_frontier_moves, delivery=None):
@@ -743,6 +766,26 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             options["_hamming_comparisons"] = weights.work(state_len)["comparisons"]
         plan = plan_permutation_search_geometry(**options, weights_bytes=fixed,
                                                 _hash_tables=tuple(tables))
+        if explicit:
+            plan = certify(plan)
+            if not plan.reserve_certified:
+                # The balanced K/R/S estimate can leave both A and B
+                # occupied after request 2. Reconsider P, S and B jointly
+                # at the same K before relying on dynamic admission.
+                uniform = min(graph.max_layer_states, plan.beam_width * graph.action_images)
+                floors = {s: min(bound, uniform) for s, bound in routed_bounds.items()}
+                protected = dict(options, beam_width=plan.beam_width, _resident_bounds=floors)
+                try:
+                    plan = plan_permutation_search_geometry(**protected, weights_bytes=fixed,
+                                                            _hash_tables=tuple(tables))
+                except GeometryCapacityError:
+                    # An upper bound over every possible start can be
+                    # unattainable on this query. Preserve the checked
+                    # request-2 fallback and explicitly report that fact.
+                    pass
+                else:
+                    options = protected
+                    plan = certify(plan)
         sparse_s2 = plan.work.sparse_s2
         # The observations below identify one S2 implementation. Its
         # table is already priced in the layout, including the measured
@@ -769,7 +812,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         timing_target = _geometry_target(
             mesh, generators, goal, score_ring, () if automatic_hamming or explicit else weights,
             (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
-             stop_on_found, solution_mode, solved_capacity, reuse_frontier,
+             stop_on_found, solution_mode, solved_capacity, reduce_first, reuse_frontier,
              move_plan is not None, interpret))
         options["timing_target"] = timing_target
         return plan, options, fixed, codec, move_plan, device_generators, device_goal, zobrist, sparse_s2
@@ -830,6 +873,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         measured = plan_permutation_search_geometry(
             **(options | dict(geometry_timings=geometry_timings, _measured_only=True)),
             weights_bytes=fixed)
+    if measured is not None and explicit:
+        measured = certify(measured)
+        if plan.reserve_certified and not measured.reserve_certified:
+            measured = None
     if measured is not None:
         plan = measured
     elif _delivery_evidence is not None:
@@ -845,7 +892,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         # These settings also constrain callers of the preparation API.
         shape = scored_input(plan, options)
         scoring = (shape, score_mode, score_scale, score_max_q, zobrist_seed, radius,
-                   stop_on_found, solution_mode, solved_capacity, collect_limits, interpret)
+                   stop_on_found, solution_mode, solved_capacity, reduce_first, collect_limits, interpret)
         implementation = (plan.frontier_arena_count, sparse_s2, host_move_plan is not None)
 
         def variants():
@@ -872,7 +919,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             except GeometryCapacityError:
                 return False
             proposed, settings = trial[:2]
-            if (proposed.bank_capacity != plan.bank_capacity
+            if ((plan.reserve_certified and not proposed.reserve_certified)
+                    or proposed.bank_capacity != plan.bank_capacity
                     or proposed.frontier_capacity != plan.frontier_capacity
                     or scored_input(proposed, settings) != shape
                     or (proposed.frontier_arena_count, trial[-1], trial[4] is not None) != mode[2:]):
@@ -897,7 +945,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width, None)
         preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
         if preferred is not plan:
-            plan = replace(preferred, device_memory_budget_bytes=hbm_budget_bytes)
+            if explicit:
+                preferred = certify(preferred)
+            if not plan.reserve_certified or preferred.reserve_certified:
+                plan = replace(preferred, device_memory_budget_bytes=hbm_budget_bytes)
     ranks = plan.rank_count
     shard_count = plan.shard_count
     parents_per_slot = plan.parents_per_slot
@@ -959,6 +1010,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         clean_ready_threshold=clean_ready_threshold(
             capacity=bank_capacity, logical_shards=shard_count, stream3_batch=plan.max_live_candidates),
         dirty_trigger=max(logical_shard, batch_trigger), stop_on_found=stop_on_found,
+        reduce_first=reduce_first,
         candidate_capacity=plan.candidate_capacity, receive_capacity=plan.receive_capacity,
         bank_capacity=plan.bank_capacity, resident_reserve=plan.resident_reserve,
         shard_count=shard_count,

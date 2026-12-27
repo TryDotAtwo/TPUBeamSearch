@@ -235,12 +235,55 @@ class AdjacencyGraph:
                  and (degree <= _MAX_MOVES or edges == n * degree))
         reachable = np.zeros(n, dtype=bool)
         reachable[self.targets] = True
+        self._targets_bitmap = np.packbits(reachable, bitorder="little")
+        self._targets_bitmap.flags.writeable = False
         self.structure = AdjacencyStructure(
             n, edges, max(1, degree), max(1, int(np.count_nonzero(reachable))),
             "dense" if dense else "csr", dense_bytes, csr_bytes)
 
     def __len__(self):
         return self.shape[0]
+
+    def routed_target_bounds(self, zobrist, ranks, shard_options):
+        """Maximum distinct reachable IDs routed to a single physical bucket.
+
+        A cleaned A or B cannot contain more than this many records:
+        equal IDs have equal hashes, S4 keeps one per hash in each bank.
+        Count a target once even if it has high in-degree. This certificate
+        needs no assumption about priority ties or the balance of a vertex set.
+        """
+        from .beam_hash import host_distributions
+
+        counts = tuple(shard_options)
+        # A residue modulo m fixes the residue modulo every divisor.
+        # Count only maximal moduli. Reconstruct the others by exact folding.
+        maximal = [m for m in counts if not any(n > m and n % m == 0 for n in counts)]
+        hist = {m: np.zeros(ranks * m, np.int64) for m in maximal}
+        table = np.asarray(zobrist, np.uint32).reshape(4, -1, 256)
+        # Stream the bitmap in numpy's configured buffer units. Neither
+        # a vector of every hash nor a copy of every edge is needed.
+        block = np.getbufsize()
+        for start in range(0, self._targets_bitmap.size, block):
+            packed = self._targets_bitmap[start:start + block]
+            rel = np.flatnonzero(np.unpackbits(packed, bitorder="little"))
+            if not len(rel):
+                continue
+            codes = (8 * start + rel + 1).astype(np.uint32)
+            hashes = np.zeros((4, len(codes)), np.uint32)
+            for column in range(_ID_BYTES):
+                digit = (codes >> (8 * column)) & 255
+                hashes ^= table[:, column, :][:, digit]
+            owner, bucket = host_distributions(hashes)
+            owner %= np.uint64(ranks)
+            for m, bins in hist.items():
+                index = owner * np.uint64(m) + bucket % np.uint64(m)
+                bins += np.bincount(index.astype(np.intp), minlength=len(bins))
+
+        bounds = {}
+        for s in counts:
+            m = next(m for m in maximal if m % s == 0)
+            bounds[s] = int(hist[m].reshape(ranks, m // s, s).sum(axis=1).max())
+        return bounds
 
     def transition_table(self):
         n = self.structure.vertex_count

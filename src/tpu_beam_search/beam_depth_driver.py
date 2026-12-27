@@ -158,7 +158,8 @@ def make_sharded_search_calls(mesh, *, bins, period, clean_ready_threshold,
                               interpret=False, frontier_codec=None, paged_capacity=None,
                               s3_peer_batch_size=None, packed_move_plan=None,
                               ring_relative_payload=True, direct_word_features=False,
-                              prefer_aligned_gather=False, allow_aligned_gather=True):
+                              prefer_aligned_gather=False, allow_aligned_gather=True,
+                              reduce_first=False):
     """Build the donor-style sharded candidate and final-depth call set.
 
     Supply exactly one scorer. ``score_one_slot`` is a local device function
@@ -214,10 +215,13 @@ def make_sharded_search_calls(mesh, *, bins, period, clean_ready_threshold,
     selection_capacity=resolve_final_selection_capacity(
         max_beam_count,selection_capacity)
 
+    if reduce_first and (not isinstance(weights_example, GraphTransitions)
+                         or k1_table_example is not None or suffix_count):
+        raise ValueError("rank-first storage requires ordered immediate graph transitions")
     round_call = make_candidate_round_call(
         mesh, bins=bins, period=period,
         clean_ready_threshold=clean_ready_threshold,
-        dirty_trigger=dirty_trigger, stop_on_found=stop_on_found,
+        dirty_trigger=dirty_trigger, stop_on_found=stop_on_found, reduce_first=reduce_first,
         candidate_capacity=candidate_capacity,
         receive_capacity=receive_capacity,
         max_live_candidates=max_live_candidates,
@@ -478,12 +482,14 @@ def _read_solved_controls(round_state):
     return host
 
 
-def extract_solved_records(round_state, *, max_solution_depth, move_count):
+def extract_solved_records(round_state, *, max_solution_depth, move_count, reduce_first=False):
     """Copy the bounded solved metadata arena after a completed stop/drain.
 
     Controls are read first. The candidate/solution records move to the host
     only when the collector reports a hit, matching the donor's early-stop
     metadata copy. Overflow is returned explicitly with the retained prefix.
+    In rank-first storage count is the number of attempted hits, and only
+    the rank winner at slot zero is a stored hit.
     """
     records = round_state.solved
     if (records.ndim != 3 or records.shape[0] < 1 or records.shape[1] != 10
@@ -506,8 +512,8 @@ def extract_solved_records(round_state, *, max_solution_depth, move_count):
             raise ValueError('solved control flags must be boolean')
         if ((found == 0 and (count != 0 or did_overflow != 0))
                 or (found != 0 and count == 0)
-                or (count > capacity and did_overflow == 0)
-                or (did_overflow != 0 and count <= capacity)):
+                or (reduce_first and did_overflow)
+                or (not reduce_first and (count > capacity) != bool(did_overflow))):
             raise ValueError('inconsistent solved collector count/flags')
         attempted.append(count)
         overflow.append(bool(did_overflow))
@@ -520,7 +526,7 @@ def extract_solved_records(round_state, *, max_solution_depth, move_count):
     host_records = np.asarray(jax.device_get(records))
     hits = []
     for rank, count in enumerate(attempted):
-        live = min(count, capacity)
+        live = int(count > 0) if reduce_first else min(count, capacity)
         for index in range(live):
             item = host_records[rank, :, index]
             route = int(item[7])
@@ -868,6 +874,30 @@ def run_sharded_beam_depth(current, calls, pool, round_state,
 _SAMPLE_READY = object()
 
 
+def _failed_depth_summary(result):
+    """Read only retained controls, only after an unsuccessful timed step."""
+    final = result.final_outputs
+    if isinstance(final, FinalDepthDiagnostics):
+        return {name: int(np.max(np.asarray(jax.device_get(getattr(final, name)))))
+                for name in final._fields if name.endswith("_error")}
+    streams = result.round_state.streams
+    if not isinstance(streams.controls, jax.Array):
+        return {}
+    values, a, b, active = jax.device_get((
+        streams.controls, streams.threshold_a, streams.threshold_b, streams.threshold_active))
+    health = np.asarray(values)[..., 0].astype(np.int64)
+    clean, dirty = health[:, :, :2], health[:, :, 2:4]
+    used = clean + dirty
+    slot = np.unravel_index(used.min(axis=-1).argmax(), used.shape[:2])
+    r, s = map(int, slot)
+    selected = (a if active[r, 0, 0] == 0 else b)[r, :, 0]
+    return dict(rank=r, shard=s, clean_a=int(clean[r, s, 0]), clean_b=int(clean[r, s, 1]),
+                dirty_a=int(dirty[r, s, 0]), dirty_b=int(dirty[r, s, 1]),
+                busy_a=int(health[r, s, 4]), busy_b=int(health[r, s, 5]),
+                dirty_sum=int(dirty.sum()), sticky_flags=int(np.count_nonzero(health[:, :, 7])),
+                cutoff=int(selected[0]) if selected[1] else 0xffffffff)
+
+
 def run_sharded_search(current, calls, pool, round_state,
                        final_state_template, weights, generators, central,
                        zobrist, *, max_depth, beam, force, neutral,
@@ -892,6 +922,7 @@ def run_sharded_search(current, calls, pool, round_state,
     # arrays for a wide depth costs rings * shards * 2 * 128 words per rank.
     # Explicit session.run_depth(capture_jobs=True) still provides them.
     capture_jobs = False
+    reduce_first = getattr(calls.candidate_round, "reduce_first", False)
     sampled = False
     for _ in range(max_depth):
         if before_depth is not None:
@@ -920,6 +951,8 @@ def run_sharded_search(current, calls, pool, round_state,
             end = perf_counter()
             measured = ({} if previous_epoch is None else
                         {"consumed_rings": int(pool.next_epoch - previous_epoch)})
+            if result.status == "error":
+                measured["failure_controls"] = _failed_depth_summary(result)
             signal = on_depth(dict(
                 depth=int(current.depth), status=result.status, input_counts=before, **measured,
                 counts=tuple(map(int, current.counts)), seconds=end - started,
@@ -940,7 +973,7 @@ def run_sharded_search(current, calls, pool, round_state,
                 result.status in ('stop', 'error', 'solved_overflow'))
             solved = extract_solved_records(
                 round_state, max_solution_depth=max_solution_depth,
-                move_count=generators.shape[0])
+                move_count=generators.shape[0], reduce_first=reduce_first)
             status = result.status
             if any(solved.overflow_by_rank) and status != 'error':
                 status = 'solved_overflow'
@@ -952,7 +985,7 @@ def run_sharded_search(current, calls, pool, round_state,
                                 solution_collection.extraction())
     solved = extract_solved_records(
         round_state, max_solution_depth=current.depth,
-        move_count=generators.shape[0])
+        move_count=generators.shape[0], reduce_first=reduce_first)
     status = 'sample_limit' if sampled else 'depth_limit'
     if any(solved.overflow_by_rank):
         status = 'solved_overflow'

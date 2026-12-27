@@ -7,7 +7,8 @@ from .beam_s5_request import make_s5_request_call
 from .beam_solved_collect import pallas_collect_solved
 
 
-def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=False):
+def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=False,
+                              reduce_first=False):
     """Every rank participates, including empty, rejected and already-stop ranks.
 
     Consumes checked Stream2Batch identities, not a second parent-base input.
@@ -19,7 +20,9 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
     silently promoted to a different source policy. Counter wrap is rejected
     before append and becomes common fatal. Every rank votes after local append.
 
-    The underlying solved arena is still the small VMEM diagnostic collector;
+    The graph-only reduce_first mode keeps the first immediate hit in
+    source order while retaining every attempt in the existing counter.
+    The underlying raw arena is still the small VMEM diagnostic collector;
     this does not establish scalable HBM residency or a scratch/DMA barrier.
     """
     if local_rank is not None and (type(local_rank) is not int or not 0 <= local_rank <= 255):
@@ -65,6 +68,25 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
         tile = lambda rows: pl.BlockSpec((rows,128),lambda i:(0,i))
         def append(values):
             arena, control = values
+            if reduce_first:
+                # Ordered graph producers visit (parent, edge) in ascending
+                # order, even across ring boundaries. For a fixed rank the
+                # high edge bits follow the parent and precede the low byte.
+                # All direct hits have the same depth and goal hash, so
+                # the first live hit is also the minimum in donor order.
+                index = jnp.argmax(batch.found[0] != 0)
+                column = batch.words[:, index]
+                rank = (jax.lax.axis_index('core').astype(jnp.uint32)
+                        if local_rank is None else jnp.uint32(local_rank))
+                route = ((rank << jnp.uint32(16)) | (rank << jnp.uint32(8))
+                         | (column[7] & jnp.uint32(255)))
+                record = jnp.concatenate((column[:6], jnp.stack(
+                    (jnp.uint32(0), route, depth[0], jnp.uint32(0)))))
+                first = control[2, 0] == 0
+                arena = arena.at[:, 0].set(jnp.where(first, record, arena[:, 0]))
+                stop = control[3, 0] | (first & jnp.bool_(stop_on_found)).astype(jnp.uint32)
+                flags = jnp.stack((control[0, 0] + hits, control[1, 0], jnp.uint32(1), stop))
+                return arena, control.at[:, 0].set(flags)
             rec = pl.pallas_call(records,
                 out_shape=jax.ShapeDtypeStruct((10,n),jnp.uint32),
                 in_specs=(tile(8),pl.BlockSpec((1,)),
