@@ -124,3 +124,23 @@ Cold search took 461.505 s. The notebook used 73 distinct keys in the fresh repl
 The pressure on this run was the cost of loading a cold program. Even reducing each of the 105 remaining full transitions to the earlier GPU fraction would save about 11.1 seconds at the observed depth-six rate. Reusing the exact cache changed startup by minutes. Comparing layers from two different launches with a gap of 0.114 ms gives no reason to tune that gap further.
 
 The separate `--beam max --plan` query returned 632,123,392 rows on the named-array model, only 1,820 bytes below the reported per-rank budget. Extra XLA temporaries, physical layout and allocator loss can exceed that margin. No search ran at that width. The host side of the same estimate was also infeasible with its chosen storage, 804,362,609,784 bytes of wide links or 335,151,087,410 bytes of packed files against 393,018,310,656 bytes of RAM and 95,079,305,216 bytes of disk. The device estimate and the host conditions need separate treatment.
+
+## Host history under memory pressure
+
+The [sizing report](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/7d4fdc2a3537272b845424a85e032cba2f982aa8/cube555/portable/52131434065/v5e8) rules out both automatic storage options in that release for the entire 111-step horizon. Its estimate is 67,030,217,482 accepted rows, allowing up to Mᵈ states at depth d before the beam bound is reached. The device estimate is a separate upper target for the named allocations. A workload could stop before this many rows.
+
+The [host change](https://github.com/TryDotAtwo/TPUBeamSearch/commit/ed2f19112ebfd582d3fc23778d4f02a10b38c63d) keeps the normal asynchronous path when feasible. If the canonical wide history and a padded pending export would exceed the RAM snapshot, the planner also evaluates the same checked five-byte encoding used on disk. It can represent local parents in 27 bits, 32 possible move IDs and two three-bit rank fields. A layer with at most 2²⁶ parents per source can use the existing 26-bit file layout. Each accepted layer keeps its own decoder. The capacity test considers the entire possible parent range before choosing this encoding.
+
+| Quantity | Bytes |
+|---|---:|
+| Observed available RAM | 393,018,310,656 |
+| Observed available disk | 95,079,305,216 |
+| Canonical history at 12 bytes per row | 804,362,609,784 |
+| Packed history at 5 bytes per row | 335,151,087,410 |
+| Allowance for a wide padded transfer | 7,585,480,704 |
+| Packed history plus transfer allowance | 342,736,568,114 |
+| Remaining host budget before other overhead | 50,281,742,542 |
+
+The planned storage trade-off is 469,211,522,374 fewer bytes held in RAM in exchange for synchronous packing on the host. There is no reduction in the three-word device-to-host wire. The ordinary CLI can still use temporary files when necessary. An explicit directory always retains its file semantics. The different history schedule is excluded from the ordinary in-memory timing observations.
+
+The [hosted checks](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52134367195) apply the observed budget to the normal sizing function. They also cover equality with the byte limit, one byte less, 26- and 27-bit parent boundaries, the ordered digest against disk, a late invalid rank and restoration of the paged frontier from history. The measured host budget was replayed arithmetically without allocating hundreds of gigabytes. The host suite passed 87 tests. The same JAX donation warning about small control buffers appeared in the existing file-backed case and its new packed-memory counterpart on CPU. There is no physical timing or demonstration of device capacity at 632,123,392. The released eight-chip notebook stays pinned to its independently tested package and cache.

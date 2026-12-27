@@ -40,10 +40,10 @@ On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 trans
   substantially more than the solve. It is optional.
 * For a general labelled permutation graph create a JSON file such as
   `{"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}`.
-  Use [the same package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/fab60b8905e087407c55d4cc9e2b4dfd2241251c) without Torch or Cube555 assets on a TPU host.
+  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/ed2f19112ebfd582d3fc23778d4f02a10b38c63d) without Torch or Cube555 assets on a TPU host.
 
   ```sh
-  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/fab60b8905e087407c55d4cc9e2b4dfd2241251c.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
+  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/ed2f19112ebfd582d3fc23778d4f02a10b38c63d.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
   ```
 
   For a small interpreted example install from the repository with
@@ -121,27 +121,23 @@ session = prepare_permutation_search(
 result, solutions = session.search(start)
 ```
 
-For labelled Cube555 on eight v5e chips, the following options select the
-measured one-arena path with 30 Q outputs per parent. The scorer and
-weights use the same interface as above.
+With the trained Q scorer the automatic single-arena entry looks like this.
 
 ```python
 session = prepare_permutation_search(
     generators, goal, score_ring, weights, mesh=mesh,
     beam_width=1_048_576, max_steps=111, reuse_frontier=True,
-    packed_frontier_moves=True, sparse_s2=True, s3_peer_batch_size=4,
-    shard_count=16, parents_per_slot=512, rings_per_consume=16, final_chunk_width=4096,
 )
+print(session.geometry)
 result, solutions = session.search(start)
 ```
 
-The example pins the [measured layout](docs/TPU_R8_COMPLETION.md) and uses
-an illustrative 111-step limit. For automatic selection omit the last four
-dimensions and read `session.geometry` to see what was admitted. The
-[planner](docs/REMOTE_WORKFLOW.md#geometry-and-ordinary-search-costs) compares
-shard counts, bank capacities and ring layouts. Changing shards can change
-the traversal order for equal scores. Retain the measured settings for a
-paired reproduction.
+The [planner](docs/REMOTE_WORKFLOW.md#geometry-and-ordinary-search-costs)
+selects the shard count, A/B depth, ring size, communication windows and
+final transfer width. It checks the packed move table against the chosen
+device and available storage. The illustrative step limit is a request input.
+When reproducing a particular ordered result keep that run's geometry and
+scoring shape. Changing shards can change tie traversal.
 
 The mesh has one local axis named `core`. A generator row gives the input
 position of each output byte, so move `m` applies as `state[generators[m]]`.
@@ -161,24 +157,39 @@ move tree must fit `touch_bfs_max_entries`. Direct checks also support
 `sparse_s2=True`. State width is at most 256 bytes, and the requested
 beam/window must fit the existing A/B plan.
 
-For a long search, accepted history can live in files rather than accumulating
-in host RAM:
+### History storage
+
+Both the CLI and `session.search(start)` account for the host space visible at
+the beginning of a request. The CLI reports its choice under `history_budget`.
+
+* `ram` retains the ordinary asynchronous path, including four-byte links on
+  meshes where the complete device record fits in one word.
+* `packed_ram` keeps five bytes per accepted record when wide links exceed
+  available RAM and the packed horizon fits. It retains every parent, source,
+  owner and move. The three-word device export stays unchanged. Each rank is
+  validated and packed in chunks before publication. This mode requires the
+  source-local parent to fit 27 bits, both ranks to fit three bits each and
+  the move to fit five bits. Sparse replay decodes only requested records.
+* The CLI can fall back to `temporary` files if memory is insufficient.
+  An explicit `--history-dir` or Python directory selects `persistent`.
+  The Python API never creates temporary spill files by itself.
 
 ```python
 result, solutions = session.search(start, history_directory="/path/to/history")
 print(result.published.history.directory)
 ```
 
-Each search creates a unique directory. Wide history preserves the uint64
-parent and uint32 route; compact history stays in its existing uint32 form.
-The checked-device path transfers and writes bounded chunks and finishes all
-rank writes before publishing a depth. Earlier accepted files survive a failed
-write and are retained after the result is released. The caller manages their
-storage and cleanup. This option changes host storage and adds disk I/O.
-The recorded S64/K470M diagnostic layer spent 24.253 s in synchronous history
-publication, including its checks, transfer, packing and writes; this is not
-an isolated disk-throughput measurement. Omitting the option uses the RAM
-backend. The directory is a runtime input, separate from compiled geometry.
+Explicit storage creates a unique directory per search. Each accepted
+depth survives a later failed write. The caller owns retained files.
+The recorded S64/K470M diagnostic layer spent 24.253 s in synchronous
+publication including checks, transfer, packing and writes.
+
+[The host-memory revision](https://github.com/TryDotAtwo/TPUBeamSearch/commit/ed2f19112ebfd582d3fc23778d4f02a10b38c63d) is newer than the
+pinned precompiled notebook. It has a separate cache identity. For the
+current capacity calculation in a checkout use
+`uv run tpubeam.py cube555 --row 40 --beam max --max-steps 111 --plan`.
+The [measured sizing inputs](docs/research/2026-12-27-selection-audit.md#host-history-under-memory-pressure)
+show how the host and device limits differ.
 
 For one donor-ordered solution pass `solution_mode="first"`. Multi-rank
 search finishes the hit depth before choosing one winner. The ordering
