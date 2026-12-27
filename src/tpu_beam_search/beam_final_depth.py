@@ -11,7 +11,9 @@ from .beam_final_delivery import pallas_final_delivery_plan
 from .beam_final_delivery_exchange import pallas_prepare_delivery_exchange
 from .beam_final_freeze import FrozenFinalView
 from .beam_final_materialization_epochs import make_final_materialization_epochs
-from .beam_final_materialization_round import FinalMaterializationState, use_indexed_final_rows
+from .beam_final_materialization_round import (
+    FinalMaterializationState, GraphFinal, final_wire_width, use_indexed_final_rows,
+)
 from .beam_final_response import final_response_history_offset
 from .beam_checked_history_export import make_sharded_checked_history_export
 from .beam_state_width_bridge import (
@@ -117,7 +119,7 @@ def make_final_depth_call(mesh, *, state_len, move_count,
         return prepared,plan.target_counts
 
     def materialize_prepared(prepared,target_count_tile,parents,generators,state):
-        history_from_requests=joint_history(generators.shape[1])
+        history_from_requests=joint_history(final_wire_width(generators))
         chunk_width = min(final_chunk_width, prepared[0].shape[1])
         epochs=make_final_materialization_epochs(mesh,state_len=state_len,
             move_count=move_count,request_capacity=prepared[0].shape[1],
@@ -135,7 +137,7 @@ def make_final_depth_call(mesh, *, state_len, move_count,
 
     def materialize(packed,keep,error,counts,threshold,parents,generators,state):
         prepared,target_count_tile=prepare_delivery(
-            packed,keep,error,counts,history_from_requests=joint_history(generators.shape[1]))
+            packed,keep,error,counts,history_from_requests=joint_history(final_wire_width(generators)))
         state,target_counts,response_error,history_error=materialize_prepared(
             prepared,target_count_tile,parents,generators,state)
         return (state,target_counts,keep,counts,response_error,history_error,
@@ -175,7 +177,7 @@ def make_final_depth_call(mesh, *, state_len, move_count,
         if freeze is not None:
             selected, threshold, flush_error = select_frozen(
                 freeze, stream_state, beam, prior_error,
-                history_from_requests=joint_history(generators.shape[1]))
+                history_from_requests=joint_history(final_wire_width(generators)))
             outputs = materialize(*selected,threshold,parents,generators,state)
             return (*outputs,prior_error,flush_error)
 
@@ -252,11 +254,15 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
                     ranked, P('core'), ranked, ranked, ranked, ranked)
 
     def materialize_width(parents, generators):
-        source_width = max(parents.shape[-1], generators.shape[-1], state_len + 4)
+        source_width = max(parents.shape[-1], final_wire_width(generators), state_len + 4)
         return ((source_width + 127) // 128) * 128
 
     def materialize_inputs(parents, generators, final_state):
         local_parents = parents[0]
+        local_state = jax.tree.map(lambda value: value[0], final_state)
+        if isinstance(generators, GraphFinal):
+            # Lookup stays on compact birth rows. Expand only outbound responses.
+            return local_parents, generators, local_state
         kernel_width = materialize_width(parents, generators)
         indexed_rows = use_indexed_final_rows(
             final_state.frontier.shape[1], direct_local=final_birth_placement,
@@ -272,7 +278,7 @@ def make_sharded_final_depth_call(mesh, stream_round_call, *, state_specs,
                 generators, state_len=state_len, kernel_width=kernel_width,
                 interpret=interpret,
             )
-        return local_parents, local_generators, jax.tree.map(lambda value: value[0], final_state)
+        return local_parents, local_generators, local_state
 
     def rank_outputs(outputs):
         (result, target_counts, keep, counts, response_error, history_error,
