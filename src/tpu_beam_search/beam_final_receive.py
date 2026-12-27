@@ -79,14 +79,20 @@ def pallas_materialize_final_snapshots(parents,generators,snapshots,counts,error
 
 def partition_final_requests(snapshots, counts, error, target_counts, *,
                              rank, parent_capacity, move_count, include_source=False,
-                             interpret=False):
+                             interpret=False, extended_edges=False):
     """Validate the entire batch, then stably place local requests first."""
     from .beam_final_validation import pallas_validate_final_requests
 
     requests, control = pallas_compact_final_received(
         snapshots, counts, error, include_source=include_source, interpret=interpret)
+    # Extended graph records sort by (parent, source, edge). Comparing the
+    # two words against limit << 32 checks the real parent without narrowing.
+    if extended_edges:
+        bound = jnp.stack((jnp.uint32(0), jnp.asarray(parent_capacity, jnp.uint32)))
+    else:
+        bound = jnp.array([parent_capacity, 0], jnp.uint32)
     reasons = pallas_validate_final_requests(
-        requests[:4], control[0, :1], jnp.array([parent_capacity, 0], jnp.uint32),
+        requests[:4], control[0, :1], bound,
         target_counts[:1], move_count=move_count, return_counts=target_counts,
         interpret=interpret)
     bad = (control[1, 0] != 0) | jnp.any(reasons != 0)
