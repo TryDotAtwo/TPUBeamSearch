@@ -11,6 +11,9 @@ cube=(cube555 --row 40 --beam 1000 --max-steps 4 --cache-dir "$root/data" --chec
 cli=("$root/venv/bin/tpubeam")
 if jq -e '.case.export_cache' "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null; then
     "$root/venv/bin/python" "$GITHUB_WORKSPACE/ops/tpu/run_release_notebook.py" --check
+    if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
+        "$root/venv/bin/python" "$GITHUB_WORKSPACE/ops/tpu/cache_paths.py"
+    fi
     # Exercise the actual pinned wheel and the no-compatible-TPU fallback.
     cli=("$root/tools/bin/uv" run "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/tpubeam.py")
     cube+=(--cache-seed missing.zip unused incompatible)
