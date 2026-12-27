@@ -30,7 +30,8 @@ _lock = Lock()
 
 
 def _axes(plan):
-    return (plan.shard_count, plan.parents_per_slot, plan.rings_per_consume, plan.final_chunk_width)
+    return (plan.shard_count, plan.parents_per_slot, plan.rings_per_consume,
+            plan.final_chunk_width, plan.s3_peer_batch_size)
 
 
 class FirstRequest:
@@ -74,7 +75,7 @@ def choose_observed(plan, target, max_steps, limits, pins):
     """Select only from matched, resident histories of normal, fresh searches.
 
     Compare complete costs on the same inputs and horizon. Only vary
-    final chunking automatically between starts. Changing S3 shards can
+    final chunking and peer concurrency together. Changing S3 shards can
     change ties, and changing ring shapes can change S1 rounding or stop.
     Comparing links on past starts cannot justify such a change.
     """

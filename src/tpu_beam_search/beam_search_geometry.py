@@ -410,6 +410,7 @@ class PermutationSearchGeometry:
     device_memory_phases: tuple[tuple[str, int], ...] = ()
     work: LayoutWork | None = None
     retained_label_bytes_per_parent: int | None = None
+    s3_peer_batch_size: int | None = None  # normalized override, None uses mesh coordinates
 
 
 @dataclass(frozen=True)
@@ -483,7 +484,7 @@ def plan_permutation_search_geometry(
         hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False,
         geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None,
         structure=None, window_scorer=True, immediate=True, score_bins=None, score_layout=None,
-        direct_word_features=False, _measured_only=False):
+        direct_word_features=False, s3_peer_batch_size=None, _measured_only=False):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -507,6 +508,11 @@ def plan_permutation_search_geometry(
             raise ValueError(f'{name} must be in [1, {maximum}]')
     if hbm_budget_bytes is not None and (type(hbm_budget_bytes) is not int or hbm_budget_bytes <= 0):
         raise ValueError('hbm_budget_bytes must be a positive integer')
+    def valid_peer_wave(value):
+        return value is None or (type(value) is int and 1 <= value < rank_count)
+
+    if not valid_peer_wave(s3_peer_batch_size):
+        raise ValueError("s3_peer_batch_size must fit the remote peer count")
     if maximum_requested and hbm_budget_bytes is None:
         raise ValueError("beam_width='max' requires hbm_budget_bytes")
     if type(weights_bytes) is not int or weights_bytes < 0:
@@ -625,6 +631,8 @@ def plan_permutation_search_geometry(
                 or plan.frontier_capacity != frontier_capacity
                 or plan.frontier_arena_count != arena_count
                 or plan.frontier_storage_bytes_per_row != storage_width
+                or not valid_peer_wave(plan.s3_peer_batch_size)
+                or (s3_peer_batch_size is not None and plan.s3_peer_batch_size != s3_peer_batch_size)
                 or plan.shard_count not in shard_options
                 or plan.parents_per_slot not in range(alignment, last_parent + 1, alignment)
                 or plan.max_live_candidates != plan.parents_per_slot * move_count
@@ -646,6 +654,7 @@ def plan_permutation_search_geometry(
     best = None
     best_cost = None
     if chosen is not None:
+        s3_peer_batch_size = chosen.s3_peer_batch_size
         best = (chosen.shard_count, chosen.resident_reserve, chosen.parents_per_slot,
                 chosen.bank_capacity, chosen.rings_per_consume, chosen.final_chunk_width)
     else:
@@ -742,6 +751,7 @@ def plan_permutation_search_geometry(
         estimated_device_peak_bytes_per_rank=max(size for _, size in phases),
         device_memory_phases=phases,
         retained_label_bytes_per_parent=label_bytes(parents_per_slot, rings_per_consume),
+        s3_peer_batch_size=s3_peer_batch_size,
         work=_layout_work(ranks=rank_count, beam=beam_width, live_rows=live_rows,
                           moves=move_count, shards=shard_count, bank=bank_capacity,
                           parents=parents_per_slot, window=rings_per_consume,

@@ -248,6 +248,49 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     assert pick(replace(plan, device_memory_budget_bytes=122))[0] == base
 
 
+def test_measured_peer_wave_reaches_worker_without_combining_unmeasured_choices(tmp_path, monkeypatch):
+    from tpu_beam_search import beam_permutation_search as api
+    from tpu_beam_search.beam_delivery_evidence import DeliveryEvidence
+
+    devices = jax.devices("cpu")
+    if len(devices) < 8:
+        pytest.skip("eight logical devices required for host planning")
+    mesh = jax.sharding.Mesh(np.asarray(devices[:8]), ("core",))
+    built = []
+    def build(mesh, **kw):
+        built.append((kw["final_chunk_width"], kw["s3_peer_batch_size"]))
+        return object()
+
+    monkeypatch.setattr(api, "make_sharded_search_calls", build)
+    monkeypatch.setattr(api, "prepare_sharded_search_session", lambda *args, **kw: object())
+    def run(*, chunk=None, peer=None, seconds=None, signature="same"):
+        db = DeliveryEvidence(tmp_path, "same-installed-program-and-mesh")
+        app = prepare_permutation_search(
+            [[1, 0, 2], [0, 2, 1]], [0, 1, 2], lambda x, _: x[:, :2], (),
+            mesh=mesh, beam_width=2049, max_steps=3, final_chunk_width=chunk,
+            s3_peer_batch_size=peer, _delivery_evidence=db)
+        plan = app.geometry
+        assert built[-1] == (plan.final_chunk_width, plan.s3_peer_batch_size)
+        if seconds is not None:
+            result = dict(status="depth_limit", history_mode="ram", counts=[1] * 8,
+                          paths=[], verification={"layers": [signature]})
+            assert db.observe(plan, [("problem", [2, 1, 0])], [result], seconds,
+                              [{"allocator": {"peak_bytes_in_use": 200}}] * 8, {})
+        return built[-1]
+
+    # CPU coordinates are unavailable. The structural arm uses its
+    # implicit serial schedule. Only measured pairs can replace it.
+    base, _ = run(seconds=10.)
+    run(chunk=2 * base, seconds=6.)
+    run(peer=2, seconds=4.)
+    run(peer=3, seconds=1., signature="other")
+    assert run() == (base, 2)
+    assert run(peer=1) == (base, 1)
+    assert run(chunk=2 * base) == (2 * base, None)
+    with pytest.raises(ValueError, match="peer"):
+        run(peer=8)
+
+
 def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     from dataclasses import replace
     from tpu_beam_search.beam_delivery_evidence import FullInputEvidence, project_remaining, ready_transition
@@ -339,7 +382,7 @@ def test_mesh_capabilities_distinguish_chiplets_and_unknown_word_tiles(monkeypat
     from types import SimpleNamespace as NS
     from jax.experimental.pallas import tpu
     from tpu_beam_search.beam_hardware import chip_grid, location, tensorcore_info, word_tiles_supported
-    from tpu_beam_search.beam_remote_exchange import packed_peer_wave
+    from tpu_beam_search.beam_remote_exchange import canonical_peer_override, packed_peer_wave
 
     # Same physical coordinates, separate HBM. No marketing name is needed.
     devices = [NS(coords=(x, y, 0), core_on_chip=local, platform="tpu",
@@ -349,11 +392,14 @@ def test_mesh_capabilities_distinguish_chiplets_and_unknown_word_tiles(monkeypat
     mesh = NS(devices=np.asarray(devices), size=len(devices), abstract_mesh=abstract)
     assert len(chip_grid(devices)) == 4 and len(set(map(location, devices))) == 8
     assert packed_peer_wave(mesh) == 4
+    assert canonical_peer_override(mesh, 4) is None
+    assert canonical_peer_override(mesh, 2) == 2
     for d in devices:
         d.coords = (*d.coords, d.core_on_chip)
     assert len(chip_grid(devices)) == 4 and packed_peer_wave(mesh) == 4
     devices[-1].coords = None
     assert chip_grid(devices) is None and packed_peer_wave(mesh) == 1
+    assert canonical_peer_override(mesh, 1) == 1  # separate ready/ack slots
 
     def fields():
         assert jax.sharding.get_abstract_mesh() == abstract

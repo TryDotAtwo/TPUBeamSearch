@@ -52,6 +52,28 @@ def packed_peer_wave(mesh):
     return max(1, min(mesh.size - 1, 2 * axes))
 
 
+def _per_peer_handshake(batch, epochs, *, explicit):
+    return (explicit or batch > 1) and batch < epochs
+
+
+def canonical_peer_override(mesh, requested):
+    """Group physically identical schedules only. None denotes the mesh default.
+
+    An explicitly serial call with several peers has separate ready/ack
+    slots. The implicit serial fallback instead reuses two slots.
+    """
+    if requested is None:
+        return None
+    epochs = mesh.size - 1
+    if type(requested) is not int or not 1 <= requested <= epochs:
+        raise ValueError("s3_peer_batch_size must fit the remote peer count")
+    if (requested == packed_peer_wave(mesh) and
+            _per_peer_handshake(requested, epochs, explicit=False) ==
+            _per_peer_handshake(requested, epochs, explicit=True)):
+        return None
+    return requested
+
+
 def make_variable_exchange_call(mesh, *, capacity=128, direct_snapshots=False, packed_source=False,
                                 clear_snapshot_tail=True, peer_batch_size=None, interpret=False):
     """Exchange counts and one snapshot per peer-offset epoch.
@@ -84,7 +106,7 @@ def make_variable_exchange_call(mesh, *, capacity=128, direct_snapshots=False, p
     # Ready/ack signals from different waves can arrive out of order. DMA
     # slots are reused only after all waits, and the next sender cannot issue
     # into them until the receiver signals ready for that exact peer offset.
-    per_peer_handshake = (peer_batch_size is not None or peer_batch > 1) and peer_batch < epochs
+    per_peer_handshake = _per_peer_handshake(peer_batch, epochs, explicit=peer_batch_size is not None)
     handshake_slots = epochs if per_peer_handshake else slots
     waves = (epochs + peer_batch - 1) // peer_batch
     capacity_tiles = capacity // 128

@@ -174,6 +174,8 @@ def _parser():
     common.add_argument("--cache-stats", action="store_true",
                         help="report persistent JAX key hits and misses separately from backend loads")
     common.add_argument("--history-dir", type=Path, help="write accepted history to disk")
+    common.add_argument("--s3-peers", type=int,
+                        help="pin the number of concurrent S3 peers for a controlled comparison")
     common.add_argument("--final-chunk", type=int,
                         help="pin the final delivery width for a controlled comparison")
     common.add_argument("--timings", action="store_true", help="time each depth through history readiness")
@@ -277,7 +279,7 @@ def _run(args, events):
     session = prepare(
         moves, goal, scorer, weights, mesh=mesh,
         max_steps=args.max_steps, solution_mode="first", final_chunk_width=args.final_chunk,
-        hbm_budget_bytes=args.hbm_budget_bytes, **options)
+        hbm_budget_bytes=args.hbm_budget_bytes, s3_peer_batch_size=args.s3_peers, **options)
     program_seconds = perf_counter() - started_program
     program_events = events.counters - before_program
     result["delivery_selection"] = evidence.decision
@@ -292,7 +294,7 @@ def _run(args, events):
             plan, rings=input_rings, retained_width=retained)
     result.update(geometry=asdict(plan), setup_seconds=perf_counter() - started,
                   prepare_events=dict(events.counters),
-                  peer_wave=packed_peer_wave(mesh) if mesh.size > 1 else 0,
+                  peer_wave=(plan.s3_peer_batch_size or packed_peer_wave(mesh)) if mesh.size > 1 else 0,
                   graph=dict(orbit_sizes=list(map(len, structure.orbits)),
                              support=list(structure.supports), actions=len(names),
                              distinct_action_bound=structure.effective_actions,

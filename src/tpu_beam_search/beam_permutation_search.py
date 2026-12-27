@@ -578,6 +578,9 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     from .beam_hardware import tensorcore_info, word_tiles_supported
     from .beam_score_layout import SplitQLayout
 
+    from .beam_remote_exchange import canonical_peer_override
+    peer_pinned = s3_peer_batch_size is not None
+    s3_peer_batch_size = canonical_peer_override(mesh, s3_peer_batch_size)
     hardware = tensorcore_info(mesh)
     native_words = word_tiles_supported(hardware)
     # A host interpreter can run the tile oracle without a TPU. An
@@ -623,7 +626,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
             hbm_budget_bytes=hbm_budget_bytes,
             structure=structure, reuse_frontier=reuse_frontier,
             window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins,
-            score_layout=score_layout,
+            score_layout=score_layout, s3_peer_batch_size=s3_peer_batch_size,
             direct_word_features=bool(reuse_frontier and word_abi and codec.arithmetic is not None))
         # Direct checking admits both exact hash layouts. With a folded
         # alphabet the correction table can be smaller than the dense one.
@@ -660,7 +663,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         timing_target = _geometry_target(
             mesh, generators, goal, score_ring, weights,
             (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
-             stop_on_found, solution_mode, solved_capacity, s3_peer_batch_size, reuse_frontier,
+             stop_on_found, solution_mode, solved_capacity, reuse_frontier,
              move_plan is not None, interpret))
         options["timing_target"] = timing_target
         return plan, options, fixed, codec, move_plan, device_generators, device_goal, zobrist, sparse_s2
@@ -712,7 +715,12 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     # An unrelated or over-budget observation must not turn off passive
     # learning for this session. Recheck all actual memory and ABI limits.
     measured = None
-    if geometry_timings and timing_target is not None and geometry_timings[0].target == timing_target:
+    if (geometry_timings and timing_target is not None
+            and geometry_timings[0].target == timing_target
+            and (not peer_pinned or geometry_timings[0].geometry.s3_peer_batch_size == s3_peer_batch_size)):
+        if peer_pinned:
+            geometry_timings = tuple(t for t in geometry_timings
+                                     if t.geometry.s3_peer_batch_size == s3_peer_batch_size)
         measured = plan_permutation_search_geometry(
             **(options | dict(geometry_timings=geometry_timings, _measured_only=True)),
             weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
@@ -720,17 +728,18 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         plan = measured
     elif _delivery_evidence is not None:
         chunk = _delivery_evidence.select(
-            plan, max_steps, pinned=final_chunk_width is not None, structure=structure)
-        if chunk != plan.final_chunk_width:
+            plan, max_steps, pinned=final_chunk_width is not None or peer_pinned, structure=structure)
+        peer = _delivery_evidence.decision.get("s3_peer_batch_size", plan.s3_peer_batch_size)
+        if (chunk, peer) != (plan.final_chunk_width, plan.s3_peer_batch_size):
             # Re-enter ordinary admission with all semantic dimensions fixed.
             plan = plan_permutation_search_geometry(
                 **(options | dict(parents_per_slot=plan.parents_per_slot,
                                   shard_count=plan.shard_count,
                                   rings_per_consume=plan.rings_per_consume,
-                                  final_chunk_width=chunk)),
+                                  final_chunk_width=chunk, s3_peer_batch_size=peer)),
                 weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
-    elif expected_full_layers is None:
-        axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width)
+    elif expected_full_layers is None and not peer_pinned:
+        axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width, None)
         preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
         if preferred is not plan:
             plan = replace(preferred, device_memory_budget_bytes=hbm_budget_bytes)
@@ -806,7 +815,7 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
         bucket_count=0 if neighborhood is None else neighborhood.table.bucket_count,
         canonical_bank_tail=True, compact_histograms=True, interpret=interpret,
         frontier_codec=codec, paged_capacity=plan.frontier_capacity if reuse_frontier else None,
-        s3_peer_batch_size=s3_peer_batch_size, packed_move_plan=packed_move_plan, **score_options)
+        s3_peer_batch_size=plan.s3_peer_batch_size, packed_move_plan=packed_move_plan, **score_options)
     templates = make_sharded_search_state_templates(
         mesh, shard_count=shard_count, bank_capacity=bank_capacity,
         histogram_width=score_histogram_width(bins=bins, bank_capacity=bank_capacity, compact=True),

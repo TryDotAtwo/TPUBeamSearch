@@ -93,7 +93,8 @@ def capacity_failure_kind(exc):
 
 def _layout(plan):
     return (plan.beam_width, plan.shard_count, plan.bank_capacity, plan.parents_per_slot,
-            plan.rings_per_consume, plan.final_chunk_width, plan.frontier_arena_count)
+            plan.rings_per_consume, plan.final_chunk_width, plan.frontier_arena_count,
+            plan.s3_peer_batch_size or 0)
 
 
 def ready_transition(layer, beam):
@@ -198,19 +199,19 @@ class FullInputEvidence:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
-                db.execute("""CREATE TABLE IF NOT EXISTS committed (
+                db.execute("""CREATE TABLE IF NOT EXISTS committed_transfers (
                     program TEXT, beam INTEGER, shards INTEGER, bank_capacity INTEGER,
                     parents_per_slot INTEGER, rings_per_consume INTEGER, final_chunk INTEGER,
-                    arenas INTEGER, history_mode TEXT, replayed INTEGER, peak_bytes INTEGER,
+                    arenas INTEGER, peer_override INTEGER, history_mode TEXT, replayed INTEGER, peak_bytes INTEGER,
                     ready_median_seconds REAL, ready_layers INTEGER,
                     PRIMARY KEY (program, beam, shards, bank_capacity, parents_per_slot,
-                        rings_per_consume, final_chunk, arenas, history_mode, replayed))""")
+                        rings_per_consume, final_chunk, arenas, peer_override, history_mode, replayed))""")
                 # Preserve the entire timed observation, including its own peak.
                 # A newer untimed completion still updates last_attempt separately.
-                db.executemany("""INSERT INTO committed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                db.executemany("""INSERT INTO committed_transfers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT DO UPDATE SET peak_bytes=excluded.peak_bytes,
                     ready_median_seconds=excluded.ready_median_seconds, ready_layers=excluded.ready_layers
-                    WHERE excluded.ready_layers > 0 OR committed.ready_layers = 0""", observations)
+                    WHERE excluded.ready_layers > 0 OR committed_transfers.ready_layers = 0""", observations)
             return True
         except (OSError, sqlite3.Error):
             return False
@@ -241,16 +242,16 @@ class FullInputEvidence:
                 for field, require_replay in (("largest_committed", 0), ("largest_replayed", 1)):
                     row = db.execute("""
                         SELECT beam, shards, bank_capacity, parents_per_slot, rings_per_consume,
-                               final_chunk, arenas, history_mode, replayed, peak_bytes,
+                               final_chunk, arenas, peer_override, history_mode, replayed, peak_bytes,
                                ready_median_seconds, ready_layers
-                        FROM committed WHERE program=? AND replayed>=?
+                        FROM committed_transfers WHERE program=? AND replayed>=?
                         ORDER BY beam DESC, replayed DESC, rowid DESC LIMIT 1
                     """, (self.program, require_replay)).fetchone()
                     if row is not None:
                         entry = dict(row)
                         entry["latest_for_layout"] = latest(tuple(row[k] for k in (
                             "beam", "shards", "bank_capacity", "parents_per_slot",
-                            "rings_per_consume", "final_chunk", "arenas")))
+                            "rings_per_consume", "final_chunk", "arenas", "peer_override")))
                         budget = plan.device_memory_budget_bytes
                         entry["replayed"] = bool(entry["replayed"])
                         entry["observed_peak_within_budget"] = (
@@ -267,7 +268,7 @@ def _valid_width(width, limit):
     return type(width) is int and 128 <= width <= limit and not (width & (width - 1))
 
 
-def _choose(rows, baseline, budget, limit):
+def _choose(rows, baseline, budget, limit, ranks):
     """Pair by pre-existing inputs and cache regime before any statistics.
 
     Give each observed request one vote, not one vote per invocation. Repeated
@@ -279,26 +280,30 @@ def _choose(rows, baseline, budget, limit):
     coupling, as well as under each matched regime. This only bounds
     choices on observed support.
     """
-    by_width = defaultdict(dict)
+    # Compare whole schedules. Zero denotes the mesh default, including
+    # the implicit serial handshake on an unknown chip grid.
+    by_plan = defaultdict(dict)
+    control = baseline, 0
     blocked = set()
-    for width, case, regime, lo, hi, cost, low_peak, peak in rows:
-        if not _valid_width(width, limit):
+    for width, peer, case, regime, lo, hi, cost, low_peak, peak in rows:
+        mode = width, peer
+        if not _valid_width(width, limit) or type(peer) is not int or not 0 <= peer < ranks:
             continue
         if (not lo or lo != hi or not isfinite(cost) or cost <= 0 or
                 (budget is not None and (low_peak <= 0 or peak > budget))):
-            blocked.add(width)
+            blocked.add(mode)
             continue
-        by_width[width][case, regime] = (lo, cost)
-    reference = by_width.get(baseline)
+        by_plan[mode][case, regime] = (lo, cost)
+    reference = by_plan.get(control)
     decision = dict(method="structural", baseline=baseline, selected=baseline,
                     comparable_alternatives=0, observed_reference_cases=len(reference or ()))
-    if not reference or baseline in blocked:
+    if not reference or control in blocked:
         return decision
     best = 0.
-    for width in sorted(by_width):
-        if width == baseline or width in blocked:
+    for mode in sorted(by_plan):
+        if mode == control or mode in blocked:
             continue
-        trial = by_width[width]
+        trial = by_plan[mode]
         if trial.keys() != reference.keys():
             continue
         gains = defaultdict(list)
@@ -319,7 +324,8 @@ def _choose(rows, baseline, budget, limit):
             gain = min(v.expected_gain_seconds for v in results.values())
             if gain > best:
                 best = gain
-                decision.update(method="paired_ready_requests", selected=width,
+                decision.update(method="paired_ready_requests", selected=mode[0],
+                                s3_peer_batch_size=mode[1] or None,
                                 estimates={k: asdict(v) for k, v in results.items()})
     return decision
 
@@ -352,15 +358,15 @@ class DeliveryEvidence:
                 return baseline
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
                 rows = db.execute("""
-                    SELECT width, problem, regime, MIN(outcome), MAX(outcome),
+                    SELECT width, peer_override, problem, regime, MIN(outcome), MAX(outcome),
                            AVG(seconds), MIN(peak), MAX(peak)
-                    FROM trials WHERE scope = ? GROUP BY width, problem, regime
+                    FROM transfer_trials WHERE scope = ? GROUP BY width, peer_override, problem, regime
                 """, (self.scope,)).fetchall()
             # A staging span limits deferred writes, never the direct transfer.
             # Reuse measurements through the whole variable-width ABI. _choose
             # checks actual peaks and ordered histories before ordinary admission.
             self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
-                                    MAX_VARIABLE_CHUNK)
+                                    MAX_VARIABLE_CHUNK, plan.rank_count)
         except (OSError, ValueError, TypeError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
             return baseline
@@ -385,11 +391,12 @@ class DeliveryEvidence:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
-                db.execute("""CREATE TABLE IF NOT EXISTS trials
-                    (scope TEXT, width INTEGER, problem TEXT, regime TEXT, outcome TEXT,
-                     seconds REAL, peak INTEGER)""")
-                db.execute("INSERT INTO trials VALUES (?, ?, ?, ?, ?, ?, ?)",
-                           (self.scope, plan.final_chunk_width, problem, regime, outcome, seconds, peak))
+                db.execute("""CREATE TABLE IF NOT EXISTS transfer_trials
+                    (scope TEXT, width INTEGER, peer_override INTEGER, problem TEXT,
+                     regime TEXT, outcome TEXT, seconds REAL, peak INTEGER)""")
+                db.execute("INSERT INTO transfer_trials VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (self.scope, plan.final_chunk_width, plan.s3_peer_batch_size or 0,
+                            problem, regime, outcome, seconds, peak))
             return True
         except (OSError, sqlite3.Error):
             return False
@@ -418,7 +425,7 @@ class GatherEvidence:
                 and plan.rings_per_consume > 1):
             self.key = (target, baseline, horizon, plan.beam_width, plan.rank_count, plan.shard_count,
                         plan.bank_capacity, plan.parents_per_slot, plan.rings_per_consume,
-                        plan.frontier_capacity, plan.final_chunk_width)
+                        plan.frontier_capacity, plan.final_chunk_width, plan.s3_peer_batch_size)
 
     def available(self):
         try:
