@@ -106,6 +106,13 @@ def main(directory, output=None):
               len(order), len(groups), sum(len(g) > 1 for g in groups))
         return
     row = measure(payload, parents, ref["parents"], ref["window"])
+    import jax
+    from importlib.metadata import version
+    from tpu_beam_search.cube555_inputs import CHECKPOINT_SHA
+    chips = jax.local_devices(backend="tpu")
+    row.update(device=chips[0].device_kind, ranks=len(chips), moves=len(moves),
+               versions={p: version(p) for p in ("jax", "jaxlib", "libtpu")},
+               checkpoint=CHECKPOINT_SHA)
     keys = row["keys"]
     if len(keys) != len(children):
         raise ValueError("Wrong number of live Q keys")

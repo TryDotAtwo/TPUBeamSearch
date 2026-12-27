@@ -101,6 +101,25 @@ def run(sha, bucket, launch):
             env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
                        JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none")
             env.pop("PYTHONPATH", None)
+
+            def boundary():
+                path = root / "score_boundary.json"
+                try:
+                    step("score_boundary", [python, "-B", str(repo / "ops/tpu/score_boundary.py"),
+                         str(work), str(path)], 240, cwd=root,
+                         env=dict(env, JAX_COMPILATION_CACHE_DIR=str(root / "score-xla")))
+                    receipt["score_boundary"] = json.loads(path.read_text())
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    receipt["score_boundary"] = {"reason": type(exc).__name__}
+                    trace = root / "score_boundary.log"
+                    if trace.exists():
+                        receipt["score_diagnosis"] = trace.read_text(errors="replace")[-4096:]
+
+            if spec.get("score_only"):
+                boundary()
+                receipt.update(ok=True, stage="score_only")
+                return
+
             if spec.get("cache_replay"):
                 env.update(JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
                            JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="-1",
@@ -210,17 +229,7 @@ def run(sha, bucket, launch):
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     receipt["cache_replay"] = {"reason": type(exc).__name__}
             if spec.get("score_boundary"):
-                path = root / "score_boundary.json"
-                try:
-                    step("score_boundary", [python, "-B", str(repo / "ops/tpu/score_boundary.py"),
-                         str(work), str(path)], 240, cwd=root,
-                         env=dict(env, JAX_COMPILATION_CACHE_DIR=str(root / "score-xla")))
-                    receipt["score_boundary"] = json.loads(path.read_text())
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    receipt["score_boundary"] = {"reason": type(exc).__name__}
-                    trace = root / "score_boundary.log"
-                    if trace.exists():
-                        receipt["score_diagnosis"] = trace.read_text(errors="replace")[-4096:]
+                boundary()
             receipt.update(ok=True, stage="complete")
             return
         step("inputs", [*command, "prepare", str(work)], 240)

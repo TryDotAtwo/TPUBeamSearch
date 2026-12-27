@@ -395,6 +395,33 @@ def retrieve_seed(receipt, result, destination):
     return public
 
 
+def public_boundary(receipt, requested, out, moves):
+    # Export only integer keys, source ordinals and non-reversible comparisons.
+    ref = requested["score_boundary"]
+    boundary = receipt.get("score_boundary", {})
+    if "keys" in boundary:
+        data = select(boundary, "hidden scores input history keys winners")
+        for field in ("hidden", "scores", "input", "history"):
+            if not re.fullmatch(r"[a-f0-9]{64}", data[field]):
+                raise ValueError("Malformed boundary digest")
+        if (len(data["keys"]) != moves**2 or len(data["winners"]) != ref["unique"]
+                or any(type(x) is not int or not 0 <= x <= 307200 for x in data["keys"])
+                or any(type(x) is not int or not 0 <= x < moves**2 for x in data["winners"])):
+            raise ValueError("Unexpected one-ring score evidence")
+        data.update(layout=select(ref, "parents window shards first"),
+                    matches=[tag for tag, digest in ref["reference"].items() if digest == data["history"]])
+        out["score_boundary"] = data
+        print("Score boundary", json.dumps(data))
+    else:
+        print("Score boundary unavailable", boundary.get("reason", "missing"))
+        for line in receipt.get("score_diagnosis", "").splitlines():
+            frame = re.search(r'/([a-zA-Z0-9_]+\.py)", line (\d+), in ([a-zA-Z0-9_<>]+)', line)
+            if frame:
+                print("Boundary frame", *frame.groups())
+            if re.fullmatch(r"[A-Za-z0-9_.]+(?:Error|Exception):.*", line):
+                print("Boundary failure", line.split(":", 1)[0])
+
+
 def portable_result(receipt, destination):
     """Publish only aggregate measurements, names of replayed moves and numeric profiler summaries."""
     from controller import TYPE, ZONE, CHIPS
@@ -427,6 +454,18 @@ def portable_result(receipt, destination):
             for case in receipt["search"]["searches"]:
                 print("Last status", case["status"], case["depth"], case["counts"])
         raise RuntimeError("Installed entry did not complete")
+    if requested.get("score_only"):
+        boundary = receipt["score_boundary"]
+        out = select(boundary, "versions checkpoint device")
+        public_boundary(receipt, requested, out, boundary.get("moves", 0))
+        if (CHIPS != 1 or boundary.get("ranks") != 1 or not out.get("score_boundary")
+                or receipt["stage"] != "score_only"):
+            raise ValueError("Missing single-device score replay")
+        out.update(status="passed", variant="score-boundary", run=NAME, source=SHA,
+                   accelerator=TYPE, zone=ZONE, chips=CHIPS,
+                   provisioning=launch_request.get("provisioning", "flex-start"),
+                   elapsed_seconds=receipt["elapsed_seconds"])
+        return write_metrics(out, destination)
     raw = receipt["search"]
     geometry = raw["geometry"]
     k = requested["beam"]
@@ -552,31 +591,7 @@ def portable_result(receipt, destination):
         if requested.get("export_cache"):
             out["cache_archive"] = retrieve_seed(receipt, result, destination)
     if requested.get("score_boundary"):
-        # Export only integer keys, source ordinals and non-reversible comparisons.
-        ref = requested["score_boundary"]
-        boundary = receipt.get("score_boundary", {})
-        if "keys" in boundary:
-            data = select(boundary, "hidden scores input history keys winners")
-            for field in ("hidden", "scores", "input", "history"):
-                if not re.fullmatch(r"[a-f0-9]{64}", data[field]):
-                    raise ValueError("Malformed boundary digest")
-            moves = raw["graph"]["actions"]
-            if (len(data["keys"]) != moves**2 or len(data["winners"]) != ref["unique"]
-                    or any(type(x) is not int or not 0 <= x <= 307200 for x in data["keys"])
-                    or any(type(x) is not int or not 0 <= x < moves**2 for x in data["winners"])):
-                raise ValueError("Unexpected one-ring score evidence")
-            data.update(layout=select(ref, "parents window shards first"),
-                        matches=[tag for tag, digest in ref["reference"].items() if digest == data["history"]])
-            out["score_boundary"] = data
-            print("Score boundary", json.dumps(data))
-        else:
-            print("Score boundary unavailable", boundary.get("reason", "missing"))
-            for line in receipt.get("score_diagnosis", "").splitlines():
-                frame = re.search(r'/([a-zA-Z0-9_]+\.py)", line (\d+), in ([a-zA-Z0-9_<>]+)', line)
-                if frame:
-                    print("Boundary frame", *frame.groups())
-                if re.fullmatch(r"[A-Za-z0-9_.]+(?:Error|Exception):.*", line):
-                    print("Boundary failure", line.split(":", 1)[0])
+        public_boundary(receipt, requested, out, raw["graph"]["actions"])
     if requested.get("tune_gather"):
         data = raw.get("gather_choice", {})
         reader = select(data, "selected baseline reason input_depth checked_rows tuning_seconds build_seconds "

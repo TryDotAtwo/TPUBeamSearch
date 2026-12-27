@@ -26,7 +26,8 @@ def publish():
         target = os.environ["TPUBS_TARGET"]
         if target not in request["targets"]:
             raise ValueError("Wrong TPU target")
-        suffix, arms = "-" + target, ("search",)
+        name = "score-boundary" if request.get("case", {}).get("score_only") else "search"
+        suffix, arms = "-" + target, (name,)
     paths = [directory / f"{arm}.json" for arm in arms]
     for path in paths:
         doc = json.loads(path.read_bytes())
