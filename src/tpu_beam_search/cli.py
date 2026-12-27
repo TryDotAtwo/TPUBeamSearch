@@ -269,8 +269,9 @@ def _run(args, events):
         else:
             scorer, weights = _hamming_q, _hamming_targets(moves, goal)
             options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
-            result.update(scorer="hamming_q", distinct_hamming_targets=len(weights.values),
-                          scorer_work=weights.work(len(goal)))
+            work = weights.work(len(goal))
+            result.update(scorer="hamming_q", distinct_hamming_targets=work["targets"],
+                          scorer_work=work)
     program = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                result.get("checkpoint"), timed=None, storage=None)
     capacity = FullInputEvidence(root, program)

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from math import isfinite
+from .beam_adjacency import AdjacencyStructure
 from .beam_decision import matched_horizons
 from .beam_graph_structure import layer_bounds
 from .beam_score_layout import SplitQLayout
@@ -66,7 +67,7 @@ def _joint_history(rank_count, state_width, logical_width):
 
 
 def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, reuse_frontier,
-                       logical_width=None):
+                       logical_width=None, *, graph_final=False):
     """Return frontier bytes and the total excluding weights and resident banks."""
     if reuse_frontier:
         frontier_bytes = frontier_capacity * (CUBE555_PACKED_BYTES + 4) + frontier_capacity // 128 * 4
@@ -76,6 +77,11 @@ def _fixed_array_bytes(rank_count, move_count, state_width, frontier_capacity, r
     frontier_bytes = 2 * frontier_capacity * state_width
     history_planes = 1 if compact_final_history_allowed(rank_count, move_count, frontier_capacity) else 5
     publication_bytes = frontier_capacity * (history_planes + 2) * 4
+    # GraphFinal looks up compact parent rows directly, even on a single
+    # rank. Its five-word surplus responses are chunk-local, not an expanded
+    # parent arena. As elsewhere, this is not a compiler scratch estimate.
+    if graph_final:
+        return frontier_bytes, frontier_bytes + publication_bytes
     # DMA may stage one extra aligned parent arena. Indexed delivery stages
     # only a chunk instead. The full stored state width bounds the wire.
     kernel_width = _ceil_div(state_width, 128) * 128
@@ -117,14 +123,15 @@ def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate, 
 def _device_array_phases(*, rank_count, move_count, state_width, frontier_capacity,
                          beam_width, shards, bank, weights_bytes, reuse_frontier,
                          window_bytes=0, logical_width=None, final_chunk_width=128,
-                         edge_directory_bytes=0):
+                         edge_directory_bytes=0, graph_final=False):
     """Source-visible arrays by phase, excluding additional compiler scratch.
 
     These are admission estimates, not an allocator upper bound. In particular,
     a small named total does not prove that the compiled program fits HBM.
     """
     frontier, fixed = _fixed_array_bytes(
-        rank_count, move_count, state_width, frontier_capacity, reuse_frontier, logical_width)
+        rank_count, move_count, state_width, frontier_capacity, reuse_frontier, logical_width,
+        graph_final=graph_final)
     resident = _resident_bytes(shards, bank)
     phases = [('named_arrays', fixed + weights_bytes + resident)]
     # The next frontier only becomes live at finalization.
@@ -201,7 +208,7 @@ def _device_array_phases(*, rank_count, move_count, state_width, frontier_capaci
 def _maximum_named_beam_width(*, rank_count, move_count, state_width, parents_per_slot,
                               shard_count, hbm_budget_bytes, weights_bytes, reuse_frontier,
                               window_payload, logical_width=None, final_chunk_width=128,
-                              edge_directory_bytes=0):
+                              edge_directory_bytes=0, graph_final=False):
     """Invert actual bank intervals in global K, including partial local tiles.
 
     Within one bank and execution layout, raising K cannot shrink any
@@ -254,7 +261,8 @@ def _maximum_named_beam_width(*, rank_count, move_count, state_width, parents_pe
                         frontier_capacity=128 * _ceil_div(k, tile), beam_width=k,
                         shards=count, bank=bank, weights_bytes=weights_bytes,
                         reuse_frontier=reuse_frontier, window_bytes=payload, logical_width=logical_width,
-                        final_chunk_width=final_chunk_width, edge_directory_bytes=edge_directory_bytes)
+                        final_chunk_width=final_chunk_width, edge_directory_bytes=edge_directory_bytes,
+                        graph_final=graph_final)
                     return all(size <= hbm_budget_bytes for _, size in phases)
 
                 for left, right in ((max(transition, lower), upper), (lower, min(upper, transition))):
@@ -319,10 +327,12 @@ class LayoutWork:
     sort_retry_planes: int
     live_parents_upper_bound: int
     score_positions: int
+    hash_positions: int = 0
+    sparse_s2: bool | None = None
 
     @property
     def order(self):
-        touches = (self.score_positions + self.sort_slots * self.sort_planes +
+        touches = (self.score_positions + self.hash_positions + self.sort_slots * self.sort_planes +
                    self.admission_words + self.extent_words + self.partition_slots +
                    self.route_slots + self.s4_lane_passes + self.final_slots)
         return touches, self.windows, self.padded_parents, self.rings
@@ -397,7 +407,8 @@ def _structural_parent_counts(*, maximum, live_rows, moves, ranks, beam, shards,
 
 
 def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window,
-                 resident, bins=None, window_scorer=True, score_layout=None):
+                 resident, bins=None, window_scorer=True, score_layout=None,
+                 hash_positions=0, sparse_s2=None, hamming_comparisons=0):
     """Uncalibrated lane passes, solely for ordering unmeasured legal shapes.
 
     Include the last padded scorer window, S3 fan-out and directory tiles,
@@ -413,6 +424,9 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     # intermediate hidden matrix. Charge the output scores only once.
     score_positions = (slots * moves if score_layout is None else
                        windows * score_layout.output_positions(window * parents))
+    # The built-in scorer also exposes the number of byte comparisons
+    # after row reuse. Keep callback work opaque unless it has a contract.
+    score_positions += slots * hamming_comparisons
     live = parents * moves
     pitch = _candidate_pitch(live)
     # S3 checks a complete [shard,8,128] control block on *each*
@@ -448,7 +462,7 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     delivery = next_power_of_two(min(beam, scan))
     return LayoutWork(rings, windows, slots, slots * moves, planes, rings * pitch,
                       admission, extents, partition, route, width, merge, scan + delivery,
-                      prefix_bits, retry_planes, live_rows, score_positions)
+                      prefix_bits, retry_planes, live_rows, score_positions, hash_positions, sparse_s2)
 
 
 def _input_envelope(beam, moves, depth, structure=None):
@@ -564,7 +578,8 @@ def plan_permutation_search_geometry(
         hbm_budget_bytes=None, weights_bytes=0, reuse_frontier=False,
         geometry_timings=(), timing_target=None, forward_depth=None, expected_full_layers=None,
         structure=None, window_scorer=True, immediate=True, score_bins=None, score_layout=None,
-        direct_word_features=False, s3_peer_batch_size=None, _measured_only=False):
+        direct_word_features=False, s3_peer_batch_size=None, _measured_only=False,
+        _hash_tables=(), _hamming_comparisons=0):
     """Plan balanced storage, with the full local and peer envelope per slot.
 
     The reserve sizes storage for a balanced beam. The runtime still checks
@@ -632,16 +647,30 @@ def plan_permutation_search_geometry(
             type(final_chunk_width) is not int or final_chunk_width < 128
             or final_chunk_width & (final_chunk_width - 1)):
         raise ValueError('final_chunk_width must be a power of two of at least 128')
+    # Both dense and CSR adjacency use GraphFinal. A zero directory
+    # alone cannot distinguish dense graph lookup from permutations.
+    graph_final = isinstance(structure, AdjacencyStructure)
+    # Tables are live in every stage. Reserve the smallest legal
+    # representation for inverse sizing. Re-admit alternatives with the
+    # exact difference even if a narrower window or chunk is needed.
+    tables = _hash_tables or ((None, 0),)
+    min_table = min(size for _, size in tables)
+    weights_bytes += min_table
     edge_directory_bytes = getattr(structure, "edge_directory_bytes_per_parent", 0)
-    if maximum_requested:
-        # Without a pin, the smallest wire tile is sufficient to prove
-        # feasibility. Forward planning can widen it using remaining space.
-        beam_width = _maximum_named_beam_width(
+
+    def maximum_named_width():
+        # Use the same representation for a 'max' query and a numeric
+        # refusal. An unpinned transfer can start at one wire tile.
+        return _maximum_named_beam_width(
             rank_count=rank_count, move_count=move_count, state_width=state_width,
             parents_per_slot=parents_per_slot, shard_count=shard_count,
             hbm_budget_bytes=hbm_budget_bytes, weights_bytes=weights_bytes, reuse_frontier=reuse_frontier,
             window_payload=minimum_payload, logical_width=logical_width,
-            final_chunk_width=final_chunk_width or 128, edge_directory_bytes=edge_directory_bytes)
+            final_chunk_width=final_chunk_width or 128, edge_directory_bytes=edge_directory_bytes,
+            graph_final=graph_final)
+
+    if maximum_requested:
+        beam_width = maximum_named_width()
 
     local_beam = _ceil_div(beam_width, rank_count)
     # Estimate work from a common-depth frontier. Do not narrow K, its
@@ -663,7 +692,8 @@ def plan_permutation_search_geometry(
     arena_count = 1 if reuse_frontier else 2
     storage_width = CUBE555_PACKED_BYTES if reuse_frontier else state_width
     frontier_bytes, fixed_array_bytes = _fixed_array_bytes(
-        rank_count, move_count, state_width, frontier_capacity, reuse_frontier, logical_width)
+        rank_count, move_count, state_width, frontier_capacity, reuse_frontier, logical_width,
+        graph_final=graph_final)
     fixed_bytes = fixed_array_bytes + weights_bytes
     if hbm_budget_bytes is not None and frontier_bytes + weights_bytes > hbm_budget_bytes:
         layout = 'the packed frontier' if reuse_frontier else 'the two padded frontiers'
@@ -692,7 +722,7 @@ def plan_permutation_search_geometry(
     phase_refusal = None
     peaks = {}
 
-    def admitted(shards, parents, window, transfer=final_chunk_width):
+    def admitted(shards, parents, window, transfer=final_chunk_width, *, extra=0):
         nonlocal phase_refusal
         resident = _ceil_div(frontier_capacity, shards)
         bank = max(128, next_power_of_two(resident + wave_per_parent * parents))
@@ -712,9 +742,10 @@ def plan_permutation_search_geometry(
                     shards=shards, bank=bank, weights_bytes=weights_bytes,
                     reuse_frontier=reuse_frontier, window_bytes=window_bytes,
                     logical_width=logical_width, final_chunk_width=chunk,
-                    edge_directory_bytes=edge_directory_bytes)
+                    edge_directory_bytes=edge_directory_bytes, graph_final=graph_final)
                 peaks[key] = max(phases, key=lambda phase: phase[1])
-            peak = peaks[key]
+            phase, base = peaks[key]
+            peak = phase, base + extra
             if hbm_budget_bytes is None or peak[1] <= hbm_budget_bytes:
                 return resident, bank, peak[1], chunk
             # Only these two phase estimates can shrink with the transfer.
@@ -726,6 +757,43 @@ def plan_permutation_search_geometry(
             if phase_refusal is None or peak[1] < phase_refusal[1]:
                 phase_refusal = peak
             return None
+
+    def size_window(shards, parents, extra):
+        rings = _ceil_div(live_rows, parents)
+        window = rings_per_consume or _window_size(rings)
+        bounds = admitted(shards, parents, window, extra=extra)
+        if bounds is None and rings_per_consume is None and window > 1:
+            # Within one bank the reserved payload is monotone in W.
+            # Keep as few dispatches and as little padding as possible.
+            if admitted(shards, parents, 1, extra=extra) is not None:
+                lo, hi = 1, window - 1
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if admitted(shards, parents, mid, extra=extra) is None:
+                        hi = mid - 1
+                    else:
+                        lo = mid
+                window = _ceil_div(rings, _ceil_div(rings, lo))
+                bounds = admitted(shards, parents, window, extra=extra)
+        return window, bounds
+
+    def work_for(shards, bank, parents, window, resident, sparse):
+        rings = _ceil_div(live_rows, parents)
+        if graph_final:
+            # One lookup per byte of an encoded vertex, on the actual
+            # 128-rounded producer width, before masking absent edges.
+            calls = _ceil_div(rings, window) * window if window_scorer else rings
+            positions = calls * _ceil_div(parents * move_count, 128) * 128 * logical_width
+        elif sparse is not None:
+            positions = structure.s2_positions(
+                state_width, parents, window, window_scorer=window_scorer, rings=rings)[int(sparse)]
+        else:
+            positions = 0
+        return _layout_work(
+            ranks=rank_count, beam=beam_width, live_rows=live_rows, moves=move_count,
+            shards=shards, bank=bank, parents=parents, window=window, resident=resident,
+            bins=score_bins, window_scorer=window_scorer, score_layout=score_layout,
+            hash_positions=positions, sparse_s2=sparse, hamming_comparisons=_hamming_comparisons)
 
     def viable(timing):
         plan = timing.geometry
@@ -757,6 +825,12 @@ def plan_permutation_search_geometry(
     best = None
     best_cost = None
     if chosen is not None:
+        # A timing target is bound to one hash mode at preparation.
+        if len(tables) != 1:
+            raise ValueError("measured geometry requires a bound S2 representation")
+        best_extra = 0
+        best_work = work_for(chosen.shard_count, chosen.bank_capacity, chosen.parents_per_slot,
+                             chosen.rings_per_consume, chosen.resident_reserve, tables[0][0])
         s3_peer_batch_size = chosen.s3_peer_batch_size
         best = (chosen.shard_count, chosen.resident_reserve, chosen.parents_per_slot,
                 chosen.bank_capacity, chosen.rings_per_consume, chosen.final_chunk_width)
@@ -781,32 +855,21 @@ def plan_permutation_search_geometry(
                     admission = rings * shards * 8 * 128
                     if admission + live_rows * move_count > best_cost[0]:
                         break
-                window = rings_per_consume or _window_size(rings)
-                bounds = admitted(shards, parents, window)
-                if bounds is None and rings_per_consume is None and window > 1:
-                    # Within one bank the reserved payload is monotone in W.
-                    # Keep as few dispatches and as little padding as possible.
-                    if admitted(shards, parents, 1) is not None:
-                        lo, hi = 1, window - 1
-                        while lo < hi:
-                            mid = (lo + hi + 1) // 2
-                            if admitted(shards, parents, mid) is None:
-                                hi = mid - 1
-                            else:
-                                lo = mid
-                        window = _ceil_div(rings, _ceil_div(rings, lo))
-                        bounds = admitted(shards, parents, window)
-                if bounds is None:
-                    continue
-                resident, bank, peak, chunk = bounds
-                work = _layout_work(
-                    ranks=rank_count, beam=beam_width, live_rows=live_rows, moves=move_count,
-                    shards=shards, bank=bank, parents=parents, window=window, resident=resident,
-                    bins=score_bins, window_scorer=window_scorer, score_layout=score_layout)
-                cost = (*work.order, peak, shards, parents)
-                if best_cost is None or cost < best_cost:
-                    best = shards, resident, parents, bank, window, chunk
-                    best_cost = cost
+                # At fixed ring count and pitch the extra S2 positions
+                # are nondecreasing in P for each table. Their lower
+                # envelope preserves the structural parent breakpoints.
+                for sparse, size in tables:
+                    extra = size - min_table
+                    window, bounds = size_window(shards, parents, extra)
+                    if bounds is None:
+                        continue
+                    resident, bank, peak, chunk = bounds
+                    work = work_for(shards, bank, parents, window, resident, sparse)
+                    cost = (*work.order, peak, shards, parents)
+                    if best_cost is None or cost < best_cost:
+                        best = shards, resident, parents, bank, window, chunk
+                        best_cost = cost
+                        best_extra, best_work = extra, work
     if best is None:
         budget = '' if hbm_budget_bytes is None else f' within {hbm_budget_bytes:,} bytes per rank'
         reason = (
@@ -824,12 +887,7 @@ def plan_permutation_search_geometry(
                        f'{phase_refusal[1]:,} bytes per rank')
         if hbm_budget_bytes is not None and not maximum_requested:
             try:
-                estimate = _maximum_named_beam_width(
-                    rank_count=rank_count, move_count=move_count, state_width=state_width,
-                    parents_per_slot=parents_per_slot, shard_count=shard_count,
-                    hbm_budget_bytes=hbm_budget_bytes, weights_bytes=weights_bytes,
-                    reuse_frontier=reuse_frontier, window_payload=minimum_payload,
-                    logical_width=logical_width, final_chunk_width=final_chunk_width or 128)
+                estimate = maximum_named_width()
             except ValueError:
                 # Retain the original refusal when even the minimum layout cannot fit.
                 pass
@@ -852,14 +910,15 @@ def plan_permutation_search_geometry(
         max_live_candidates=max_live, bank_capacity=bank_capacity,
         resident_reserve=resident_reserve)
 
-    core_bytes = fixed_bytes + _resident_bytes(shard_count, bank_capacity)
+    core_bytes = fixed_bytes + best_extra + _resident_bytes(shard_count, bank_capacity)
     phases = _device_array_phases(
         rank_count=rank_count, move_count=move_count, state_width=state_width,
         frontier_capacity=frontier_capacity, beam_width=beam_width,
-        shards=shard_count, bank=bank_capacity, weights_bytes=weights_bytes,
+        shards=shard_count, bank=bank_capacity, weights_bytes=weights_bytes + best_extra,
         reuse_frontier=reuse_frontier,
         window_bytes=payload(parents_per_slot, rings_per_consume), logical_width=logical_width,
-        final_chunk_width=final_chunk_width, edge_directory_bytes=edge_directory_bytes)
+        final_chunk_width=final_chunk_width, edge_directory_bytes=edge_directory_bytes,
+        graph_final=graph_final)
     deferred = 0
     if reuse_frontier and rank_count > 1:
         # Deficit ranks can postpone retirement without increasing the
@@ -888,8 +947,4 @@ def plan_permutation_search_geometry(
         device_memory_phases=phases, deferred_response_rows=deferred,
         retained_label_bytes_per_parent=label_bytes(parents_per_slot, rings_per_consume),
         s3_peer_batch_size=s3_peer_batch_size,
-        work=_layout_work(ranks=rank_count, beam=beam_width, live_rows=live_rows,
-                          moves=move_count, shards=shard_count, bank=bank_capacity,
-                          parents=parents_per_slot, window=rings_per_consume,
-                          resident=resident_reserve, bins=score_bins, window_scorer=window_scorer,
-                          score_layout=score_layout))
+        work=best_work)

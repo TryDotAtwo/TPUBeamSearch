@@ -127,7 +127,12 @@ def test_structural_parent_breakpoints_preserve_exhaustive_choice(monkeypatch):
     # 1027 to 1024. The budget allows only one ring per window here.
     single = plan_permutation_search_geometry(**args, parents_per_slot=563, shard_count=1,
                                               rings_per_consume=1)
-    args["hbm_budget_bytes"] = single.estimated_device_peak_bytes_per_rank
+    # Include both physical hash shapes throughout the pruning proof.
+    # This geometry deliberately budgets the smaller table.
+    dense_bytes = 4 * 48 * (int(goal.max()) + 1) * 4
+    args["_hash_tables"] = ((False, dense_bytes), (True, structure.delta_bytes))
+    args["hbm_budget_bytes"] = single.estimated_device_peak_bytes_per_rank + min(
+        dense_bytes, structure.delta_bytes)
     evaluated = []
     work = geometry._layout_work
 
@@ -307,6 +312,25 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     assert add(base // 2, [2, 1], 4., target=normal)
     assert pick(target=normal)[0] == base // 2
     assert pick(target=sample)[0] == base
+
+    def add_sample(target, width, seconds, **overrides):
+        measured = DeliveryEvidence(tmp_path, target)
+        chosen = replace(plan, final_chunk_width=width)
+        measured.select(chosen, 11, pinned=True)
+        last = dict(status="published", depth=10, counts=[512], input_counts=[512],
+                    seconds=1., traced=False, events={})
+        last.update(overrides)
+        saved = dict(status="sample_limit", history_mode="ram", depth=10, counts=[512], paths=[],
+                     layers=[last], verification=dict(final_rows=512, layers=list(range(10))))
+        return measured.observe(chosen, [("problem", [2, 1])], [saved], seconds,
+                                [{"allocator": {"peak_bytes_in_use": 123}}], {})
+
+    assert not add_sample(normal, base, 9.)
+    assert not add_sample(sample, base, 9., events={"backend_events": 1})
+    assert add_sample(sample, base, 9.)
+    assert add_sample(sample, base // 4, 3.)
+    assert DeliveryEvidence(tmp_path, sample).select(plan, 11, pinned=False) == base // 4
+    assert DeliveryEvidence(tmp_path, normal).select(plan, 11, pinned=False) == base
     assert report["estimates"]["no_hits"]["expected_gain_seconds"] == 2.
     assert pick(target="other")[0] == base
     assert pick(replace(plan, device_memory_budget_bytes=122))[0] == base
@@ -1611,6 +1635,9 @@ def test_scalar_s2_pads_one_parent_tile_per_ring_before_admission():
 
     scalar, q = session("scalar_children"), session("parent_q")
     assert not scalar.sparse_s2 and q.sparse_s2
+    assert q.geometry.work.hash_positions == 128 * (80 + 128)
+    assert scalar.geometry.work.hash_positions == 2 * 128 * 80
+    assert scalar.geometry.work.sparse_s2 is False and q.geometry.work.sparse_s2 is True
     assert q.structure.s2_positions(80, 8, 16) == (163840, 26624)
     assert scalar.structure.s2_positions(80, 8, 16, window_scorer=False) == (163840, 425984)
     # The tail ring reuses an existing result only on the scalar path.
@@ -1943,6 +1970,29 @@ def test_orbits_bound_growth_without_dropping_labelled_actions():
     inputs = np.stack([goal256, goal256[::-1], goal256[moves[0]], goal256[moves[-2]]])
     actual = jax.jit(_hamming_q)(jnp.asarray(inputs), sparse_q)
     np.testing.assert_array_equal(actual, np.count_nonzero(inputs[:, moves] != goal256, axis=2))
+
+    # One global permutation should not inflate every local comparison.
+    # A repeated action checks composition with the original restore table.
+    labels64 = np.arange(64, dtype=np.uint8)
+    local = np.tile(labels64.astype(np.int32), (8, 1))
+    for i in range(len(local)):
+        local[i, 2*i:2*i+2] = [2*i+1, 2*i]
+    wide = np.roll(labels64, 1)[None, :]
+    actions64 = np.concatenate((local[:4], wide, local[4:], local[:1]))
+    mixed = _hamming_targets(actions64, labels64)
+    work = mixed.work(64)
+    assert (work["method"], work["delta_targets"], work["dense_targets"]) == ("mixed", 8, 1)
+    assert work["comparisons"] == 2 * 64 + 2 * 8 * 2
+    assert work["table_bytes"] == sum(x.nbytes for x in jax.tree.leaves(mixed)) == 200
+    parents64 = np.stack((labels64, labels64[::-1], labels64[local[1]], np.roll(labels64, -1)))
+    np.testing.assert_array_equal(jax.jit(_hamming_q)(jnp.asarray(parents64), mixed),
+                                  np.count_nonzero(parents64[:, actions64] != labels64, axis=2))
+    # Leading outlier with no duplicates can retain order without a gather.
+    ordered = np.concatenate((wide, local))
+    direct = _hamming_targets(ordered, labels64)
+    assert direct.restore is None and direct.work(64)["table_bytes"] == 160
+    np.testing.assert_array_equal(_hamming_q(jnp.asarray(parents64), direct),
+                                  np.count_nonzero(parents64[:, ordered] != labels64, axis=2))
     plan = plan_permutation_search_geometry(rank_count=1, beam_width=1 << 20,
                                             move_count=3, state_width=16)
     assert _choose(plan, actions=3, depth=100, explicit=False, ram=None, disk=None,

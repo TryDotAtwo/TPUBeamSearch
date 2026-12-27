@@ -478,8 +478,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     configured score range.
     The total move budget and optional K1 radius are fixed across searches.
     The K1 entry limit bounds the full inverse move tree. With sparse_s2=None,
-    direct goal checks admit the smaller exact table first and prefer less
-    padded position work when both fit. Explicit True/False pins the method.
+    the planner ranks both exact hash layouts jointly with each admitted
+    producer shape and table size. Explicit True/False pins the method.
     Explicit ``solution_mode='first'`` or ``'collect'`` takes precedence over
     ``stop_on_found``. First returns one replayed path. Multiple ranks drain
     the first successful depth and choose by total length, parent, route,
@@ -553,11 +553,11 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         if reuse_frontier is False:
             raise ValueError('packed_frontier_moves requires reuse_frontier')
         reuse_frontier = True
+    from .beam_hamming import HammingTargets, hamming_q, hamming_targets
     automatic_hamming = score_ring is None
     if automatic_hamming:
         if weights is not None or score_mode != 'parent_q':
             raise ValueError('specify a scorer for custom weights or scalar children')
-        from .beam_hamming import hamming_q, hamming_targets
         score_ring = hamming_q
         weights = hamming_targets(generators, goal)
     if not callable(score_ring):
@@ -734,23 +734,25 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         # alphabet the correction table can be smaller than the dense one.
         # Neither implementation may veto the other before planning, including
         # the inverse (beam='max') query. K1 lookup requires dense hashes.
-        automatic = sparse_s2 is None and not radius
-        table = (min(structure.delta_bytes, zobrist.nbytes) if automatic else
-                 structure.delta_bytes if sparse_s2 else zobrist.nbytes)
-        plan = plan_permutation_search_geometry(**options, weights_bytes=fixed + table)
+        tables = [(False, zobrist.nbytes)]
+        if not explicit and not radius and sparse_s2 is not False:
+            tables.append((True, structure.delta_bytes))
+            if sparse_s2:
+                tables.pop(0)
+        if score_mode == "parent_q" and score_ring is hamming_q and isinstance(weights, HammingTargets):
+            options["_hamming_comparisons"] = weights.work(state_len)["comparisons"]
+        plan = plan_permutation_search_geometry(**options, weights_bytes=fixed,
+                                                _hash_tables=tuple(tables))
+        sparse_s2 = plan.work.sparse_s2
+        # The observations below identify one S2 implementation. Its
+        # table is already priced in the layout, including the measured
+        # shape's next admission with the actual retained move plan.
+        options["_hash_tables"] = tuple(t for t in tables if t[0] == sparse_s2)
         room = (float("inf") if hbm_budget_bytes is None else
                 hbm_budget_bytes - plan.estimated_device_peak_bytes_per_rank)
-        if automatic:
-            dense, delta = structure.s2_positions(
-                state_width, plan.parents_per_slot, plan.rings_per_consume,
-                window_scorer=options["window_scorer"], rings=plan.work.rings)
-            sparse_s2 = (zobrist.nbytes > table + room or
-                         (structure.delta_bytes <= table + room and delta < dense))
-        else:
-            sparse_s2 = bool(sparse_s2)
-        extra = (structure.delta_bytes if sparse_s2 else zobrist.nbytes) - table
+        extra = 0
         if packed_frontier_moves is None and move_plan is not None:
-            if extra + move_bytes <= room:
+            if move_bytes <= room:
                 fixed += move_bytes
                 extra += move_bytes
             else:
@@ -827,12 +829,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                                      if t.geometry.s3_peer_batch_size == s3_peer_batch_size)
         measured = plan_permutation_search_geometry(
             **(options | dict(geometry_timings=geometry_timings, _measured_only=True)),
-            weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+            weights_bytes=fixed)
     if measured is not None:
         plan = measured
     elif _delivery_evidence is not None:
-        from .beam_hamming import hamming_q
-
         def scored_input(geometry, settings):
             # Hamming sums at most 256 exact byte mismatches after slicing
             # the logical row. For other scorers keep both pre-slice widths:

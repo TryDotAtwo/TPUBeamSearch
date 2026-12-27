@@ -1,8 +1,29 @@
 """Exact integer Hamming Q for a labelled permutation action."""
+from dataclasses import dataclass
+from functools import partial
 from typing import NamedTuple
 
+from jax.tree_util import register_dataclass
 import jax.numpy as jnp
 import numpy as np
+
+
+@partial(register_dataclass, data_fields=("delta", "dense"), meta_fields=("dense_first",))
+@dataclass(frozen=True)
+class _MixedRows:
+    delta: object
+    dense: object
+    dense_first: bool
+
+    def __len__(self):
+        return self.delta.shape[0] + self.dense.shape[0]
+
+
+def _cost(n, width, corrected, stride):
+    """Logical comparisons (= uint8 table bytes) and state operands per parent."""
+    direct = (n - corrected) * width + (width if corrected else 0)
+    # One indexed state byte serves both comparisons in a correction.
+    return direct + 2 * corrected * stride, direct + corrected * stride
 
 
 class HammingTargets(NamedTuple):
@@ -13,10 +34,60 @@ class HammingTargets(NamedTuple):
 
     def work(self, width):
         """Logical byte comparisons per parent, independent of XLA tiling."""
-        n, stride = self.values.shape
-        return dict(method="column_delta" if self.reference is not None else "dense",
-                    comparisons=width + 2 * n * stride if self.reference is not None else n * width,
-                    dense_comparisons=n * width, targets=n, positions_per_target=stride)
+        n = len(self.values)
+        k, stride = self.columns.shape if self.columns is not None else (0, width)
+        comparisons, reads = _cost(n, width, k, stride)
+        method = "column_delta" if k else "dense"
+        if isinstance(self.values, _MixedRows):
+            method = "mixed"
+        return dict(method=method, comparisons=comparisons, dense_comparisons=n * width,
+                    targets=n, positions_per_target=stride, delta_targets=k, dense_targets=n - k,
+                    state_operands=reads,
+                    table_bytes=comparisons + (0 if self.restore is None else self.restore.nbytes))
+
+
+def _partition(support, width, restore):
+    """Choose at most one correction shape and one direct shape for a fixed base.
+
+    Keep the previous best single table unless fewer comparisons fit both
+    its retained bytes and its logical state operand count. These bounds
+    make no claim about XLA fusion, physical traffic or time on a chip.
+    """
+    n = len(support)
+    stride = int(support.max())
+    uniform = _cost(n, width, n, stride)
+    budget, operands = uniform if uniform[0] < n * width else (n * width, n * width)
+    existing = 0 if restore is None else restore.nbytes
+    best = (budget, budget + existing)
+    split = None
+
+    def offer(k, t, *, dense_first=False, reorder=False):
+        nonlocal best, split
+        if not k:
+            return
+        comparisons, reads = _cost(n, width, k, t)
+        # Reuse a duplicate-action map by composition. Only a newly
+        # introduced gather needs another int32 per original action.
+        index_bytes = n * np.dtype(np.int32).itemsize if reorder and restore is None else existing
+        stored = comparisons + index_bytes
+        if comparisons >= budget or reads > operands or stored > budget + existing:
+            return
+        if (comparisons, stored) < best:
+            best = comparisons, stored
+            split = k, t, dense_first, reorder
+
+    # At fixed t with 2*t < width, adding another eligible row reduces
+    # comparisons, operands and bytes. Try all such rows together, plus
+    # maximal contiguous end groups which need no new restore table.
+    for t in map(int, np.unique(support)[:-1]):
+        if 2 * t >= width:
+            break
+        direct = support > t
+        if restore is None:
+            offer(int(direct.argmax()), t)
+            offer(int(direct[::-1].argmax()), t, dense_first=True)
+        offer(n - int(direct.sum()), t, reorder=True)
+    return split
 
 
 def hamming_targets(moves, goal):
@@ -24,7 +95,7 @@ def hamming_targets(moves, goal):
 
     For byte labels and at most 256 positions each stored position fits in
     one byte. Per-column modes minimize the total number of changed entries
-    before padding. Count the largest support on *every* row before choosing.
+    before padding. Price the actual rectangular groups after padding.
     """
     inverse = np.asarray(goal)[np.argsort(moves, axis=1)].astype(np.uint8)
     distinct, restore = np.unique(inverse, axis=0, return_inverse=True)
@@ -41,26 +112,45 @@ def hamming_targets(moves, goal):
     best = np.argmax(votes[columns, distinct], axis=0)
     base = distinct[best, columns]
     mismatch = distinct != base
-    stride = int(np.count_nonzero(mismatch, axis=1).max())
-    # Each correction needs a column and a new label, and tests the
-    # old and new equality. Compare both table bytes and comparisons
-    # against the already deduplicated dense implementation.
-    if width + 2 * n * stride >= n * width:
-        return HammingTargets(distinct, restore)
+    support = np.count_nonzero(mismatch, axis=1)
+    split = _partition(support, width, restore)
+    if split is None:
+        stride = int(support.max())
+        if width + 2 * n * stride >= n * width:
+            return HammingTargets(distinct, restore)
+    else:
+        n, stride, dense_first, reorder = split
+        if reorder:
+            small = support <= stride
+            order = np.concatenate((np.flatnonzero(small), np.flatnonzero(~small)))
+            lookup = np.argsort(order).astype(np.int32)
+            restore = lookup if restore is None else lookup[restore]
+        else:
+            small = np.arange(len(support)) < n
+            if dense_first:
+                small = small[::-1]
+        dense = distinct[~small]
+        distinct, mismatch = distinct[small], mismatch[small]
     indices = np.zeros((n, stride), np.uint8)
     values = np.full(indices.shape, base[0], np.uint8)
     row, col = np.nonzero(mismatch)
     offsets = np.cumsum(mismatch, axis=1)[row, col] - 1
     indices[row, offsets] = col
     values[row, offsets] = distinct[row, col]
+    if split is not None:
+        values = _MixedRows(values, dense, dense_first)
     return HammingTargets(values, restore, base, indices)
 
 
 def hamming_q(states, weights):
     """H(x[g], goal) = H(x, goal[g^-1]). Return keys in original move order."""
     targets, restore, base, columns = weights
+
+    def direct(rows):
+        return jnp.sum(states[:, None, :] != rows[None, :, :], axis=-1, dtype=jnp.uint32)
+
     if base is None:
-        scores = jnp.sum(states[:, None, :] != targets[None, :, :], axis=-1, dtype=jnp.uint32)
+        scores = direct(targets)
     else:
         common = jnp.sum(states != base, axis=1, dtype=jnp.int32)
         # A padding entry has old == new, even if position zero changes
@@ -68,6 +158,10 @@ def hamming_q(states, weights):
         idx = columns.astype(jnp.int32)
         x = jnp.take(states, idx, axis=1, mode="clip")
         old = jnp.take(base, idx, axis=0, mode="clip")
-        change = (x == old).astype(jnp.int32) - (x == targets).astype(jnp.int32)
+        delta = targets.delta if isinstance(targets, _MixedRows) else targets
+        change = (x == old).astype(jnp.int32) - (x == delta).astype(jnp.int32)
         scores = (common[:, None] + jnp.sum(change, axis=-1, dtype=jnp.int32)).astype(jnp.uint32)
+        if isinstance(targets, _MixedRows):
+            dense = direct(targets.dense)
+            scores = jnp.concatenate((dense, scores) if targets.dense_first else (scores, dense), axis=1)
     return scores if restore is None else jnp.take(scores, restore, axis=1, mode="clip")
