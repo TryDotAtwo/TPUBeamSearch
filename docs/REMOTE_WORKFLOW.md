@@ -34,9 +34,9 @@ The public parent-Q adapter uses logical 150-byte inputs when the Cube555 codec 
 
 The [planner](../src/tpu_beam_search/beam_search_geometry.py) enumerates aligned parent counts and legal shard counts. It derives bank capacity from balanced resident occupancy, a full local ring and all possible incoming rings. Runtime admission still proves the actual reserve under skew, including request 2. The unmeasured order estimates padded lanes, routing passes, directory and readiness work, merge spans and final scans. These are work estimates. A device budget rejects oversize named arrays and phase peaks. Compiler scratch and high-water usage require separate measurements. The live planner subtracts current allocations outside the model from each chip limit. It credits only weights already resident in the requested replicated placement. The smallest remaining budget governs a homogeneous plan. Reserved allocator capacity and high-water marks do not measure current consumption.
 
-The [ordinary entry](../src/tpu_beam_search/beam_permutation_search.py) can use two kinds of evidence.
+The [ordinary entry](../src/tpu_beam_search/beam_permutation_search.py) has separate interfaces for fresh requests, synchronized layers and installed CLI evidence. The [selection audit](research/2026-12-27-selection-audit.md) follows the graph and hardware choices from individual fields through publication.
 
-* With no timing arguments, the [observer](../src/tpu_beam_search/beam_search_observations.py) prices a fresh preparation through its first ordinary search, including the compile or cache load it incurred, verified solutions and the last accepted history transfer. It ignores the user's idle time between preparing and searching. It never launches a probe. It keeps weak references to in-memory result histories and the loaded scorer and weights. Only searches with at least one accepted K → K move are useful. Discarding either history can remove the comparison. There is no persistent tuning database.
+* With no timing arguments, the [observer](../src/tpu_beam_search/beam_search_observations.py) prices a fresh preparation through its first ordinary search, including the compile or cache load it incurred, verified solutions and the last accepted history transfer. It ignores the user's idle time between preparing and searching. It never launches a probe. It keeps weak references to in-memory result histories and the loaded scorer and weights. Only searches with at least one accepted K → K move are useful. Discarding either history can remove the comparison. This Python observer is process-local. The installed CLI has its own persistent evidence store.
 * When comparing different, already executed layouts, retain both results through the next preparation. The structural reference and an eligible alternative must cover the same start, graph, scorer and weights, device mesh, settings, depth limit, result and paths. Group repeats of the same start before estimating the expected wall-time benefit on matched inputs. The reference wins ties. A different case set makes the two alternatives incomparable. Any surviving alternative must match all ordered parent and route links, compared in bounded host chunks. The comparison adds no device transfer. The next start is unknown at preparation, so the selected shape reflects the observed requests. Pin the axes for reproducibility on a different start or tie distribution.
 * For explicit warmed evidence, pass `geometry_timings` with the reference first, bound to `session.geometry_timing_target`. Use matched synchronized full layers, identical live keys and verified outputs. Include startup costs for the next use, including compilation, loading, calibration and ramp. With an explicit `expected_full_layers`, the planner caps exposure by attainable growth and the forward budget. Otherwise a change must survive both immediate stop and the longest feasible horizon. This model remains separate from elapsed fresh-request costs.
 
@@ -53,18 +53,24 @@ order of devices, search limits, history storage and all upstream dimensions.
 An unidentifiable install, profiler, incompatible storage or missing evidence
 leaves the structural proposal in place. A cache failure never blocks a solve.
 
-A verified solve with `--verify-frontier` supplies an observation. A controlled
-alternative may pin `--final-chunk`. The next unpinned call looks for complete
-pairs with identical ordered starts and links. Charge preparation and all
-searches through delivered history, including compilation or loading. Model
-acquisition before planning and the offline frontier audit are separate.
-Average repeats within each request. The Bayesian bootstrap places one unit
-of posterior mass per observed request and preserves pairing. An alternative
-must improve the posterior mean in every matched cache regime. The weakest
-of those gains ranks the alternatives. This avoids assigning odds to an
-unknown next cache state. A singleton provides no estimate of dispersion.
-There is no startup benchmark or automatic second compilation. Without any
-compatible pair the program keeps the structural plan.
+A verified solve with `--verify-frontier` supplies an observation. A
+controlled alternative can pin `--final-chunk` and `--s3-peers`. The next
+unpinned call compares complete choices on identical ordered starts and
+links. It prices preparation through delivered history including compilation
+or loading. Model acquisition before planning and the offline frontier audit
+are separate.
+
+Average repeats within each request. The Bayesian bootstrap assigns one
+unit of posterior mass to each observed request. A feasible challenger must
+beat the control in every matched cache regime and when the fastest observed
+control is paired with the slowest observed challenger for each request.
+A singleton has no dispersion estimate. If the device failed to allocate
+the control at an equal or larger budget, an already verified alternative
+can rescue the request even when its earlier time was slower. A host error
+does not censor the control. A verified retry at the same or smaller budget
+on the same ordered inputs clears the failure. There is no startup benchmark
+or speculative compilation. No matching evidence leaves the structural
+plan in place.
 
 ### Reader calibration
 
@@ -80,7 +86,17 @@ The [pressure checks](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/5
 
 ### Hosted execution
 
-[TPUBeamSearch remote](../.github/workflows/tpu-remote.yml) runs from `codex/tpu-remote-20261226`. Source and job control stay on GitHub. The worker fetches the notebook release by its pinned URL and checks the model, puzzle and loader. A private Google Cloud Storage bucket temporarily holds driver reports. Only the two filtered JSON files can reach the public [results dataset](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results). No personal computer, SSH key or service-account key file is required.
+[TPUBeamSearch remote](../.github/workflows/tpu-remote.yml) runs from `codex/tpu-remote-20261226`. Source and job control stay on GitHub. The worker fetches the notebook release by its pinned URL and checks the model, puzzle and loader. A private Google Cloud Storage bucket temporarily holds driver reports. The [results dataset](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results) receives filtered measurements. A portable release can also include the exact executable seed verified in a clean notebook process. No personal computer, SSH key or service-account key file is required.
+
+#### Reproducing a release
+
+The [public notebook](../notebooks/cube555_portable.ipynb) pins the loader and the source it installs. The [selection audit](research/2026-12-27-selection-audit.md) links the actual programs, target scopes, history comparisons and capacity limits. The [Kaggle manifest](../notebooks/kernel-metadata.json) configures a TPU kernel. A Google Cloud run and a submission to Kaggle have separate status.
+
+For the release check the worker runs the ordinary command first. It includes a known four-move solve and a distinct scramble through one complete full-input layer. The full-history audit occurs after timing. The [notebook worker](../ops/tpu/run_release_notebook.py) then executes the notebook cells in order, with a different install root, empty writable cache and the candidate archive passed as a local file. The independent [publisher](../.github/workflows/tpu-remote.yml) uploads verified output and checks anonymous retrieval. The released settings replace the local archive path with the immutable Hub URL. Clean-process wall time therefore excludes the remote seed download. The notebook timer includes it if needed.
+
+A mismatch of target, versions or compiler flags can make a seed unusable. The [loader](../src/tpu_beam_search/beam_cache_seed.py) checks the profile before download and the archive digest before installation. JAX checks individual keys. A missing program still compiles. Compare the keys used in that invocation, not the size of the archive or the number of backend callbacks. The latter include executable loading.
+
+For a model-free test the same `search` workflow accepts a `case` with `star_positions`, `beam`, `depth` and `verify_frontier`. For example, [this request](https://github.com/TryDotAtwo/TPUBeamSearch/blob/464bfd1458a01299a77f0e75c953ca7a60dda6f8/ops/tpu/request.json) uses 256 positions, K = 64,771, three moves and complete verification. The [generator](../examples/star_transpositions.py) also works with the public `tpubeam solve` command. Each distinct ordered pair of different star transpositions gives a different 3-cycle. A repeated swap returns to the input, so the second beam should contain 1 + m(m−1) states for m actions. The start changes three distinct leaves. The unique shortest inverse visits them in reverse order. These checks concern this input only and do not enter the selector. Successful public measurements use `permutations/portable/<run>/<target>` for this workflow and `cube555/portable/<run>/<target>` for the trained model.
 
 #### Current access
 
@@ -209,11 +225,12 @@ Change [request.json](../ops/tpu/request.json) by pushing to the trusted branch.
 | `compare` | Compare published inputs and ordered history from two completed runs on GitHub Linux. Google and Hugging Face credentials are not used. |
 | `inspect` | Supply the numeric `run_id` of a submitted search and the Google project number. Read the queue and VM states and check for startup, root, control and terminal objects during or after the run. With `show_root: true` and the original `source` revision, inspect the root words and numeric timings in a completed control or terminal report. This mode never submits or deletes resources. Use `show_timings: true` with `source` for timings without the root diagnostic. The presence of a terminal object alone does not indicate success. |
 | `archive` | While the private report still exists, supply `run_id` and the original `source` commit for a comparison stopped in its candidate. Publish only its completed control with an explicit unpaired label. The failed job stays failed. No TPU is allocated. |
+| `stop` | Delete a named run's queued resource and TPU node and verify their absence. Set `previous_commit` to the branch tip before pushing, and map each selected target to the original numeric run in `stop_runs`. Use only for the authorized run. |
 | `search` | Supply a Google project number and `previous_commit` equal to the branch tip **before** this push. Only the first attempt of that push can submit the request. Check available grant and quota before submission. |
 
 For `compare`, set `reference` and `measurement` to `<dataset commit>:cube555/r8-github/<run_id>/<variant>.json` in the [results dataset](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results). Set `depths` to the timed output depths, for example `[6, 7, 8]`. The comparison checks the complete ordered input digests before those depths and history digests and rank counts across the two runs. Matching those fields alone cannot establish equivalent scoring, hardware or timing conditions.
 
-The [controller](../ops/tpu/controller.py) requests one v5litepod-8 in us-west4-a using [Flex-start](https://docs.cloud.google.com/tpu/docs/request-using-flex-start). Queue validity is 10 minutes and maximum provisioned time is one hour. Each search has a 1,500-second in-process deadline and an outer timeout. The watchdog and worker setup consume part of the same hour. The provider duration limit is a time bound. It does not establish credit coverage. The cleanup step forces deletion of the run-specific queued resource and checks both queue and VM at Google. On an interrupted controller, check `tpubs-gh-<run_id>-1` in both inventories before another submission.
+The [controller](../ops/tpu/controller.py) uses the selected targets. Each TPU API target has a name of the form `tpubs-gh-<run_id>-1-<target>`. Omit the target suffix for a legacy default run. The request window defaults to 10 minutes and can be set to 1–30 minutes with `queue_minutes`. The active controller deadline is 56 minutes. [Flex-start](https://docs.cloud.google.com/tpu/docs/request-using-flex-start) also sets a one-hour provider limit. The Spot request uses `--spot` and relies on the controller and cleanup. These are time bounds. Grant coverage must be considered separately. The workflow checks the queue and node for each submitted target at Google. After an interruption, inspect both resources for the exact run before another allocation. A completed search, uploaded report or a completed cleanup request alone does not establish that the provider has released the device.
 
 [The two commands](../ops/tpu/paired.py) share one VM and persistent JAX cache. The original history comparison uses word reads and a wide-history control. Set `comparison` to `history` for a fixed-reader pair that changes only the final history writer. The `combined` experiment also enables the bounded rank histogram, block retirement and reader calibration. Each keeps the [same eight-chip workload](TPU_R8_COMPLETION.md#reproduce-the-ordinary-comparison). The driver compares ordered inputs and sampled cross-rank replay. The paired run additionally compares a canonical digest over every accepted parent and route for every published depth. The digest uses depth and rank counts as little-endian u64, then per rank the live u64 parents followed by the live u32 routes. It runs after the ready-layer clock stops. Timing uses three ordinary, compilation-free saturated layers. The fourth layer carries phase diagnostics. Reported history bytes are logical payload, and the allocator high-water mark is reported separately for each device.
 
@@ -227,4 +244,4 @@ Use `comparison: line_moves` to read original 128-word source lines for both loc
 
 Use `comparison: score_cdf` to isolate the selection of the integer threshold after the verified A/B merge. Both arms use the line reader. With `TPUBS_EXPERIMENTAL_PRESSURE_CDF=1` every peer first checks the full raw lengths. A single oversized shard selects dense histograms for all ranks. On the short path, each rank counts scores below the same proposed boundary, then sums across the mesh. The largest boundary still short of K is the exact Kth score. A boundary equal to the number of bins means too few winners. A failed validation on any rank prevents publication.
 
-The public GitHub artifact `cube555-pair` holds filtered measurements. If the candidate fails after a successful control, only the control is retained and the comparison fails. On success the publisher uploads both files under `cube555/r8-github/<run_id>/` and reads them back at the returned HF revision without credentials. A failure limited to publication can be retried with **Re-run failed jobs** on that run without submitting a new TPU request. The model, snapshots, cache and private diagnostics stay out of public artifacts.
+The public GitHub artifact `cube555-pair` holds filtered measurements. If the candidate fails after a successful control, only the control is retained and the comparison fails. On success the publisher uploads both files under `cube555/r8-github/<run_id>/` and reads them back at the returned HF revision without credentials. A failure limited to publication can be retried with **Re-run failed jobs** on that run without submitting a new TPU request. Models, input snapshots and private diagnostics stay out of public artifacts. Only portable requests with `export_cache` can publish an executable seed. On a fresh install the notebook must use that archive, replay the returned path, and hit every required key with zero recorded misses. The publisher checks the archive against the tested bytes before upload and reads it back anonymously. A valid search with a partial cache remains a search result only.
