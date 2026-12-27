@@ -111,7 +111,8 @@ def run(sha, bucket, launch):
                 b, depth = spec["prefix_tree"]
                 graph = root / "layered.npz"
                 step("graph", [python, "examples/layered_graph.py", str(b), str(depth), str(graph),
-                               "--parallel-prefix", str(spec.get("parallel_prefix", 0))], 120)
+                               "--parallel-prefix", str(spec.get("parallel_prefix", 0)),
+                               "--root-prefix", str(spec.get("root_prefix", 0))], 120)
                 task = ["solve", str(graph)]
             elif "star_positions" in spec:
                 # An ordinary graph JSON. No case logic is imported by the solver.

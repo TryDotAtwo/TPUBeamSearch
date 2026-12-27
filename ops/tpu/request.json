@@ -3,17 +3,19 @@
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v5e8"
+    "v6e1eu"
   ],
-  "previous_commit": "e18e93d73dc6a0bddb81ffb659a85a39845b8a37",
+  "previous_commit": "f5351de7d0e28e32d34d6f61f57e2f5eef388ea8",
   "case": {
     "prefix_tree": [
-      32,
-      4
+      4,
+      10
     ],
+    "root_prefix": 252,
     "beam": 1048576,
-    "depth": 6,
+    "depth": 12,
     "verify_frontier": true,
-    "parallel_prefix": 256
-  }
+    "check_compact_csr": true
+  },
+  "provisioning": "spot"
 }

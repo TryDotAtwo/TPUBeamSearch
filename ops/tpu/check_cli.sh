@@ -17,11 +17,21 @@ if jq -e '.case.prefix_tree' "$spec" >/dev/null; then
     jq -e --argjson k "$k" --argjson d "$d" \
         '.case.beam == $k and .case.depth == $d+2 and .case.verify_frontier' "$spec" >/dev/null
     prefix=$(jq -er '.case.parallel_prefix // 0' "$spec")
-    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/layered_graph.py" "$b" "$d" graph.npz --parallel-prefix "$prefix"
+    root_prefix=$(jq -er '.case.root_prefix // 0' "$spec")
+    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/layered_graph.py" "$b" "$d" graph.npz \
+        --parallel-prefix "$prefix" --root-prefix "$root_prefix"
     "${cli[@]}" solve graph.npz --cpu --plan --beam "$k" --max-steps "$((d+2))" \
         --cache-dir "$root/data" --output plan.json
     jq -e --argjson k "$k" '.geometry.beam_width == $k and
         .graph.edge_count > $k and .graph.vertex_count > $k' plan.json
+    jq '{graph:.graph, physical:.geometry.parents_per_slot, logical:.geometry.logical_parents_per_slot,
+         rings:.geometry.work.rings, live_edges:.geometry.work.live_edges_upper_bound,
+         certified:.geometry.reserve_certified}' plan.json
+    if jq -e '.case.check_compact_csr' "$spec" >/dev/null; then
+        # Do not buy this specific comparison if neither branch could differ.
+        jq -e '.graph.layout == "csr" and .geometry.logical_parents_per_slot >
+            .geometry.parents_per_slot' plan.json
+    fi
     exit 0
 fi
 if n=$(jq -er '.case.star_positions' "$GITHUB_WORKSPACE/ops/tpu/request.json"); then

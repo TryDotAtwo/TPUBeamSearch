@@ -515,6 +515,10 @@ def portable_result(receipt, destination):
         first = (k - 1) // (b - 1) + k
         prefix = requested.get("parallel_prefix", 0)
         expected = [b - 1] * (d - 1) + [b - 2, prefix + 1 + (k - 2) % (b - 2), prefix]
+        root_prefix = requested.get("root_prefix", 0)
+        # Prefix arcs repeat the first child, shifting every later root ordinal.
+        if expected[0] != 0:
+            expected[0] += root_prefix
         sizes = [b**i for i in range(1, d + 1)] + [k]
         # All K distinct IDs in this K-wide interval prove exact set
         # equality. History replay checks the original per-parent ordinals.
@@ -524,6 +528,9 @@ def portable_result(receipt, destination):
                 or verify["distinct_vertices"] != k or verify["checked_links"] != sum(sizes)
                 or [v["count"] for v in verify["layers"]] != sizes):
             raise ValueError("Directed graph cutoff, route or replay differs from the prefix construction")
+        if (requested.get("check_compact_csr") and
+                not (geometry.get("logical_parents_per_slot") or 0) > geometry["parents_per_slot"]):
+            raise ValueError("Requested compact CSR branch was not exercised")
         layer = row["layers"][d]
         if (layer["status"] != "published" or sum(layer["input_counts"]) != k
                 or sum(layer["counts"]) != k):
@@ -534,18 +541,23 @@ def portable_result(receipt, destination):
         slots = epochs * geometry["candidate_capacity"] * ranks
         if not epochs or edges > slots:
             raise ValueError("Consumed S3 rings could not hold every live edge")
-        if raw["graph"]["edge_count"] != b * ((k - 1) // (b - 1)) + edges + 1 + prefix:
+        if raw["graph"]["edge_count"] != b * ((k - 1) // (b - 1)) + edges + 1 + prefix + root_prefix:
             raise ValueError("Edge stream size differs from the original adjacency construction")
         out = select(raw, "requested_beam max_steps versions scorer score_classes geometry devices "
                           "tensorcores graph peer_wave setup_seconds")
         out.update(status="passed", variant="search", run=NAME, source=SHA,
                    accelerator=TYPE, zone=ZONE, chips=CHIPS, prefix_tree=[b, d], parallel_prefix=prefix,
+                   root_prefix=root_prefix,
                    provisioning=launch_request.get("provisioning", "flex-start"),
                    elapsed_seconds=receipt["elapsed_seconds"],
                    full_layer=dict(ready=not (layer["events"].get("backend_events") or layer["traced"]),
                                    seconds=layer["seconds"], live_edges=edges,
                                    rectangular_slots=k * raw["graph"]["action_images"],
                                    consumed_s3_slots=slots, consumed_rings=epochs,
+                                   producer_pitch_slots=((epochs + geometry["rings_per_consume"] - 1) //
+                                                       geometry["rings_per_consume"] *
+                                                       geometry["rings_per_consume"] *
+                                                       geometry["candidate_capacity"] * ranks),
                                    moved_records=verify["layers"][d]["moved"]),
                    search=select(row, "status depth counts seconds paths vertices replayed layers verification"))
         print("Verified search", TYPE, "directed", row["paths"], "cold s", row["seconds"])
