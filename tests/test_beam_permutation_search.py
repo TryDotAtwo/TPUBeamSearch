@@ -263,14 +263,24 @@ def test_measured_peer_wave_reaches_worker_without_combining_unmeasured_choices(
 
     monkeypatch.setattr(api, "make_sharded_search_calls", build)
     monkeypatch.setattr(api, "prepare_sharded_search_session", lambda *args, **kw: object())
-    def run(*, chunk=None, peer=None, seconds=None, signature="same"):
+    def run(*, chunk=None, peer=None, seconds=None, signature="same", fail=None,
+            budget=1 << 30):
         db = DeliveryEvidence(tmp_path, "same-installed-program-and-mesh")
         app = prepare_permutation_search(
             [[1, 0, 2], [0, 2, 1]], [0, 1, 2], lambda x, _: x[:, :2], (),
             mesh=mesh, beam_width=2049, max_steps=3, final_chunk_width=chunk,
-            s3_peer_batch_size=peer, _delivery_evidence=db)
+            s3_peer_batch_size=peer, _delivery_evidence=db, hbm_budget_bytes=budget)
         plan = app.geometry
         assert built[-1] == (plan.final_chunk_width, plan.s3_peer_batch_size)
+        if fail:
+            from tpu_beam_search.beam_delivery_evidence import FullInputEvidence
+            def oom():
+                db.device_oom(plan, [("problem", [2, 1, 0])])
+            with pytest.raises(type(fail)):
+                with FullInputEvidence(tmp_path, "program").track(
+                        plan, history_mode="ram", reader="words", on_device_oom=oom) as attempt:
+                    attempt.update(stage="search")
+                    raise fail
         if seconds is not None:
             result = dict(status="depth_limit", history_mode="ram", counts=[1] * 8,
                           paths=[], verification={"layers": [signature]})
@@ -287,6 +297,21 @@ def test_measured_peer_wave_reaches_worker_without_combining_unmeasured_choices(
     assert run() == (base, 2)
     assert run(peer=1) == (base, 1)
     assert run(chunk=2 * base) == (2 * base, None)
+    from jax.errors import JaxRuntimeError
+    message = "RESOURCE_EXHAUSTED: out of memory allocating HBM"
+    run(fail=MemoryError(message))
+    assert run() == (base, 2)  # host issue, even with identical text
+    run(fail=JaxRuntimeError(message))
+    assert run() == (2 * base, None)
+    assert run(budget=(1 << 30) + 1) == (base, 2)
+    run(peer=2, seconds=4.)  # a verified retry resolves the device failure
+    assert run() == (base, 2)
+    run(peer=2, fail=JaxRuntimeError(message))
+    run(chunk=2 * base, fail=JaxRuntimeError(message))
+    assert run() == (base, None)  # faster divergent links remain ineligible
+    run(chunk=base, fail=JaxRuntimeError(message))
+    run(chunk=2 * base, seconds=18.)  # now slower than the failed control
+    assert run() == (2 * base, None)
     with pytest.raises(ValueError, match="peer"):
         run(peer=8)
 

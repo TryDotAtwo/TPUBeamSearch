@@ -1,7 +1,7 @@
 """Private, passive evidence for the installed search.
 
-Only vary final materialization granularity or the exact packed reader.
-Keep their observations separate. A change of S1 batch or S3 ownership
+Price S3 peer concurrency together with final materialization granularity.
+Keep observations of the exact packed reader separate. A change of S1 batch or S3 ownership
 could change rounding or ties. This cache cannot authorize one.
 No links, states, logs or executable objects are written here.
 """
@@ -70,9 +70,9 @@ def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, ti
                  generators.tolist(), goal.tolist(), scorer, checkpoint, timed, storage])
 
 
-def delivery_target(program, *, timed, tasks):
+def delivery_target(program, *, timed, tasks, release_seed=None):
     """Planning-only observations can share a device scope without pooling timings."""
-    return _key([program, timed, "ram", tasks]) if program else None
+    return _key([program, timed, "ram", tasks, release_seed]) if program else None
 
 
 def capacity_failure_kind(exc):
@@ -148,7 +148,7 @@ class FullInputEvidence:
         self.program = program
 
     @contextmanager
-    def track(self, plan, *, history_mode, reader, timed=False, trace=False):
+    def track(self, plan, *, history_mode, reader, timed=False, trace=False, on_device_oom=None):
         """Keep terminal outcomes separate from historical successes.
 
         Starting a request, or being interrupted, does not imply a failed
@@ -160,6 +160,10 @@ class FullInputEvidence:
             yield state
         except Exception as exc:
             state.update(status="exception", failure=capacity_failure_kind(exc))
+            if (on_device_oom and state["failure"] == "device_hbm_oom"
+                    and history_mode == "ram" and not trace
+                    and state["stage"] in ("search", "sync_history")):
+                on_device_oom()
             raise
         finally:
             if self.program and state["status"] is not None:
@@ -268,7 +272,7 @@ def _valid_width(width, limit):
     return type(width) is int and 128 <= width <= limit and not (width & (width - 1))
 
 
-def _choose(rows, baseline, budget, limit, ranks):
+def _choose(rows, baseline, budget, limit, ranks, *, failed=()):
     """Pair by pre-existing inputs and cache regime before any statistics.
 
     Give each observed request one vote, not one vote per invocation. Repeated
@@ -297,11 +301,17 @@ def _choose(rows, baseline, budget, limit, ranks):
     reference = by_plan.get(control)
     decision = dict(method="structural", baseline=baseline, selected=baseline,
                     comparable_alternatives=0, observed_reference_cases=len(reference or ()))
+    if failed:
+        decision["prior_hbm_failures"] = sorted(failed)
     if not reference or control in blocked:
         return decision
-    best = 0.
+    # A device allocation failure censors feasibility. It supplies no
+    # timing sample. If it hit the control, an equally verified transfer
+    # can be preferable even when the older control was faster.
+    recovery = control in failed
+    best = -float("inf") if recovery else 0.
     for mode in sorted(by_plan):
-        if mode == control or mode in blocked:
+        if mode == control or mode in blocked or mode in failed:
             continue
         trial = by_plan[mode]
         if trial.keys() != reference.keys():
@@ -324,7 +334,8 @@ def _choose(rows, baseline, budget, limit, ranks):
             gain = min(v.expected_gain_seconds for v in results.values())
             if gain > best:
                 best = gain
-                decision.update(method="paired_ready_requests", selected=mode[0],
+                decision.update(method="paired_hbm_recovery" if recovery else "paired_ready_requests",
+                                selected=mode[0],
                                 s3_peer_batch_size=mode[1] or None,
                                 estimates={k: asdict(v) for k, v in results.items()})
     return decision
@@ -362,15 +373,51 @@ class DeliveryEvidence:
                            AVG(seconds), MIN(peak), MAX(peak)
                     FROM transfer_trials WHERE scope = ? GROUP BY width, peer_override, problem, regime
                 """, (self.scope,)).fetchall()
+                failed = set()
+                if plan.device_memory_budget_bytes is not None and self._has_failures(db):
+                    failed.update(db.execute("""
+                        SELECT width, peer_override FROM transfer_oom
+                        WHERE scope = ? AND budget >= ?
+                    """, (self.scope, plan.device_memory_budget_bytes)))
             # A staging span limits deferred writes, never the direct transfer.
             # Reuse measurements through the whole variable-width ABI. _choose
             # checks actual peaks and ordered histories before ordinary admission.
             self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
-                                    MAX_VARIABLE_CHUNK, plan.rank_count)
+                                    MAX_VARIABLE_CHUNK, plan.rank_count, failed=failed)
         except (OSError, ValueError, TypeError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
             return baseline
         return self.decision["selected"]
+
+    @staticmethod
+    def _has_failures(db):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transfer_oom'").fetchone()
+
+    def _attempt(self, plan, tasks):
+        return (self.scope, plan.final_chunk_width, plan.s3_peer_batch_size or 0,
+                _key([np.asarray(start).tolist() for _, start in tasks]))
+
+    def device_oom(self, plan, tasks):
+        """Remember the most permissive budget that failed on this workload.
+
+        An observed failure only affects rankings within this program and
+        transfer geometry. A relaxed budget, an explicit pin or lack of a
+        paired alternative still allows a fresh attempt. No K is blacklisted.
+        """
+        budget = plan.device_memory_budget_bytes
+        if self.scope is None or budget is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS transfer_oom (
+                    scope TEXT, width INTEGER, peer_override INTEGER, problem TEXT, budget INTEGER,
+                    PRIMARY KEY (scope, width, peer_override, problem))""")
+                db.execute("""INSERT INTO transfer_oom VALUES (?,?,?,?,?)
+                    ON CONFLICT DO UPDATE SET budget = MAX(budget, excluded.budget)""",
+                           (*self._attempt(plan, tasks), budget))
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            pass  # Preserve the original device error.
 
     def observe(self, plan, tasks, searches, seconds, devices, events):
         if (self.scope is None or not searches or len(tasks) != len(searches) or
@@ -380,7 +427,7 @@ class DeliveryEvidence:
             return False
         # Match ordered starts privately. A receipt is solely an equality
         # check within a pair, never a feature used to predict throughput.
-        problem = _key([np.asarray(start).tolist() for _, start in tasks])
+        identity = self._attempt(plan, tasks)
         outcome = _key([(s["status"], s["paths"], s["counts"], s["verification"]["layers"])
                         for s in searches])
         hits = events.get("cache_hits", 0)
@@ -395,8 +442,13 @@ class DeliveryEvidence:
                     (scope TEXT, width INTEGER, peer_override INTEGER, problem TEXT,
                      regime TEXT, outcome TEXT, seconds REAL, peak INTEGER)""")
                 db.execute("INSERT INTO transfer_trials VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (self.scope, plan.final_chunk_width, plan.s3_peer_batch_size or 0,
-                            problem, regime, outcome, seconds, peak))
+                           (*identity, regime, outcome, seconds, peak))
+                # Only a complete, verified repeat on the original starts
+                # at no larger allowance resolves this allocation failure.
+                if plan.device_memory_budget_bytes is not None and self._has_failures(db):
+                    db.execute("""DELETE FROM transfer_oom WHERE scope=? AND width=?
+                        AND peer_override=? AND problem=? AND budget>=?""",
+                        (*identity, plan.device_memory_budget_bytes))
             return True
         except (OSError, sqlite3.Error):
             return False

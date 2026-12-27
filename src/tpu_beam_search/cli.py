@@ -262,7 +262,9 @@ def _run(args, events):
     capacity = FullInputEvidence(root, program)
     target = None
     if args.trace_depth is None and args.history_dir is None:
-        target = delivery_target(program, timed=args.timings, tasks=len(tasks))
+        seeded = result.get("cache_seed", {}).get("status") in ("present", "installed")
+        target = delivery_target(program, timed=args.timings, tasks=len(tasks),
+                                 release_seed=args.cache_seed[1] if seeded else None)
     evidence = DeliveryEvidence(
         root, None if args.tune_paged_gather else target,
         storage_eligible=lambda plan, graph: plan_history(
@@ -407,8 +409,13 @@ def _run(args, events):
         else:
             directory = nullcontext(args.history_dir)
         baseline = result.get("gather_choice", {}).get("selected", session.frontier_reader)
+        def record_delivery_oom():
+            if not used_prior:
+                evidence.device_oom(plan, tasks)
+
         with capacity.track(plan, history_mode=budget.mode, reader=baseline,
-                            timed=args.timings, trace=target is not None) as attempt, directory as storage:
+                            timed=args.timings, trace=target is not None,
+                            on_device_oom=record_delivery_oom) as attempt, directory as storage:
             attempt["stage"] = "search"
             if target == 1 and not (args.tune_paged_gather and "gather_choice" not in result
                                     and args.beam == 1):
