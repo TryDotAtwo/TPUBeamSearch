@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
 # dependencies = [
-#     "tpu-beam-search[tpu,cube555] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/ca0ecd9690c07e650ff47d019fdea532a8969000.tar.gz",
+#     "tpu-beam-search[tpu,cube555] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/3fdc9b5a237d9aef02721065e823e0bca8427793.tar.gz",
 #     "torch==2.8.0+cpu",
 #     "numpy==2.5.5",
 # ]
@@ -13,6 +13,24 @@
 # explicit = true
 # ///
 """Run the packaged TPU search on a Linux host with uv and no checkout."""
+import os
+import sys
+
+
+if "--cache-seed" in sys.argv:
+    # Pallas embeds nested source locations in the TPU program. Match the
+    # portable release from different installation roots. Honor user overrides.
+    for name, value in {
+        "JAX_ENABLE_X64": "0",
+        "JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS": "1",
+        "JAX_TRACEBACK_IN_LOCATIONS_LIMIT": "0",
+        "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+        "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+        "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+        "JAX_COMPILATION_CACHE_MAX_SIZE": "-1",
+    }.items():
+        os.environ.setdefault(name, value)
+
 from tpu_beam_search.cli import main
 
 
