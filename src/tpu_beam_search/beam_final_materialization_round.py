@@ -31,6 +31,10 @@ class GraphFinal(NamedTuple):
     table: object
     previous_counts: jax.Array
 
+    @property
+    def extended_edges(self):
+        return getattr(self.table, 'extended_edges', False)
+
 
 def final_wire_width(generators):
     # The graph state is one uint32 in a 16-byte row. Only the response
@@ -42,10 +46,21 @@ def _materialize_graph_rows(graph, parents, requests, rank, count):
     """Resolve both local and surplus requests on the original parent rank."""
     live = jnp.arange(requests.shape[1], dtype=jnp.int32) < count
     bound = graph.previous_counts[rank]
-    in_range = ((bound >= 0) & (bound <= parents.shape[0])
-                & (requests[0] < bound.astype(jnp.uint32)))
-    indices = jnp.where(live & in_range, requests[0], jnp.uint32(0))
     moves = (requests[3] >> jnp.uint32(16)) & jnp.uint32(255)
+    indices = requests[0]
+    in_range = (bound >= 0) & (bound <= parents.shape[0])
+    if graph.extended_edges:
+        from .beam_adjacency import EDGE_GROUP_BITS
+
+        # Preserve both encoded words for history. Only the lookup uses
+        # the actual parent row and all bits of the outgoing edge ordinal.
+        source = requests[0] >> jnp.uint32(EDGE_GROUP_BITS)
+        group = requests[0] & jnp.uint32((1 << EDGE_GROUP_BITS) - 1)
+        indices = requests[1]
+        moves |= group << jnp.uint32(8)
+        in_range &= source == jnp.asarray(rank, jnp.uint32)
+    in_range &= indices < bound.astype(jnp.uint32)
+    indices = jnp.where(live & in_range, indices, jnp.uint32(0))
     children, valid = graph.table.materialize(parents, indices, moves)
     if (children.shape != (requests.shape[1], 16) or children.dtype != jnp.uint8
             or valid.shape != live.shape or valid.dtype != jnp.bool_):
@@ -102,7 +117,7 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
         return jnp.stack((requests[0],requests[1],route))
 
     def deliver_responses(grouped,intervals,error,frontier,rm,rc,history,target_count,wire_width,
-                          *,indexed_rows=False):
+                          *,indexed_rows=False,extended_parent_counts=None):
         exchange=make_final_response_chunk_call(
             mesh,wire_width=wire_width,chunk_width=chunk_width,
             interpret=interpret)
@@ -133,10 +148,18 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
                 provenance=pallas_wire_to_planes(wire,interpret=interpret)[offset:offset+3]
                 route=provenance[2]
                 live=jnp.arange(wire.shape[0],dtype=jnp.uint32)<status[0,0]
-                bad=((route>>jnp.uint32(16))>=mesh.size)
+                source = route >> jnp.uint32(16)
+                bad = source >= mesh.size
                 bad|=((route>>jnp.uint32(8))&jnp.uint32(255))>=mesh.size
                 bad|=(route&jnp.uint32(255))>=move_count
-                bad|=provenance[1]!=0  # every supported live parent is locally addressable int32
+                if extended_parent_counts is None:
+                    bad |= provenance[1] != 0
+                else:
+                    from .beam_adjacency import EDGE_GROUP_BITS
+
+                    safe = jnp.minimum(source, jnp.uint32(mesh.size - 1))
+                    bad |= (provenance[0] >> jnp.uint32(EDGE_GROUP_BITS)) != source
+                    bad |= provenance[1] >= extended_parent_counts[safe].astype(jnp.uint32)
                 if history.shape[1] == 1:
                     bad |= provenance[0] >= compact_parent_capacity
                 error=error.at[0,0].set((jnp.any(live&bad)|(error[0,0]!=0)).astype(jnp.uint32))
@@ -153,6 +176,9 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
         if target_counts.shape!=(mesh.size,) or target_counts.dtype!=jnp.uint32:
             raise ValueError('invalid materialization target counts')
         graph = isinstance(generators, GraphFinal)
+        extended_edges = graph and generators.extended_edges
+        if extended_edges and move_count != 1 << 8:
+            raise ValueError('extended graph edges require the full route byte')
         if graph:
             if (not direct_local or defer_local or state_len != 4
                     or parents.shape[1:] != (16,) or state.frontier.shape[1:] != (16,)
@@ -187,10 +213,12 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
         if history_from_requests and (rm.shape!=hm.shape or rm.shape[1]!=history.shape[0]*128):
             raise ValueError('joint history and frontier need the same coverage capacity')
         if direct_local:
+            parent_limit = generators.previous_counts[rank] if extended_edges else parents.shape[0]
             requests,local_n,remote_n,bad=partition_final_requests(
                 snapshots,counts,error,target_counts,rank=rank,
-                parent_capacity=parents.shape[0],move_count=move_count,
-                include_source=history_from_requests,interpret=interpret)
+                parent_capacity=parent_limit,move_count=move_count,
+                include_source=history_from_requests,interpret=interpret,
+                extended_edges=extended_edges)
             bad|=target_count[0]>frontier.shape[0]
             if graph:
                 children, invalid = _materialize_graph_rows(
@@ -263,8 +291,10 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
                 grouped,intervals,error=pallas_prepare_final_response_exchange(
                     wire,remote_requests[:4],control,validation,world_size=mesh.size,
                     history=provenance,state_len=state_len,interpret=interpret)
-                return deliver_responses(grouped,intervals,error,frontier,rm,rc,history,
-                                         target_count,wire_width,indexed_rows=indexed_rows)
+                return deliver_responses(
+                    grouped,intervals,error,frontier,rm,rc,history,
+                    target_count,wire_width,indexed_rows=indexed_rows,
+                    extended_parent_counts=generators.previous_counts if extended_edges else None)
 
             frontier,rm,rc,history,error=lax.cond(
                 any_remote&~fatal,remote,lambda: (frontier,rm,rc,history,error))
