@@ -165,6 +165,18 @@ def run(sha, bucket, launch):
                         entries=count, seed_bytes=size, result=json.loads(fresh.read_text()))
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     receipt["cache_replay"] = {"reason": type(exc).__name__}
+            if spec.get("score_boundary"):
+                path = root / "score_boundary.json"
+                try:
+                    step("score_boundary", [python, "-B", str(repo / "ops/tpu/score_boundary.py"),
+                         str(work), str(path)], 240, cwd=root,
+                         env=dict(env, JAX_COMPILATION_CACHE_DIR=str(root / "score-xla")))
+                    receipt["score_boundary"] = json.loads(path.read_text())
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    receipt["score_boundary"] = {"reason": type(exc).__name__}
+                    trace = root / "score_boundary.log"
+                    if trace.exists():
+                        receipt["score_diagnosis"] = trace.read_text(errors="replace")[-4096:]
             receipt.update(ok=True, stage="complete")
             return
         step("inputs", [*command, "prepare", str(work)], 240)

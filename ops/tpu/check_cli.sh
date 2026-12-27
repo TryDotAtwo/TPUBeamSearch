@@ -15,6 +15,9 @@ if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
 fi
 "${cli[@]}" "${cube[@]}" --output cube.json
 jq -e '.status == "inputs_verified"' cube.json >/dev/null
+if jq -e '.case.score_boundary' "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null; then
+    "$root/venv/bin/python" -B "$GITHUB_WORKSPACE/ops/tpu/score_boundary.py" "$root/data"
+fi
 cat > graph.json <<'JSON'
 {"goal":[0,1,2,3,4,5],"start":[1,0,3,2,5,4],"generators":{"left":[1,0,2,3,4,5],"middle":[0,1,3,2,4,5],"right":[0,1,2,3,5,4]}}
 JSON

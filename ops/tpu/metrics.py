@@ -501,6 +501,32 @@ def portable_result(receipt, destination):
             result = dict(status="unavailable", reason=replay.get("reason", "missing"))
         out["cache_replay"] = result
         print("Cache replay", json.dumps(result))
+    if requested.get("score_boundary"):
+        # Export only integer keys, source ordinals and non-reversible comparisons.
+        ref = requested["score_boundary"]
+        boundary = receipt.get("score_boundary", {})
+        if "keys" in boundary:
+            data = select(boundary, "hidden scores input history keys winners")
+            for field in ("hidden", "scores", "input", "history"):
+                if not re.fullmatch(r"[a-f0-9]{64}", data[field]):
+                    raise ValueError("Malformed boundary digest")
+            moves = raw["graph"]["actions"]
+            if (len(data["keys"]) != moves**2 or len(data["winners"]) != ref["unique"]
+                    or any(type(x) is not int or not 0 <= x <= 307200 for x in data["keys"])
+                    or any(type(x) is not int or not 0 <= x < moves**2 for x in data["winners"])):
+                raise ValueError("Unexpected one-ring score evidence")
+            data.update(layout=select(ref, "parents window shards first"),
+                        matches=[tag for tag, digest in ref["reference"].items() if digest == data["history"]])
+            out["score_boundary"] = data
+            print("Score boundary", json.dumps(data))
+        else:
+            print("Score boundary unavailable", boundary.get("reason", "missing"))
+            for line in receipt.get("score_diagnosis", "").splitlines():
+                frame = re.search(r'/([a-zA-Z0-9_]+\.py)", line (\d+), in ([a-zA-Z0-9_<>]+)', line)
+                if frame:
+                    print("Boundary frame", *frame.groups())
+                if re.fullmatch(r"[A-Za-z0-9_.]+(?:Error|Exception):.*", line):
+                    print("Boundary failure", line.split(":", 1)[0])
     if requested.get("tune_gather"):
         data = raw.get("gather_choice", {})
         reader = select(data, "selected baseline reason input_depth checked_rows tuning_seconds build_seconds "

@@ -22,6 +22,7 @@ TARGETS = {
     # Engine machine. Never send this entry to the Cloud TPU scheduler.
     "tpu7x4": ("us-central1-c", "tpu7x-standard-4t", None, 4),
     "v6e1eu": ("europe-west4-a", "v6e-1", "v2-alpha-tpuv6e", 1),
+    "v6e8eu": ("europe-west4-a", "v6e-8", "v2-alpha-tpuv6e", 8),
     "v6e1asia": ("asia-northeast1-b", "v6e-1", "v2-alpha-tpuv6e", 1),
     "v6e4asia": ("asia-northeast1-b", "v6e-4", "v2-alpha-tpuv6e", 4),
     "v6e8asia": ("asia-northeast1-b", "v6e-8", "v2-alpha-tpuv6e", 8),
@@ -518,7 +519,7 @@ def start():
         # model of STANDARD, which conflicts with the Spot tier.
         create = ["gcloud", "compute", "tpus", "queued-resources"]
         scheduling = ["--spot"]
-    elif model == "flex-start" and TARGET not in ("v6e4", "v6e1eu"):
+    elif model == "flex-start" and TARGET not in ("v6e4", "v6e1eu", "v6e8eu"):
         scheduling = ["--provisioning-model=flex-start", "--max-run-duration=1h"]
     else:
         raise ValueError("Unsupported provisioning model for this TPU target")
