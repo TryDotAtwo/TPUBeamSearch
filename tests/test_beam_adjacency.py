@@ -3,9 +3,10 @@ import json
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
-from tpu_beam_search import AdjacencyGraph, cli
+from tpu_beam_search import AdjacencyGraph, cli, prepare_graph_search
 from tpu_beam_search.beam_adjacency import successor_codes
 
 
@@ -54,6 +55,42 @@ def test_dense_boundary_and_checked_birth_request():
         graph.vertex_path(2, [1])
     with pytest.raises(ValueError, match="destination"):
         AdjacencyGraph([[1], [-1]])
-    with pytest.raises(ValueError, match="route byte"):
-        AdjacencyGraph([[0] * 257])
     assert AdjacencyGraph([[0] * 256]).vertex_path(0, [255]) == [0, 0]
+
+
+def test_extended_csr_ordinals_survive_published_history_and_solved_hit(tmp_path):
+    # The middle pair of parallel edges spans two groups. The earlier
+    # ordinal 255 must win even though the next route's low byte is zero.
+    graph = AdjacencyGraph([[4] * 256 + [1], [4] * 255 + [2, 2], [4] * 256 + [3], [], []],
+                           scores=[0, 0, 0, 0, 1])
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    session = prepare_graph_search(graph, 3, mesh=mesh, beam_width=1, max_steps=3,
+                                   parents_per_slot=1, shard_count=1, interpret=True)
+    result, solutions = session.search(0, history_directory=tmp_path)
+    assert result.status == "stop" and result.published.depth == 2
+    solution, = solutions
+    assert solution.path.moves == (256, 255, 256) and solution.replay.reached_goal
+    assert solution.path.prefix.parent_indices == (0, 0, 0)
+    assert graph.vertex_path(0, solution.path.moves) == [0, 1, 2, 3]
+    assert session.verify_frontier(0, result.published)["vertex_range"] == [2, 2]
+
+
+def test_extended_link_checks_origin_before_following_the_parent():
+    from tpu_beam_search.beam_adjacency import EDGE_GROUP_BITS
+    from tpu_beam_search.beam_history import HistoryEntry, reconstruct_history
+
+    def previous(rank, layer, index):
+        assert (rank, layer, index) == (1, 0, 7)
+        return HistoryEntry(0, 255)
+
+    def resolve(word):
+        return reconstruct_history(HistoryEntry(word, 1 << 16), depth=2, world_size=2,
+                                   move_count=257, read_entry=previous)
+
+    packed = (7 << 32) | (1 << EDGE_GROUP_BITS) | 1
+    path = resolve(packed)
+    assert path.parent_indices == (0, 7) and path.moves == (255, 256)
+    with pytest.raises(ValueError, match="source"):
+        resolve(packed ^ (1 << EDGE_GROUP_BITS))
+    with pytest.raises(ValueError, match="move_count"):
+        resolve(packed + 1)
