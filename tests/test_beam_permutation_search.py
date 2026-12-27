@@ -555,9 +555,12 @@ def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(mon
             max_steps=depth, geometry_timings=timings, **options, **pins)
 
     control = prepare(20)
+    # Different logical tail lengths can switch the preferred hash kernel.
+    # Price the scheduling difference on one common S2 implementation.
     trial = prepare(20, parents_per_slot=256, shard_count=2, rings_per_consume=2,
-                    final_chunk_width=256)
+                    final_chunk_width=256, sparse_s2=control.sparse_s2)
     target = control.geometry_timing_target
+    assert target == trial.geometry_timing_target
     key = ('input-a/ordered-output-a', 'input-b/ordered-output-b')
     peak = max(s.geometry.estimated_device_peak_bytes_per_rank for s in (control, trial))
     a = GeometryTiming(control.geometry, 0, (3., 4.), key, (peak,), target)
@@ -583,6 +586,8 @@ def test_measured_geometry_reaches_the_worker_and_prices_the_forward_horizon(mon
     assert select(10, replace(b, peak_bytes_by_rank=(peak + 1,)),
                   hbm_budget_bytes=peak).parents_per_slot == control.geometry.parents_per_slot
     assert select(10, model=lambda x, w: score(x, w)) == control.geometry
+    opposite = prepare(20, sparse_s2=not control.sparse_s2)
+    assert select(10, replace(b, target=opposite.geometry_timing_target)) == control.geometry
     assert select(10, parents_per_slot=128).parents_per_slot == 128
 
     # No early-stop probability is known. A cheaper setup saves ten
@@ -692,6 +697,10 @@ def test_window_admission_and_host_history_account_for_peak_lifetimes():
     assert short.work.rings == short.rings_per_consume == 1
     assert layout.report(short)["readout_tiles"] == 16 * 2
     assert layout.report(short, rings=short.work.rings)["readout_tiles"] == 2
+    # One 64x128 embedding tile and one 64x128 readout tile with 16x256
+    # unpadded hidden values. The 128 logical Q slots are already included.
+    assert short.work.score_slots == 16 * 8
+    assert short.work.score_positions == 64*128 + 16*256 + 64*128
     with pytest.raises(ValueError, match="candidate_windows"):
         plan_permutation_search_geometry(
             **options, score_layout=layout, rings_per_consume=8, hbm_budget_bytes=needed-1)
@@ -1650,6 +1659,7 @@ def test_common_depth_images_size_work_and_history_without_changing_beam():
     assert plan.work.rings == plan.rings_per_consume == 1
     assert plan.work.padded_parents == 3
     assert (plan.max_live_candidates, plan.candidate_capacity) == (9, 128)
+    assert graph.s2_positions(16, 3, 2)[0] == 2 * 128 * 16
     assert _choose(plan, actions=3, depth=100, explicit=False, ram=None,
                    disk=None, structure=graph).max_rows == 300
 

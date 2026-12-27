@@ -357,7 +357,10 @@ class GraphStructure:
         launches = (logical + per_call - 1) // per_call
         rows = parents * per_call
         padded = (rows + 127) // 128 * 128
-        return (launches * rows * len(self.supports) * state_width,
+        # Dense S2 rounds each ring's parent/action pairs separately.
+        # Sparse S2 may fuse parent tiles across an entire Q window.
+        scan = (parents * len(self.supports) + 127) // 128 * 128
+        return (launches * per_call * scan * state_width,
                 launches * padded * (state_width + self.delta_positions))
 
 

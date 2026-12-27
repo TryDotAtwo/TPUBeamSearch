@@ -312,17 +312,18 @@ class LayoutWork:
     sort_prefix_bits: int
     sort_retry_planes: int
     live_parents_upper_bound: int
+    score_positions: int
 
     @property
     def order(self):
-        touches = (self.score_slots + self.sort_slots * self.sort_planes +
+        touches = (self.score_positions + self.sort_slots * self.sort_planes +
                    self.admission_words + self.extent_words + self.partition_slots +
                    self.route_slots + self.s4_lane_passes + self.final_slots)
         return touches, self.windows, self.padded_parents, self.rings
 
 
 def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window,
-                 resident, bins=None, window_scorer=True):
+                 resident, bins=None, window_scorer=True, score_layout=None):
     """Uncalibrated lane passes, solely for ordering unmeasured legal shapes.
 
     Include the last padded scorer window, S3 fan-out and directory tiles,
@@ -333,6 +334,11 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     windows = _ceil_div(rings, window)
     # Scalar-child calls materialize only the live rings of a tail window.
     slots = (windows * window if window_scorer else rings) * parents
+    # A general callback exposes only its scores. An explicit split
+    # contract also exposes lookup and readout tile sizes and the
+    # intermediate hidden matrix. Charge the output scores only once.
+    score_positions = (slots * moves if score_layout is None else
+                       windows * score_layout.output_positions(window * parents))
     live = parents * moves
     pitch = _candidate_pitch(live)
     # S3 checks a complete [shard,8,128] control block on *each*
@@ -380,7 +386,7 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     delivery = next_power_of_two(min(beam, scan))
     return LayoutWork(rings, windows, slots, slots * moves, planes, rings * pitch,
                       admission, extents, partition, route, width, merge, scan + delivery,
-                      prefix_bits, retry_planes, live_rows)
+                      prefix_bits, retry_planes, live_rows, score_positions)
 
 
 def _input_envelope(beam, moves, depth, structure=None):
@@ -726,7 +732,7 @@ def plan_permutation_search_geometry(
                 work = _layout_work(
                     ranks=rank_count, beam=beam_width, live_rows=live_rows, moves=move_count,
                     shards=shards, bank=bank, parents=parents, window=window, resident=resident,
-                    bins=score_bins, window_scorer=window_scorer)
+                    bins=score_bins, window_scorer=window_scorer, score_layout=score_layout)
                 cost = (*work.order, peak, shards, parents)
                 if best_cost is None or cost < best_cost:
                     best = shards, resident, parents, bank, window, chunk
@@ -815,4 +821,5 @@ def plan_permutation_search_geometry(
         work=_layout_work(ranks=rank_count, beam=beam_width, live_rows=live_rows,
                           moves=move_count, shards=shard_count, bank=bank_capacity,
                           parents=parents_per_slot, window=rings_per_consume,
-                          resident=resident_reserve, bins=score_bins, window_scorer=window_scorer))
+                          resident=resident_reserve, bins=score_bins, window_scorer=window_scorer,
+                          score_layout=score_layout))
