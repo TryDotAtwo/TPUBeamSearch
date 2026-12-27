@@ -694,7 +694,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     def certify(plan):
         # Even with all ties, a cleaned sibling has at most one copy of
         # each destination. First use the cheap start-independent bound.
-        uniform = min(graph.max_layer_states, plan.beam_width * graph.action_images)
+        uniform = min(graph.max_layer_states, graph.max_edges(plan.beam_width))
         room = plan.bank_capacity - mesh.size * plan.max_live_candidates
         if uniform > room and plan.shard_count not in routed_bounds:
             from .beam_stream3_capacity import MAX_LOGICAL_SHARDS
@@ -751,6 +751,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             # nor the new memory limit change the scorer or tie traversal.
             original, chunk, peer = delivery
             options.update(shard_count=original.shard_count, parents_per_slot=original.parents_per_slot,
+                           _logical_parents_per_slot=original.logical_parents_per_slot,
                            rings_per_consume=original.rings_per_consume,
                            final_chunk_width=chunk, s3_peer_batch_size=peer)
         # Direct checking admits both exact hash layouts. With a folded
@@ -772,7 +773,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                 # The balanced K/R/S estimate can leave both A and B
                 # occupied after request 2. Reconsider P, S and B jointly
                 # at the same K before relying on dynamic admission.
-                uniform = min(graph.max_layer_states, plan.beam_width * graph.action_images)
+                uniform = min(graph.max_layer_states, graph.max_edges(plan.beam_width))
                 floors = {s: min(bound, uniform) for s, bound in routed_bounds.items()}
                 protected = dict(options, beam_width=plan.beam_width, _resident_bounds=floors)
                 try:
@@ -886,6 +887,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             # the paged word reader can bypass the decoded storage tail.
             if score_mode == 'parent_q' and score_ring is hamming_q:
                 return ('integer_hamming',)
+            if explicit:
+                return ('ordered_edges', geometry.logical_parents_per_slot)
             return (settings['state_width'], geometry.retained_label_bytes_per_parent)
 
         # installed_target covers code, model, graph, hardware and flags.
@@ -1015,6 +1018,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         bank_capacity=plan.bank_capacity, resident_reserve=plan.resident_reserve,
         shard_count=shard_count,
         parents_per_slot=parents_per_slot, slot_count=1,
+        logical_parents_per_slot=plan.logical_parents_per_slot,
         move_count=move_count, state_len=state_len, max_beam_count=beam_width,
         final_chunk_width=plan.final_chunk_width, weights_example=weights,
         deferred_response_rows=plan.deferred_response_rows,
@@ -1043,7 +1047,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         calls, ring_count=2 * rings_per_consume, round_state_template=templates.round_state,
         final_state_template=templates.final_state, weights=weights, generators=device_generators,
         central=device_goal, zobrist=zobrist, beam=beam, force=force, neutral=neutral,
-        parents_per_slot=parents_per_slot, slot_count=1, max_steps=max_steps,
+        parents_per_slot=plan.logical_parents_per_slot or parents_per_slot, slot_count=1, max_steps=max_steps,
         touch_bfs_radius=touch_bfs_radius, k1_neighborhood=neighborhood,
         touch_bfs_max_entries=touch_bfs_max_entries, sparse_s2=sparse_s2, frontier_codec=codec,
         _checked_fixed=structure.fixed_positions if sparse_s2 else (),

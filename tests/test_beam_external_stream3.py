@@ -148,18 +148,18 @@ def test_composed_external_stream3_shared_packed_winners_and_peer_alignment(
 
 
 def test_shared_split_local_count_is_one_tile_at_directory_overflow():
-    # At 128 owners and five shards the 8 KiB directory no longer fits.
-    # The fallback must feed the same [1,128] local collector control.
-    from tpu_beam_search.beam_stream3_capacity import uses_shard_directory
-    assert not uses_shard_directory(5, 128)
+    # The scalar extent table overflows, but the wire control still fits.
+    from tpu_beam_search.beam_stream3_capacity import uses_extent_table, uses_shard_directory
+    assert uses_shard_directory(5, 128) and not uses_extent_table(5, 128)
     words = jax.ShapeDtypeStruct((8, 128), jnp.uint32)
-    outputs = jax.eval_shape(lambda w: module.pallas_external_stream3(
-        w, jnp.arange(128, dtype=jnp.uint32)[None],
-        jnp.uint32([128]), jnp.uint32([0xffffffff]), local_rank=127,
-        world_size=128, packed_peer_payload=True, pack_local_with_peers=True,
-        interpret=True), words)
-    assert outputs[2].shape == (1, 128)
-    assert outputs[3].shape == outputs[4].shape == (127, 128)
+    for shards in (None, 5):
+        outputs = jax.eval_shape(lambda w: module.pallas_external_stream3(
+            w, jnp.arange(128, dtype=jnp.uint32)[None],
+            jnp.uint32([128]), jnp.uint32([0xffffffff]), local_rank=127,
+            world_size=128, packed_peer_payload=True, pack_local_with_peers=True,
+            shard_count=shards, interpret=True), words)
+        assert outputs[2].shape == (1, 128)
+        assert outputs[3].shape == outputs[4].shape == (127, 128)
 
 
 def test_directory_ordinal_key_matches_payload_order_and_falls_back(monkeypatch):

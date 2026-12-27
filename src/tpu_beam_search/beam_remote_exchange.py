@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from .beam_stream3_capacity import uses_extent_table, uses_shard_directory
+from .beam_stream3_capacity import uses_shard_directory
 
 
 def _bounded_transfer_tiles(count, capacity):
@@ -474,8 +474,8 @@ def _collect_packed_stream3_groups_lanes(
     failed = local_failed | receive_failed
     common_error = agree_failure(directory_error.at[0, 0].set(failed.astype(jnp.uint32)))
     admitted = common_error[0, 0] == 0
-    # This geometry always takes the coalesced scatter. It reads only lane 0
-    # of each plan, so no 128-lane copies are needed at this boundary either.
+    # Commit the same lane-zero plans after one vote. Only the per-source
+    # scatter needs full Pallas control tiles at its kernel boundary.
     received = _ReceivePlan(segments, peer_amounts, offsets[1:], peer_plan[:, :, None], directory_error)
     a, b = _apply_collector_round(a, b, local, local_plan[:, :, None], offsets[0],
                                   received, admitted=admitted, interpret=interpret)
@@ -493,8 +493,7 @@ def _collect_stream3_groups(a,b,controls,local,local_count,segments,peer_counts,
                             s4_claim=None,source_active=None,interpret=False,
                             compact_control_plan=False):
     """Plan local and incoming writes, agree on errors, then commit both."""
-    if (compact_control_plan and shard_directory
-            and uses_extent_table(a.shape[0], segments.shape[0] + 1)):
+    if compact_control_plan and shard_directory:
         return _collect_packed_stream3_groups_lanes(
             a, b, controls, local, local_count, segments, peer_counts, agree_failure,
             receive_capacity=receive_capacity, s4_claim=s4_claim, source_active=source_active,

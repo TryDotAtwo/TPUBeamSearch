@@ -1,9 +1,9 @@
 """Stream ordered CSR edges into the normal sharded candidate rings.
 
-The transition domain is a *sequence* of edges, not a Cartesian product
-of the frontier and its maximum degree. A rank keeps two int32 vectors
-per irregular frontier and reconstructs just the current S2 window. All
-vertices, scores, edges and provenance stay on the owning device.
+Wide edge ordinals use a rank-wide edge stream. Narrow CSR can compact
+each logical ring separately, preserving parent boundaries even when
+the original rows contain sinks. All vertices, scores, edges and
+provenance stay on the owning device.
 """
 from typing import NamedTuple
 
@@ -14,7 +14,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 import numpy as np
 
 from .beam_adjacency import EDGE_GROUP_BITS, _device_codes, _MAX_INDEX, _MAX_MOVES
-from .beam_frontier_ring import FrontierRingInputs
+from .beam_frontier_ring import FrontierRingInputs, gather_frontier_ring
 
 
 class EdgeDirectory(NamedTuple):
@@ -22,25 +22,29 @@ class EdgeDirectory(NamedTuple):
     ends: jax.Array
 
 
-def _directory(frontier, counts, table):
+def _csr_directory(codes, count, table, edge_limit):
     """Exclusive CSR row addresses and inclusive prefix of actual lengths."""
-    count = counts[lax.axis_index('core')]
-    codes = _device_codes(frontier[0])
     active = jnp.arange(codes.size, dtype=jnp.uint32) < count
     valid = (codes > 0) & (codes <= table.vertex_count)
     row = jnp.where(active & valid, codes - 1, 0).astype(jnp.int32)
     starts = table.offsets[row]
     lengths = jnp.where(active, table.offsets[row + 1] - starts, 0)
-    # Live parents are distinct accepted vertices. Their disjoint intervals
-    # cover at most the signed-32 input edge array. Detect malformed data
-    # before it can eliminate the only ring that would report the failure.
+    # The distinct-parent certificate limits a rank to the signed-32
+    # edge array and a narrow logical ring to its physical S2 lanes.
+    # Reject a violated bound before selecting any subset of the edges.
     ends = jnp.cumsum(lengths, dtype=jnp.int32)
     bad = (jnp.any(active & ~valid) | jnp.any(ends < 0)
-           | (ends[-1] > table.targets.size))
+           | (ends[-1] > edge_limit))
     # Emit one invalid live lane to the common checked S2 error vote.
     starts = jnp.where(bad, -1, starts)
     ends = jnp.where(bad, 1, ends)
-    return EdgeDirectory(starts[None], ends[None]), lax.pmax(ends[-1], 'core')
+    return EdgeDirectory(starts[None], ends[None])
+
+
+def _directory(frontier, counts, table):
+    count = counts[lax.axis_index('core')]
+    directory = _csr_directory(_device_codes(frontier[0]), count, table, table.targets.size)
+    return directory, lax.pmax(directory.ends[0, -1], 'core')
 
 
 def _edges(view, counts, table, rank, first, width):
@@ -68,19 +72,36 @@ def _edges(view, counts, table, rank, first, width):
         moves = jnp.where(live, edges - base, 0).astype(jnp.uint32)
         valid = starts >= 0
     index = jnp.where(live & valid, starts + moves.astype(jnp.int32), 0)
-    child = table.targets[index].astype(jnp.uint32)
+    # An entirely edgeless CSR has no safe row zero to gather.
+    child = (table.targets[index].astype(jnp.uint32) if table.targets.size
+             else jnp.zeros_like(positions))
     codes = jnp.where(live, jnp.where(valid, child, jnp.uint32(0xffffffff)), jnp.uint32(0))
     return codes, parents, moves, live
 
+
 def make_edge_stream(mesh, example, ring_specs, assemble_ring, *, parents_per_slot,
                      rings_per_consume, implicit_ordinals, compact_immediate,
-                     ring_relative_payload):
-    """Use one compiled producer per requested window width and one S3-S5 consumer."""
-    lanes = parents_per_slot * _MAX_MOVES
+                     ring_relative_payload, logical_parents_per_slot=None):
+    """Produce wide edge streams or independently compact narrow CSR rings.
+
+    For narrow graphs the scheduler advances by logical_parents_per_slot.
+    The planner bounds the sum of those degrees by parents_per_slot times
+    move_count. Validate the parents even when every valid row is a sink.
+    """
+    narrow = logical_parents_per_slot is not None
+    if narrow and (example.ordinals is None or example.offsets is None
+                   or type(logical_parents_per_slot) is not int
+                   or not 1 <= parents_per_slot <= logical_parents_per_slot):
+        raise ValueError("narrow edge streaming requires ordered CSR and a covering logical ring")
+    moves = example.move_count if narrow else _MAX_MOVES
+    lanes = parents_per_slot * moves
     if mesh.size > (1 << 8) or lanes > _MAX_INDEX:
         raise ValueError("edge stream exceeds route or local lane addressing")
     raw = P("core", None, None)
-    if example.offsets is None:
+    if narrow:
+        view_specs = raw
+        prepare = None
+    elif example.offsets is None:
         view_specs = raw
 
         def prepare(frontier, counts, table):
@@ -105,32 +126,57 @@ def make_edge_stream(mesh, example, ring_specs, assemble_ring, *, parents_per_sl
         implicit = window and implicit_ordinals
 
         def emit(index):
-            start = index * jnp.uint32(lanes)
-            codes, parent, move, live = _edges(view, counts, table, rank, start, lanes)
+            if narrow:
+                # Reuse the rectangular reader's tail, absolute parent base
+                # and checked payload range for this exact logical epoch.
+                logical = gather_frontier_ring(
+                    view[0], counts[rank].reshape(1), index.reshape(1),
+                    parents_per_slot=logical_parents_per_slot, slot_count=1,
+                    move_count=moves, ring_relative_payload=ring_relative_payload)
+                directory = _csr_directory(
+                    _device_codes(logical.parent_slots[0]), logical.parent_counts[0, 0],
+                    table, lanes)
+                codes, parent, move, live = _edges(
+                    directory, counts, table, rank, jnp.uint32(0), lanes)
+                payload = logical.payload_ring_base[0]
+                error = logical.error
+            else:
+                start = index * jnp.uint32(lanes)
+                codes, parent, move, live = _edges(view, counts, table, rank, start, lanes)
+                payload = jnp.uint32(0) if ring_relative_payload else start
+                error = jnp.zeros((2, 128), jnp.uint32).at[1, 0].set(jnp.uint32(0xffffffff))
             n = live.sum(dtype=jnp.uint32)
-            occupied = (n + jnp.uint32(_MAX_MOVES - 1)) // jnp.uint32(_MAX_MOVES)
-            payload = jnp.uint32(0) if ring_relative_payload else start
+            occupied = (n + jnp.uint32(moves - 1)) // jnp.uint32(moves)
             # Only the shape of the parent placeholder is consumed by
             # graph S2. Hashing, goal detection and rejection of invalid
             # vertex keys use the same path as a rectangular graph.
             inputs = FrontierRingInputs(
                 jnp.zeros((1, parents_per_slot, table.shape[1]), jnp.uint8),
                 jnp.zeros((1, 128), jnp.uint32).at[0, 0].set(occupied),
-                jnp.zeros((1, 2), jnp.uint32), payload.reshape(1),
-                jnp.zeros((2, 128), jnp.uint32).at[1, 0].set(jnp.uint32(0xffffffff)))
+                jnp.zeros((1, 2), jnp.uint32), payload.reshape(1), error)
             ring = assemble_ring(
-                inputs, codes.reshape(1, parents_per_slot, _MAX_MOVES),
+                inputs, codes.reshape(1, parents_per_slot, moves),
                 table, central, zobrist, None, None, implicit_ordinals=implicit)
-            # For equal scores and a common hash, S4 compares unsigned
-            # parent64 and then route. The source must precede the high
-            # bits of the move: p*groups+g would reverse inter-rank ties.
-            low = (rank.astype(jnp.uint32) << EDGE_GROUP_BITS) | (move >> 8)
             words = ring.batch.words
             live = ring.valid_mask[0, :lanes] != 0
+            ids = ring.batch.payload
+            if narrow:
+                low = logical.parent_bases[0, 0] + parent
+                high = jnp.uint32(0)
+                # CSR lanes are already monotone in (parent, move). Explicit
+                # IDs must also preserve holes at the ends of shorter rows.
+                if ids is not None:
+                    original = payload + parent * jnp.uint32(moves) + move
+                    ids = ids.at[0, :lanes].set(jnp.where(live, original, 0))
+            else:
+                # S4 compares unsigned parent64 and then route. The source
+                # must precede the high bits of the move for inter-rank ties.
+                low = (rank.astype(jnp.uint32) << EDGE_GROUP_BITS) | (move >> 8)
+                high = parent
             words = words.at[4, :lanes].set(jnp.where(live, low, 0))
-            words = words.at[5, :lanes].set(jnp.where(live, parent, 0))
+            words = words.at[5, :lanes].set(jnp.where(live, high, 0))
             words = words.at[7, :lanes].set(jnp.where(live, move & 255, 0))
-            batch = ring.batch._replace(words=words)
+            batch = ring.batch._replace(words=words, payload=ids)
             if window and compact_immediate:
                 batch = batch._replace(solution_hashes=None, suffix_ids=None)
             return ring._replace(batch=batch)

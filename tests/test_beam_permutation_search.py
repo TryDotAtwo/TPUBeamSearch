@@ -158,7 +158,7 @@ def test_structural_parent_breakpoints_preserve_exhaustive_choice(monkeypatch):
 
 def test_structural_work_counts_every_shard_and_exact_key_word_limit(monkeypatch):
     monkeypatch.delenv("TPUBS_EXPERIMENTAL_S3_RANK11", raising=False)
-    from tpu_beam_search.beam_stream3_capacity import uses_shard_directory
+    from tpu_beam_search.beam_stream3_capacity import uses_extent_table, uses_shard_directory
 
     def plan(ranks, shards, parents, bins, **options):
         return plan_permutation_search_geometry(
@@ -178,10 +178,12 @@ def test_structural_work_counts_every_shard_and_exact_key_word_limit(monkeypatch
     assert small.work.admission_words == 2048 * 64 * 8 * 128
     assert wide.work.admission_words == 512 * 16 * 8 * 128
     assert small.work.extent_words == 2048 * 64 * 4 * 4
-    assert uses_shard_directory(64, 8) and not uses_shard_directory(65, 8)
-    direct, partition = plan(8, 64, 128, limit), plan(8, 65, 128, limit)
+    assert uses_shard_directory(64, 8) and uses_shard_directory(65, 8)
+    assert uses_extent_table(64, 8) and not uses_extent_table(65, 8)
+    direct, sequential = plan(8, 64, 128, limit), plan(8, 65, 128, limit)
     assert direct.work.partition_slots == 0 and direct.work.extent_words > 0
-    assert partition.work.partition_slots > 0 and partition.work.extent_words == 0
+    assert sequential.work.partition_slots == sequential.work.extent_words == 0
+    assert sequential.work.scatter_plan_words == 1024 * 8 * (65 * 4 + 1) * 128
 
 
 def test_search_automatically_prices_only_matching_ready_requests(monkeypatch):

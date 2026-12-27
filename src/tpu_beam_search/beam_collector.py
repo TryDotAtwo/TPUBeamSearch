@@ -427,6 +427,12 @@ def pallas_apply_collector_partition(a,b,grouped,plan,offsets,*,interpret=False)
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     shards = a.shape[0]
+    # Directory admission produces [S,4,1] plans and [1,S] offsets. Both
+    # local and peer calls use a complete control tile at this boundary.
+    if plan.shape[2] == 1:
+        plan = jnp.pad(plan, ((0, 0), (0, 0), (0, 127)))
+    if offsets.shape[1] % 128:
+        offsets = jnp.pad(offsets, ((0, 0), (0, -offsets.shape[1] % 128)))
     gather_dims = lax.GatherDimensionNumbers(
         offset_dims=(), collapsed_slice_dims=(1,), start_index_map=(1,),
         operand_batching_dims=(0,), start_indices_batching_dims=(0,))
@@ -713,7 +719,7 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
     shards = a.shape[0]
     source_count = received.grouped.shape[0] + 1
     # Keep the scalar-prefetched table bounded to 8 KiB for search meshes.
-    # Larger standalone collector shapes retain the per-source scatter.
+    # Larger tables still use the validated source spans, in source order.
     from .beam_stream3_capacity import uses_extent_table
     if not uses_extent_table(shards, source_count):
         def apply_by_source():

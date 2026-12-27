@@ -5,7 +5,8 @@ for an absent edge. The bytes of vertex i encode i+1, little endian.
 A route keeps the original row-local edge ordinal, including parallel
 edges. This adapter does not alter selection, balancing or publication.
 """
-from dataclasses import dataclass
+from bisect import bisect_right
+from dataclasses import InitVar, dataclass
 from hashlib import sha256
 from typing import NamedTuple
 
@@ -133,6 +134,33 @@ def _field_dtype(max_value):
     return next(t for t in (np.uint8, np.uint16, np.uint32) if max_value <= np.iinfo(t).max)
 
 
+class _DegreeRuns(NamedTuple):
+    """Breakpoints of the prefix sum of descending row lengths."""
+    parents: tuple[int, ...]
+    edges: tuple[int, ...]
+    degrees: tuple[int, ...]
+
+
+def _degree_runs(lengths):
+    # Reuse the temporary row lengths. Neither a histogram indexed by the
+    # maximum degree nor a prefix entry per vertex survives construction.
+    lengths.sort()
+    ordered = lengths[::-1]
+    changes = np.flatnonzero(ordered[1:] != ordered[:-1]) + 1
+    starts = np.concatenate((np.zeros(1, dtype=np.int64), changes))
+    slopes = ordered[starts]
+    edges = np.zeros_like(starts)
+    np.cumsum(np.diff(starts) * slopes[:-1], out=edges[1:])
+    return _DegreeRuns(tuple(starts.tolist()), tuple(edges.tolist()), tuple(slopes.tolist()))
+
+
+def _count(value, name):
+    if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer))
+            or value < 0):
+        raise ValueError(f"{name} must be a nonnegative integer")
+    return int(value)
+
+
 @dataclass(frozen=True)
 class AdjacencyStructure:
     vertex_count: int
@@ -144,6 +172,12 @@ class AdjacencyStructure:
     csr_bytes: int
     logical_width: int = _ID_BYTES
     commuting: bool = False
+    _runs: InitVar[_DegreeRuns | None] = None
+
+    def __post_init__(self, _runs):
+        # Host query index. Keep it across dataclasses.replace without
+        # exporting potentially thousands of breakpoints in asdict/JSON.
+        object.__setattr__(self, "_runs", _runs)
 
     @property
     def effective_actions(self):
@@ -159,6 +193,32 @@ class AdjacencyStructure:
         # graph recovers the originating row by division with its stride.
         return (2 * _ID_BYTES if self.extended_edges and self.layout == "csr" else 0)
 
+    def max_edges(self, parents):
+        """Most edges from this many distinct vertices, counting parallel edges."""
+        parents = _count(parents, "parents")
+        runs = self._runs
+        if runs is None:
+            # Exact for regular rows. Legacy summary-only callers without
+            # the degrees retain their conservative rectangular envelope.
+            return min(self.edge_count, parents * self.action_images)
+        if parents >= self.vertex_count:
+            return self.edge_count
+        i = bisect_right(runs.parents, parents) - 1
+        return runs.edges[i] + (parents - runs.parents[i]) * runs.degrees[i]
+
+    def parents_fitting(self, edges):
+        """Largest number of distinct parents guaranteed to fit the edge budget."""
+        edges = _count(edges, "edges")
+        # Includes any trailing zero-degree vertices. Below this point
+        # the selected run always has strictly positive slope.
+        if edges >= self.edge_count:
+            return self.vertex_count
+        runs = self._runs
+        if runs is None:
+            return min(self.vertex_count, edges // self.action_images)
+        i = bisect_right(runs.edges, edges) - 1
+        return runs.parents[i] + (edges - runs.edges[i]) // runs.degrees[i]
+
     def producer_rows(self, parents):
         """Bound rank work independently from the storage of the frontier."""
         if not self.extended_edges:
@@ -166,7 +226,7 @@ class AdjacencyStructure:
         # The beam contains distinct vertex IDs after exact S4/S5. Even
         # when all high-degree vertices meet on one rank, their rows are
         # disjoint intervals of the original edge array.
-        edges = min(self.edge_count, parents * self.action_images)
+        edges = self.max_edges(parents)
         return (edges + _MAX_MOVES - 1) // _MAX_MOVES
 
 
@@ -208,6 +268,8 @@ class AdjacencyGraph:
         self.targets = np.array(targets, dtype=np.int32, copy=True)
         degrees = np.diff(self.indptr)
         degree = int(degrees.max())
+        runs = None if edges == n * degree else _degree_runs(degrees)
+        del degrees
         # A graph with no edges has an entirely masked column.
         self.shape = (max(1, degree), _ID_BYTES)
         if scores is None:
@@ -239,7 +301,7 @@ class AdjacencyGraph:
         self._targets_bitmap.flags.writeable = False
         self.structure = AdjacencyStructure(
             n, edges, max(1, degree), max(1, int(np.count_nonzero(reachable))),
-            "dense" if dense else "csr", dense_bytes, csr_bytes)
+            "dense" if dense else "csr", dense_bytes, csr_bytes, _runs=runs)
 
     def __len__(self):
         return self.shape[0]

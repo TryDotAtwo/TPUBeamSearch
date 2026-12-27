@@ -168,11 +168,67 @@ def test_packed_s3_source_preserves_live_words_counts_and_snapshot_tails(
 
 
 def test_eight_rank_stream3_accepts_donor_s3_capacity_per_peer():
-    from tpu_beam_search.beam_remote_exchange import make_stream3_collect_call
+    from functools import partial
+    from itertools import count
+    import numpy as np
+    from test_beam_hash import oracle
+    from tpu_beam_search.beam_remote_exchange import _collect_stream3_groups, make_stream3_collect_call
+    from tpu_beam_search.beam_s4_ready import plan_s4_ready_claims
+    from tpu_beam_search.beam_stream3_capacity import uses_extent_table, uses_shard_directory
+
     assert callable(make_stream3_collect_call(SimpleNamespace(size=8),capacity=16384,
         receive_capacity=30720))
     with pytest.raises(ValueError,match='candidate capacity'):
         make_stream3_collect_call(SimpleNamespace(size=8),capacity=32768)
+
+    # One shard above the coalesced scatter limit. The local wire includes
+    # remote padding. Two nonadjacent peers append in ascending source order.
+    ranks, shards = 8, 65
+    directory = uses_shard_directory(shards, ranks)
+    assert directory and not uses_extent_table(shards, ranks)
+    a = np.full((shards, 8, 128), 17, np.uint32)
+    b = np.full_like(a, 29)
+    controls = np.zeros_like(a)
+    controls[-1, :2, 0] = [126, 3]
+    controls[0, 7, 1] = 9
+    words = np.arange(ranks * 8 * 128, dtype=np.uint32).reshape(ranks, 8, 128)
+    counts = np.zeros((ranks, 128), np.uint32)
+    counts[[0, 2, 7], 0] = 2
+    want_a, want_b, want_controls = a.copy(), b.copy(), controls.copy()
+    want_claims = np.zeros(shards, np.uint32)
+    for lane, shard in enumerate((0, shards - 1)):
+        h = next(i for i in count() if oracle(i, 0, 0x13198a2e03707344) % shards == shard)
+        words[:, :4, lane] = [h, 0, 0, 0]
+        counts[[0, 2, 7], 1 + shard] = 1
+        local, peer = controls[shard, :2, 0].tolist()
+        want_a[shard, :, local] = words[0, :, lane]
+        want_b[shard, :, peer:peer+2] = words[[2, 7], :, lane].T
+        want_controls[shard, [2, 3, 4, 6], 0] = [1, 2, 1, 1]
+        want_claims[shard] = 1
+
+    # S4 claims A after the local append, so both peers must land in B.
+    claim = partial(plan_s4_ready_claims, clean_ready_threshold=128, dirty_trigger=1,
+                    receive_reserve=4)
+    wire = np.pad(words[0], ((0, 0), (0, (ranks - 1) * 128)), constant_values=77)
+    for invalid in (False, True):
+        if invalid:
+            counts[7, [1, shards]] = [2, 0]  # same total, wrong span for lane 1
+        votes = []
+        def agree(error):
+            votes.append(int(error[0, 0]))
+            return error
+        actual = _collect_stream3_groups(
+            *map(jnp.asarray, (a, b, controls, wire, counts[:1], words[1:], counts[1:])),
+            agree, receive_capacity=4, shard_directory=directory, compact_control_plan=True,
+            s4_claim=claim, source_active=jnp.bool_(True), interpret=True)
+        assert votes == [int(invalid)] and int(actual[3][0, 0]) == int(invalid)
+        if invalid:
+            want_a, want_b, want_controls = a, b, controls.copy()
+            want_controls[:, 7, 0] = 1
+            want_claims[:] = 0
+        for result, expected in zip((*actual[:3], actual[4]),
+                                    (want_a, want_b, want_controls, want_claims), strict=True):
+            np.testing.assert_array_equal(result, expected)
 
 
 @pytest.mark.parametrize("case", ["fit", "other-sibling", "cap-plus-one",

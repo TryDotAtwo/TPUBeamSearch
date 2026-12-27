@@ -58,6 +58,33 @@ def test_dense_boundary_and_checked_birth_request():
     assert AdjacencyGraph([[0] * 256]).vertex_path(0, [255]) == [0, 0]
 
 
+def test_compact_narrow_csr_replays_parallel_arcs_after_sink_rows():
+    rows = [[] for _ in range(70)]
+    rows[0] = list(range(1, 66))
+    rows[65], rows[66], rows[67] = [66, 66, 67], [68, 69], [66, 66]
+    graph = AdjacencyGraph(rows)
+    degree = graph.structure
+    assert degree.layout == "csr" and not degree.extended_edges
+    assert [degree.max_edges(p) for p in (0, 1, 2, 3, 65)] == [0, 65, 68, 70, 72]
+    assert [degree.parents_fitting(e) for e in (64, 65, 69, 71, 72)] == [0, 1, 2, 3, 70]
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    session = prepare_graph_search(graph, 69, mesh=mesh, beam_width=65, max_steps=3,
+                                   shard_count=1, interpret=True)
+    plan = session.geometry
+    # A 65x65 rectangle can have at most 72 edges from distinct parents.
+    assert plan.logical_parents_per_slot and plan.work.live_edges_upper_bound == 72
+    assert 72 <= plan.work.score_slots < 65 * 65
+    result, solutions = session.search(0)
+    assert result.status == "stop" and result.published.depth == 2
+    solution, = solutions
+    assert solution.path.moves == (64, 0, 1) and solution.replay.reached_goal
+    assert graph.vertex_path(0, solution.path.moves) == [0, 65, 66, 69]
+    assert session.verify_frontier(0, result.published)["checked_links"] == 67
+
+    wide = AdjacencyGraph([[1] * 300, [2] * 100, [3] * 100, [0] * 100, []])
+    assert wide.structure.producer_rows(2) == 2  # 400 edges. A padded 2x300 requires three groups.
+
+
 def test_regular_wide_edges_cross_rows_and_preserve_nonzero_parent():
     from tpu_beam_search.beam_adjacency import EDGE_GROUP_BITS
     from tpu_beam_search.beam_edge_stream import _edges

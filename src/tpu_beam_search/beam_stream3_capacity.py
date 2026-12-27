@@ -24,7 +24,10 @@ def uses_extent_table(shards, sources):
 
 
 def uses_shard_directory(shards, sources):
-    return sources > 1 and shards <= MAX_LOGICAL_SHARDS and uses_extent_table(shards, sources)
+    # Each source sends one count tile per destination. Only its own
+    # shard counts follow the total. The owner field is one byte.
+    # The receiver's optional scalar extent table is a separate choice.
+    return 1 < sources <= (1 << 8) and 1 <= shards <= MAX_LOGICAL_SHARDS
 
 
 def native_directory_pack(implicit, interpret, ranks, capacity):

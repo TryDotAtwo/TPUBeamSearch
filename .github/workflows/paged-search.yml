@@ -24,6 +24,8 @@ on:
       - 'benchmarks/beam_cube555_scale_physical_gate.py'
       - 'src/tpu_beam_search/beam_external_sort.py'
       - 'src/tpu_beam_search/beam_remote_exchange.py'
+      - 'src/tpu_beam_search/beam_collector.py'
+      - 'tests/test_beam_remote_exchange.py'
       - 'src/tpu_beam_search/beam_search_geometry.py'
       - 'src/tpu_beam_search/beam_s4_merge.py'
       - 'src/tpu_beam_search/beam_s4_commit.py'
@@ -79,6 +81,7 @@ jobs:
       - run: >-
           python -m pytest -q -x
           tests/test_beam_permutation_search.py::test_verified_delivery_rebuilds_only_compatible_layouts
+          tests/test_beam_remote_exchange.py::test_eight_rank_stream3_accepts_donor_s3_capacity_per_peer
           tests/test_beam_adjacency.py
           tests/test_beam_permutation_search.py::test_structural_parent_breakpoints_preserve_exhaustive_choice
       - run: >-

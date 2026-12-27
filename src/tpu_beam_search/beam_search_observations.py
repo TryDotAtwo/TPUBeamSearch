@@ -85,6 +85,9 @@ def choose_observed(plan, target, max_steps, limits, pins):
     with _lock:
         records = [(history, obs) for history, obs in _live.items()
                    if obs.key[:4] == scope]
+    # Equal physical S2 rows can represent different logical CSR epochs.
+    records = [(history, obs) for history, obs in records
+               if obs.geometry.logical_parents_per_slot == plan.logical_parents_per_slot]
     baseline = _axes(plan)
     references = [(history, obs) for history, obs in records if _axes(obs.geometry) == baseline]
     if not references:

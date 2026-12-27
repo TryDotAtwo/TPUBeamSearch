@@ -236,7 +236,7 @@ def _make_consumer_block(consumer, mesh, width, *, capture_jobs=True):
 def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                                 score_one_slot=None, score_ring=None,
                                 score_ring_by_ring=None,
-                                parents_per_slot,
+                                parents_per_slot, logical_parents_per_slot=None,
                                 slot_count, move_count, weights_example,
                                 bucket_count=0, k1_table_example=None,
                                 suffix_words_example=None, suffix_count=0,
@@ -650,7 +650,10 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     generators, central, zobrist, k1_table, suffix_words)
 
     prepare_edges = None
-    if isinstance(weights_example, GraphTransitions) and weights_example.extended_edges:
+    if logical_parents_per_slot is not None and not isinstance(weights_example, GraphTransitions):
+        raise ValueError("only CSR inputs can compact logical parent rings")
+    if isinstance(weights_example, GraphTransitions) and (
+            weights_example.extended_edges or logical_parents_per_slot is not None):
         from .beam_edge_stream import make_edge_stream
         if (slot_count != 1 or move_count != weights_example.move_count or score_ring is None
                 or k1_table_example is not None or frontier_codec is not None):
@@ -659,7 +662,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
             mesh, weights_example, _ring_specs(), assemble_ring,
             parents_per_slot=parents_per_slot, rings_per_consume=rings_per_consume,
             implicit_ordinals=implicit_window_ordinals, compact_immediate=compact_immediate_solutions,
-            ring_relative_payload=ring_relative_payload)
+            ring_relative_payload=ring_relative_payload, logical_parents_per_slot=logical_parents_per_slot)
 
     def consume_local(state, ring, depth, beam, force, neutral):
         local_state = jax.tree.map(lambda value: value[0], state)
@@ -688,7 +691,7 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
             rings_per_consume, producer, consumer, block_call, produce_window,
             owned_block_call, tune_gather, lean, activate_alternative)
     return ShardedFrontierCalls(
-        producer, consumer, ranks, capacity, parents_per_slot, slot_count,
+        producer, consumer, ranks, capacity, logical_parents_per_slot or parents_per_slot, slot_count,
         move_count, bucket_count, suffix_count,
         k1_table_example is not None, suffix_words_example is not None, mesh,
         consumer_block, prepare_edges)
