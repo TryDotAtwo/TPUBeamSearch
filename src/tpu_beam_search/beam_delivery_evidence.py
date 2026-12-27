@@ -29,12 +29,8 @@ def _key(obj):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, timed, storage):
-    """Wheel RECORD + effective runtime, graph, scoring and device order.
-
-    An editable install without wheel file identities stays process-local.
-    Model identity is only supported for the CLI's fixed scorer implementations.
-    """
+def installed_code():
+    """Identity of installed package code and packaged loader resources."""
     try:
         records = files("tpu-beam-search")
     except (PackageNotFoundError, OSError):
@@ -43,6 +39,14 @@ def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, ti
                   if entry.parts and entry.parts[0] == "tpu_beam_search" and entry.hash is not None
                   and entry.suffix in (".py", ".gz"))
     if not any(name.endswith("/cli.py") for name, _ in code):
+        return None
+    return code
+
+
+def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, timed, storage):
+    """Match tuning evidence to both the installed program and the host."""
+    code = installed_code()
+    if not code:
         return None
     from .beam_hardware import location
     hardware = [(d.platform, d.device_kind, location(d)) for d in mesh.devices.flat]

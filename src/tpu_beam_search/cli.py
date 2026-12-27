@@ -193,6 +193,8 @@ def _parser():
     cube.add_argument("--scramble", type=int, help="also solve a reproducible generated scramble")
     cube.add_argument("--seed", type=int)
     cube.add_argument("--release", type=Path, help="offline copy of the pinned cube555-inputs.zip")
+    cube.add_argument("--cache-seed", nargs=3, metavar=("ZIP_OR_HTTPS", "SHA256", "TARGET"),
+                      help="trusted precompiled release, pinned digest and target signature")
     cube.add_argument("--check-inputs", action="store_true", help="load and verify the model and rows on CPU")
     return parser
 
@@ -210,15 +212,22 @@ def _run(args, events):
     else:
         mesh = local_tpu_mesh()
     result = dict(task=args.task, requested_beam=args.beam, max_steps=args.max_steps,
-                  versions={p: _release(p) for p in ("tpu-beam-search", "jax", "jaxlib", "libtpu")},
+                  versions={p: _release(p) for p in ("tpu-beam-search", "jax", "jaxlib", "libtpu", "zstandard")},
                   devices=_devices(mesh), tensorcores=_tensorcore_info(mesh), searches=[])
     if args.task == "cube555":
         from .cube555_inputs import CHECKPOINT_SHA, cube_problem, load_model, prepare_inputs
         from .artgor_exact_inference import ArtgorExactConfig, prepare_artgor_exact_inference
+        from .beam_cache_seed import runtime_key, install
+        result.update(checkpoint=CHECKPOINT_SHA)
+        result["cache_target"] = runtime_key(result)
+        if args.cache_seed:
+            begin = perf_counter()
+            result["cache_seed"] = install(cache, *args.cache_seed, current=result["cache_target"])
+            result["cache_seed"]["seconds"] = perf_counter() - begin
         payload = prepare_inputs(root / "cube555", release=args.release)
         names, moves, goal, tasks = cube_problem(payload, args.row, scramble=args.scramble, seed=args.seed)
         params = load_model(payload)
-        result.update(checkpoint=CHECKPOINT_SHA, scorer="resmlpq_bf16", tasks=[t[0] for t in tasks])
+        result.update(scorer="resmlpq_bf16", tasks=[t[0] for t in tasks])
         # Use the same validated row tile for prefix and head. The two
         # dispatches preserve the rounding boundary of this checkpoint.
         config = ArtgorExactConfig(precision="bf16", prefix_bm=ArtgorExactConfig().head_bm)
