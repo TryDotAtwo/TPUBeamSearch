@@ -485,6 +485,33 @@ def portable_result(receipt, destination):
             len(set(ranks_on_mesh)) != ranks or any(not a[2] for a in ranks_on_mesh) or
             any(d["platform"] != "tpu" for d in raw["devices"])):
         raise ValueError("Requested TPU or problem size differs from installed execution")
+    if "star_positions" in requested:
+        row, = raw["searches"]
+        n = requested["star_positions"]
+        m = n - 1
+        # Equal transpositions cancel, distinct ordered pairs are distinct
+        # 3-cycles. Three changed leaves need at least three swaps.
+        bound = 1 + m * (m - 1)
+        verify = row["verification"]
+        expected = [["swap-1", f"swap-{n // 2}", f"swap-{m}"]]
+        if (k != bound or row["status"] != "stop" or row["depth"] != 2
+                or row["paths"] != expected or row["replayed"] != 1
+                or verify["logical_bytes_per_row"] != n or verify["final_rows"] != k
+                or [v["count"] for v in verify["layers"]] != [m, bound]
+                or verify["checked_links"] != m + bound):
+            raise ValueError("Star transpositions differ from the two complete layers or shortest word")
+        out = select(raw, "requested_beam max_steps versions scorer geometry devices tensorcores "
+                          "scorer_work graph peer_wave")
+        out.update(status="passed", variant="search", run=NAME, source=SHA,
+                   accelerator=TYPE, zone=ZONE, chips=CHIPS, star_positions=n,
+                   provisioning=launch_request.get("provisioning", "flex-start"),
+                   elapsed_seconds=receipt["elapsed_seconds"],
+                   search=select(row, "status depth counts seconds paths replayed layers verification"))
+        print("Verified search", TYPE, "star", n, row["paths"], "cold s", row["seconds"])
+        print("Geometry", json.dumps(geometry))
+        print("TensorCores", json.dumps(raw["tensorcores"]), "work", json.dumps(raw["scorer_work"]))
+        print("Verified frontier", json.dumps(verify))
+        return write_metrics(out, destination)
     row, sample = raw["searches"]
     if (row["task"] != f"row-{requested['row']}" or not row["replayed"] or
             len(row["paths"]) != row["replayed"] or row["status"] != "stop"):

@@ -107,11 +107,16 @@ def run(sha, bucket, launch):
                 receipt.update(ok="keys" in receipt["score_boundary"], stage="score_only")
                 return
 
-            args = [str(root / "venv/bin/tpubeam"), "cube555",
+            if "star_positions" in spec:
+                # An ordinary graph JSON. No case logic is imported by the solver.
+                step("graph", [python, "examples/star_transpositions.py", str(spec["star_positions"])], 60)
+                task = ["solve", str(root / "graph.log")]
+            else:
+                task = ["cube555", "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
+                        "--seed", str(spec["seed"])]
+            args = [str(root / "venv/bin/tpubeam"), *task,
                     "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
-                    "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
-                    "--seed", str(spec["seed"]), "--cache-dir", str(work),
-                    "--timings", "--output", str(output)]
+                    "--cache-dir", str(work), "--timings", "--output", str(output)]
             if spec.get("measure_full_layer"):
                 args.append("--measure-full-layer")
                 if "budget_seconds" in spec:

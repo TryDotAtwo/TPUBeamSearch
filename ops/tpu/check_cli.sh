@@ -9,6 +9,18 @@ cd "$root/installed"
 unset PYTHONPATH
 cube=(cube555 --row 40 --beam 1000 --max-steps 4 --cache-dir "$root/data" --check-inputs)
 cli=("$root/venv/bin/tpubeam")
+if n=$(jq -er '.case.star_positions' "$GITHUB_WORKSPACE/ops/tpu/request.json"); then
+    k=$(( (n-1)*(n-2)+1 ))
+    jq -e --argjson k "$k" '.case.beam == $k and .case.depth == 3 and .case.verify_frontier' \
+        "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null
+    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/star_transpositions.py" "$n" > star.json
+    "${cli[@]}" solve star.json --cpu --plan --beam "$k" --max-steps 3 \
+        --cache-dir "$root/data" --output plan.json
+    jq -e --argjson n "$n" '.graph.actions == $n-1 and .geometry.max_live_candidates ==
+        .geometry.parents_per_slot * ($n-1) and .geometry.candidate_capacity >=
+        .geometry.max_live_candidates' plan.json
+    exit 0
+fi
 if jq -e '.case.export_cache' "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null; then
     "$root/venv/bin/python" "$GITHUB_WORKSPACE/ops/tpu/run_release_notebook.py" --check
     if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then

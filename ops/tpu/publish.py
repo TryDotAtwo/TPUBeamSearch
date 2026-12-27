@@ -48,12 +48,13 @@ def publish():
 
     prefix = "cube555/r8-github/" + run_id
     if portable:
-        prefix = "cube555/portable/" + run_id + "/" + target
+        task = "permutations" if "star_positions" in request["case"] else "cube555"
+        prefix = task + "/portable/" + run_id + "/" + target
     api = HfApi(token=exchange())
     commit = api.upload_folder(
         repo_id=DATASET, repo_type="dataset", folder_path=directory, path_in_repo=prefix,
         allow_patterns=[p.name for p in paths],
-        commit_message=("Cube555 installed search " + target + " at " if portable else
+        commit_message=(task + " installed search " + target + " at " if portable else
                         "Cube555 unpaired control at " if archive else
                         "Cube555 paired eight-chip measurements at ") + revision[:12])
     print(f"{HUB}/datasets/{DATASET}/tree/{commit.oid}/{prefix}", flush=True)

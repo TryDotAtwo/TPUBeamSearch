@@ -1,0 +1,15 @@
+{
+  "id": "trydotatwo/tpubeamsearch-cube555-portable",
+  "title": "TPUBeamSearch Cube555 Portable",
+  "code_file": "cube555_portable.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": true,
+  "enable_internet": true,
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
