@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from .beam_adjacency import AdjacencyGraph, GraphTransitions
 from .beam_candidate_round import CandidateRoundState
 from .beam_frontier_scheduler import _OWNED_STREAM_BUFFERS, run_sharded_frontier_depth
 from .beam_histogram_snapshot import histogram_version_width
@@ -619,6 +620,14 @@ def replay_sharded_search_result(result, initial_state, generators, goal_state,
             result.solved, result.published.history, suffix_table,
             world_size=len(result.published.counts), move_count=shape[0],
             k1_neighborhood=k1_neighborhood)
+    if isinstance(generators, AdjacencyGraph):
+        from .beam_solution import SolutionReplay
+        origin = int.from_bytes(bytes(initial_state), "little") - 1
+        def replay_edges(path):
+            nodes = generators.vertex_path(origin, path.moves)
+            final = generators.encode(nodes[-1])
+            return SolutionReplay(tuple(map(int, final)), bool(np.array_equal(final, goal_state)))
+        return tuple(ReplayedSolution(path, replay_edges(path)) for path in paths)
     return tuple(ReplayedSolution(
         path, replay_move_sequence(
             initial_state, generators, path.moves, goal_state))
@@ -805,6 +814,10 @@ def run_sharded_beam_depth(current, calls, pool, round_state,
         return _finish_paged_beam_depth(current, state, jobs, calls, final_depth_call,
                                        generators, beam, release_streams=own_streams)
 
+    if isinstance(generators, GraphTransitions):
+        from .beam_final_materialization_round import GraphFinal
+        counts = jax.device_put(np.asarray(current.counts, np.uint32), NamedSharding(calls.mesh, P()))
+        generators = GraphFinal(generators, counts)
     if own_streams:
         materialize, arguments = final_depth_call.prepare_epoch(
             state.streams, state.error, beam, frontier, generators, owned=True)
@@ -1054,6 +1067,8 @@ class ShardedSearchSession:
 
         if self.frontier_codec is not None:
             raise ValueError('paged search requires a host root for exact recovery')
+        if isinstance(self.generators, GraphTransitions):
+            raise ValueError('graph search requires a checked vertex root')
         if self._checked_root_only:
             raise ValueError('orbit-specialized S2 requires the checked permutation root')
 
@@ -1180,7 +1195,11 @@ def prepare_sharded_search_session(calls, *, ring_count,
                                 or value.ndim == 0 or value.shape[0] != ranks
                                 for value in final_leaves)):
         raise ValueError('final_state_template must have one leading entry per rank')
-    if (not isinstance(generators, jax.Array) or generators.ndim != 2
+    if isinstance(generators, GraphTransitions):
+        if (generators.move_count != frontier_calls.move_count or sparse_s2 or frontier_codec
+                or k1_neighborhood is not None or generators is not weights):
+            raise ValueError('graph calls require a single checked transition table')
+    elif (not isinstance(generators, jax.Array) or generators.ndim != 2
             or generators.shape[0] != frontier_calls.move_count
             or generators.dtype != jnp.int32):
         raise ValueError('generators must be int32 [compiled_move_count,state_width]')

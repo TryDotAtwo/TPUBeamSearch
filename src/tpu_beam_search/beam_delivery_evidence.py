@@ -1,8 +1,8 @@
 """Private, passive evidence for the installed search.
 
-Price S3 peer concurrency together with final materialization granularity.
-Keep observations of the exact packed reader separate. A change of S1 batch or S3 ownership
-could change rounding or ties. This cache cannot authorize one.
+Price complete implementations of S2, exchange and final delivery.
+Keep observations of the packed reader separate. A change of S1 batch or
+S3 ownership could change rounding or ties. This cache cannot authorize one.
 No links, states, logs or executable objects are written here.
 """
 from collections import defaultdict
@@ -66,8 +66,13 @@ def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, ti
         return None
     flags = {k: v for k, v in os.environ.items() if
              k.startswith(("TPUBS_EXPERIMENTAL_", "JAX_", "XLA_")) or k == "LIBTPU_INIT_ARGS"}
+    from .beam_adjacency import AdjacencyGraph
+    if isinstance(generators, AdjacencyGraph):
+        actions, target = generators.identity(), int(goal)
+    else:
+        actions, target = generators.tolist(), goal.tolist()
     return _key([code, versions, sys.version_info[:2], hardware, cpu, flags,
-                 generators.tolist(), goal.tolist(), scorer, checkpoint, timed, storage])
+                 actions, target, scorer, checkpoint, timed, storage])
 
 
 def delivery_target(program, *, timed, tasks, release_seed=None, measure_full_layer=False):
@@ -282,7 +287,7 @@ def _valid_width(width, limit):
     return type(width) is int and 128 <= width <= limit and not (width & (width - 1))
 
 
-def _choose(rows, baseline, budget, limit, ranks, *, failed=()):
+def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(), admit=None):
     """Pair by pre-existing inputs and cache regime before any statistics.
 
     Give each observed request one vote, not one vote per invocation. Repeated
@@ -297,10 +302,10 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=()):
     # Compare whole schedules. Zero denotes the mesh default, including
     # the implicit serial handshake on an unknown chip grid.
     by_plan = defaultdict(dict)
-    control = baseline, 0
+    control = (baseline, 0, *implementation)
     blocked = set()
-    for width, peer, case, regime, lo, hi, cost, low_peak, peak in rows:
-        mode = width, peer
+    for width, peer, case, regime, lo, hi, cost, low_peak, peak, *variant in rows:
+        mode = (width, peer, *variant)
         if not _valid_width(width, limit) or type(peer) is not int or not 0 <= peer < ranks:
             continue
         if (not lo or lo != hi or not isfinite(cost) or cost <= 0 or
@@ -319,7 +324,7 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=()):
     # timing sample. If it hit the control, an equally verified transfer
     # can be preferable even when the older control was faster.
     recovery = control in failed
-    best = -float("inf") if recovery else 0.
+    ranked = []
     for mode in sorted(by_plan):
         if mode == control or mode in blocked or mode in failed:
             continue
@@ -342,12 +347,18 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=()):
             results["unknown_cache_pairing"] = paired_posterior(
                 cheapest[c] - dearest[c] for c in cheapest)
             gain = min(v.expected_gain_seconds for v in results.values())
-            if gain > best:
-                best = gain
-                decision.update(method="paired_hbm_recovery" if recovery else "paired_ready_requests",
-                                selected=mode[0],
-                                s3_peer_batch_size=mode[1] or None,
-                                estimates={k: asdict(v) for k, v in results.items()})
+            if recovery or gain > 0:
+                ranked.append((gain, mode, results))
+    # Only reconstruct a competitive, measured schedule. A fresh allocation
+    # limit can veto the fastest one without hiding the next.
+    for _, mode, results in sorted(ranked, key=lambda item: -item[0]):
+        if admit is not None and not admit(mode):
+            continue
+        decision.update(method="paired_hbm_recovery" if recovery else "paired_ready_requests",
+                        selected=mode[0], s3_peer_batch_size=mode[1] or None,
+                        implementation=mode[2:],
+                        estimates={k: asdict(v) for k, v in results.items()})
+        break
     return decision
 
 
@@ -359,41 +370,57 @@ class DeliveryEvidence:
         self.target = target
         self.storage_eligible = storage_eligible
         self.scope = None
+        self.implementation = None
         self.decision = dict(method="structural")
 
-    def select(self, plan, max_steps, *, pinned, structure=None):
+    def select(self, plan, max_steps, *, pinned, structure=None, scoring=None,
+               implementation=None, alternatives=(), admit=None):
         baseline = plan.final_chunk_width
+        self.scope = None
+        # Direct callers without table identities stay in a separate scope.
+        self.implementation = implementation or (plan.frontier_arena_count, None, None)
         if self.target is None:
             self.decision = dict(method="uncached_install", selected=baseline)
             return baseline
         if self.storage_eligible is not None and not self.storage_eligible(plan, structure):
             self.decision = dict(method="unmatched_storage", selected=baseline)
             return baseline
-        self.scope = _key([self.target, max_steps, plan.beam_width, plan.rank_count,
-                           plan.shard_count, plan.bank_capacity, plan.parents_per_slot,
-                           plan.rings_per_consume, plan.frontier_arena_count])
+
+        def scope_for(variant):
+            return _key([self.target, max_steps, plan.beam_width, plan.rank_count,
+                         plan.shard_count, plan.bank_capacity, plan.parents_per_slot,
+                         plan.rings_per_consume, scoring, variant])
+
+        self.scope = scope_for(self.implementation)
         self.decision = dict(method="pinned" if pinned else "structural",
                              baseline=baseline, selected=baseline)
         try:
             if pinned or not self.path.is_file():
                 return baseline
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-                rows = db.execute("""
-                    SELECT width, peer_override, problem, regime, MIN(outcome), MAX(outcome),
+                variants = {self.scope: self.implementation}
+                if admit is not None:
+                    variants.update((scope_for(v), v) for v in alternatives)
+                marks = ",".join("?" for _ in variants)
+                rows = [(*row, *variants[scope]) for scope, *row in db.execute(f"""
+                    SELECT scope, width, peer_override, problem, regime, MIN(outcome), MAX(outcome),
                            AVG(seconds), MIN(peak), MAX(peak)
-                    FROM transfer_trials WHERE scope = ? GROUP BY width, peer_override, problem, regime
-                """, (self.scope,)).fetchall()
+                    FROM transfer_trials WHERE scope IN ({marks})
+                    GROUP BY scope, width, peer_override, problem, regime
+                """, tuple(variants))]
                 failed = set()
                 if plan.device_memory_budget_bytes is not None and self._has_failures(db):
-                    failed.update(db.execute("""
-                        SELECT width, peer_override FROM transfer_oom
-                        WHERE scope = ? AND budget >= ?
-                    """, (self.scope, plan.device_memory_budget_bytes)))
-            # A staging span limits deferred writes, never the direct transfer.
-            # Reuse measurements through the whole variable-width ABI. _choose
-            # checks actual peaks and ordered histories before ordinary admission.
+                    failures = db.execute(f"""
+                        SELECT scope, width, peer_override FROM transfer_oom
+                        WHERE scope IN ({marks}) AND budget >= ?
+                    """, (*variants, plan.device_memory_budget_bytes))
+                    failed.update((width, peer, *variants[scope]) for scope, width, peer in failures)
             self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
-                                    MAX_VARIABLE_CHUNK, plan.rank_count, failed=failed)
+                                    MAX_VARIABLE_CHUNK, plan.rank_count, failed=failed,
+                                    implementation=self.implementation, admit=admit)
+            # Charge successes and OOMs to the actual executable.
+            self.implementation = self.decision.get("implementation", self.implementation)
+            self.scope = scope_for(self.implementation)
         except (OSError, ValueError, TypeError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
             return baseline
@@ -474,7 +501,7 @@ class GatherEvidence:
     An explicit experiment is the only operation that buys a second reader.
     """
 
-    def __init__(self, directory, target, plan, horizon, *, baseline="words"):
+    def __init__(self, directory, target, plan, horizon, *, baseline="words", implementation=None):
         self.path = Path(directory).absolute() / "readers.sqlite"
         self.work_path = Path(directory).absolute() / "delivery.sqlite"
         self.horizon = horizon
@@ -487,7 +514,8 @@ class GatherEvidence:
                 and plan.rings_per_consume > 1):
             self.key = (target, baseline, horizon, plan.beam_width, plan.rank_count, plan.shard_count,
                         plan.bank_capacity, plan.parents_per_slot, plan.rings_per_consume,
-                        plan.frontier_capacity, plan.final_chunk_width, plan.s3_peer_batch_size)
+                        plan.frontier_capacity, plan.final_chunk_width, plan.s3_peer_batch_size,
+                        implementation)
 
     def available(self):
         try:

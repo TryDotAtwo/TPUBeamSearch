@@ -1,0 +1,265 @@
+"""Finite directed graphs with ordered, possibly missing, transitions.
+
+Vertices in the public API are zero based. Device code zero is reserved
+for an absent edge. The bytes of vertex i encode i+1, little endian.
+A route keeps the original row-local edge ordinal, including parallel
+edges. This adapter does not alter selection, balancing or publication.
+"""
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+
+_ID_BYTES = np.dtype(np.uint32).itemsize
+_ROW_BYTES = 16  # ordinary frontier row alignment, including response metadata
+_MAX_MOVES = 1 << 8  # low byte of route_packed
+_MAX_INDEX = np.iinfo(np.int32).max
+
+
+def _device_codes(rows):
+    v = rows[..., :_ID_BYTES].astype(jnp.uint32)
+    return v[..., 0] | (v[..., 1] << 8) | (v[..., 2] << 16) | (v[..., 3] << 24)
+
+
+def _codes_to_rows(code):
+    shifts = jnp.arange(_ID_BYTES, dtype=jnp.uint32) * 8
+    raw = (code[:, None] >> shifts).astype(jnp.uint8)
+    return jnp.pad(raw, ((0, 0), (0, _ROW_BYTES - _ID_BYTES)))
+
+
+class GraphTransitions(NamedTuple):
+    """Replicated transition data. Offsets are absent for a dense table."""
+    targets: jax.Array
+    offsets: jax.Array | None
+    ordinals: jax.Array
+    keys: jax.Array
+
+    @property
+    def move_count(self):
+        return self.ordinals.shape[0]
+
+    @property
+    def shape(self):
+        # Logical action count and physical state width seen by the driver.
+        return (self.move_count, _ROW_BYTES)
+
+    @property
+    def vertex_count(self):
+        return self.keys.shape[0] - 1
+
+    def _lookup(self, codes, moves):
+        """One checked table access per edge, or a CSR row interval first."""
+        row = jnp.clip(codes, 1, self.vertex_count).astype(jnp.int32) - 1
+        moves = moves.astype(jnp.int32)
+        if self.offsets is None:
+            start = row * self.move_count
+            length = self.move_count
+        else:
+            start = self.offsets[row]
+            length = self.offsets[row + 1] - start
+        inside = (moves >= 0) & (moves < length)
+        # Keep the actual gather in range even for a terminal CSR row.
+        index = jnp.where(inside, start + moves, jnp.int32(0))
+        child = jnp.where(inside, self.targets[index].astype(jnp.uint32), jnp.uint32(0))
+        valid = (codes > 0) & (codes <= self.vertex_count)
+        return child, valid & (child <= self.vertex_count)
+
+    def materialize(self, parents, parent_indices, moves):
+        index = jnp.minimum(parent_indices, parents.shape[0] - 1).astype(jnp.int32)
+        child, ok = self._lookup(_device_codes(parents[index]), moves)
+        return _codes_to_rows(child), ok & (parent_indices < parents.shape[0]) & (child != 0)
+
+
+@jax.jit
+def successor_codes(parents, table):
+    """Expand a complete rank-local Q window without a host adjacency walk."""
+    child, ok = table._lookup(_device_codes(parents)[:, None], table.ordinals[None, :])
+    # Invalid parents in the live part of the window are fatal. Inactive
+    # parent rows are masked with exactly the usual S2 count.
+    return jnp.where(ok, child, jnp.uint32(0xffffffff))
+
+
+def transition_metadata(children, table, central, zobrist, safe_count):
+    """Build the same checked S2 input planes as permutation expansion.
+
+    The physical S2 count covers the rectangle. Only actual edges may
+    reach S3 or the solved queue. Out-of-range live codes use the common
+    invalid-key path, including the first bad ordinal.
+    """
+    codes = children.reshape(1, -1)
+    codes = jnp.pad(codes, ((0, 0), (0, -codes.size % 128)))
+    active = jnp.arange(codes.size, dtype=jnp.uint32)[None, :] < safe_count[0] * table.move_count
+    legal = codes <= table.vertex_count
+    key = table.keys[jnp.where(legal, codes, 0).astype(jnp.int32)].astype(jnp.uint32)
+    scores = jnp.where(legal, key, jnp.uint32(0xffffffff))
+    edge = active & legal & (codes != 0)
+    found = (edge & (codes == _device_codes(central))).astype(jnp.uint32)
+    # The first word is the injective ID. The remaining words are the
+    # seeded per-byte Zobrist contributions used for distribution.
+    hashes = jnp.zeros((4, codes.size), jnp.uint32)
+    for i in range(_ID_BYTES):
+        index = (i << 8) + ((codes[0] >> (8 * i)) & 255)
+        hashes ^= zobrist[:, index.astype(jnp.int32)]
+    return jnp.where(edge, hashes, 0), found, active.astype(jnp.uint32), scores
+
+
+def _integer_array(values, name):
+    array = np.asarray(values)
+    if array.ndim != 1 or (array.size and not np.issubdtype(array.dtype, np.integer)):
+        raise ValueError(f"{name} must be a one-dimensional sequence of integers")
+    # Reject mixed bool/integer rows before a common dtype can silently
+    # turn True into vertex 1.
+    if not isinstance(values, np.ndarray) and any(isinstance(v, (bool, np.bool_)) for v in values):
+        raise ValueError(f"{name} cannot contain booleans")
+    return array
+
+
+def _field_dtype(max_value):
+    return next(t for t in (np.uint8, np.uint16, np.uint32) if max_value <= np.iinfo(t).max)
+
+
+@dataclass(frozen=True)
+class AdjacencyStructure:
+    vertex_count: int
+    edge_count: int
+    action_images: int
+    max_layer_states: int
+    layout: str
+    dense_bytes: int
+    csr_bytes: int
+    logical_width: int = _ID_BYTES
+    commuting: bool = False
+
+    @property
+    def effective_actions(self):
+        return self.action_images
+
+
+class AdjacencyGraph:
+    """Immutable ordered CSR for replay. Vertex scores are minimized per step.
+
+    Supply rows of zero-based vertex IDs or CSR arrays. Duplicate edges
+    retain their ordinals. Scores are node priorities, never path costs.
+    Omitting them gives a single tie class. Device storage is selected
+    separately, so the verifier does not call the device transition code.
+    """
+
+    def __init__(self, rows=None, *, indptr=None, targets=None, scores=None):
+        if rows is not None:
+            if indptr is not None or targets is not None:
+                raise ValueError("use adjacency rows or CSR, not both")
+            if not isinstance(rows, (tuple, list, np.ndarray)) or not len(rows):
+                raise ValueError("provide a nonempty vertex list")
+            pieces = []
+            for i, row in enumerate(rows):
+                arr = _integer_array(row, f"outgoing edges at vertex {i}")
+                if arr.size and (arr.min() < 0 or arr.max() >= len(rows)):
+                    raise ValueError(f"unknown destination at vertex {i}")
+                pieces.append(arr.astype(np.int32))
+            targets = np.concatenate(pieces)
+            indptr = np.cumsum([0] + [len(piece) for piece in pieces], dtype=np.int64)
+        else:
+            indptr = _integer_array(indptr, "CSR offsets")
+            targets = _integer_array(targets, "CSR targets")
+        n, edges = len(indptr) - 1, len(targets)
+        if (n <= 0 or indptr[0] != 0 or indptr[-1] != edges or
+                np.any(indptr[1:] < indptr[:-1])):
+            raise ValueError("CSR requires increasing offsets from 0 through the edge count")
+        if n >= _MAX_INDEX or edges > _MAX_INDEX:
+            raise ValueError("replicated graph exceeds signed 32-bit device addressing")
+        if edges and (targets.min() < 0 or targets.max() >= n):
+            raise ValueError("unknown destination in CSR targets")
+        self.indptr = np.array(indptr, dtype=np.int32, copy=True)
+        self.targets = np.array(targets, dtype=np.int32, copy=True)
+        degrees = np.diff(self.indptr)
+        degree = int(degrees.max())
+        if degree > _MAX_MOVES:
+            raise ValueError(f"outdegree {degree} exceeds the {_MAX_MOVES} ordinals of a route byte")
+        # A graph with no edges has an entirely masked column.
+        self.shape = (max(1, degree), _ID_BYTES)
+        if scores is None:
+            priorities = np.zeros(n, dtype=np.uint8)
+        else:
+            priorities = _integer_array(scores, "vertex scores")
+            if len(priorities) != n:
+                raise ValueError("provide one score per vertex")
+        # A monotone relabelling keeps all comparisons and ties, without
+        # reserving an enormous histogram for a sparse input scale.
+        values, ranks = np.unique(priorities, return_inverse=True)
+        self.score_values = values
+        self.keys = np.zeros(n + 1, dtype=_field_dtype(len(values) - 1))
+        self.keys[1:] = ranks.reshape(-1)
+        for array in (self.indptr, self.targets, self.keys, self.score_values):
+            array.flags.writeable = False
+        code_bytes = np.dtype(_field_dtype(n)).itemsize
+        dense_bytes = n * self.shape[0] * code_bytes
+        csr_bytes = self.indptr.nbytes + edges * code_bytes
+        # A dense row requires no offset gathers, but its padding can
+        # exceed the entire CSR directory. Compare bytes before allocating.
+        dense = n * self.shape[0] <= _MAX_INDEX and dense_bytes <= csr_bytes
+        self.structure = AdjacencyStructure(
+            n, edges, max(1, degree), max(1, int(np.count_nonzero(np.bincount(self.targets)))),
+            "dense" if dense else "csr", dense_bytes, csr_bytes)
+
+    def __len__(self):
+        return self.shape[0]
+
+    def transition_table(self):
+        n = self.structure.vertex_count
+        codes = (self.targets + 1).astype(_field_dtype(n))
+        offsets = self.indptr
+        if self.structure.layout == "dense":
+            rows = np.zeros(n * len(self), dtype=codes.dtype)
+            if codes.size == rows.size:
+                rows = codes
+            else:
+                start = np.arange(n, dtype=np.int64) * len(self) - self.indptr[:-1]
+                index = np.repeat(start, np.diff(self.indptr)) + np.arange(codes.size)
+                rows[index] = codes
+            codes, offsets = rows, None
+        return GraphTransitions(codes, offsets, np.arange(len(self), dtype=np.int32), self.keys)
+
+    def identity(self):
+        """Device program identity for private matching, independent of start."""
+        h = sha256(b"adjacency-vertex-priority-v1")
+        for a in (self.indptr, self.targets, self.keys):
+            h.update(a.nbytes.to_bytes(8, "little"))
+            h.update(a)
+        return h.hexdigest()
+
+    def encode(self, vertex):
+        if (isinstance(vertex, (bool, np.bool_)) or not isinstance(vertex, (int, np.integer))
+                or not 0 <= vertex < self.structure.vertex_count):
+            raise ValueError(f"unknown vertex {vertex!r}")
+        return np.frombuffer((int(vertex) + 1).to_bytes(_ID_BYTES, "little"), np.uint8)
+
+    def walk(self, root, moves):
+        """Check each edge independently against the original ordered rows."""
+        count = moves.shape[1]
+        first = int.from_bytes(bytes(root), "little") - 1
+        if not 0 <= first < self.structure.vertex_count:
+            raise ValueError("invalid graph replay root")
+        vertices = np.full(count, first, dtype=np.int32)
+        for move in moves:
+            start = self.indptr[vertices]
+            if np.any((move < 0) | (move >= self.indptr[vertices + 1] - start)):
+                raise ValueError("accepted history uses an absent edge")
+            vertices = self.targets[start + move]
+        return (vertices + 1).astype("<u4").view(np.uint8).reshape((count, _ID_BYTES))
+
+    def vertex_path(self, start, moves):
+        self.encode(start)
+        vertex = int(start)
+        path = [vertex]
+        for move in moves:
+            lo, hi = self.indptr[vertex:vertex + 2]
+            if (isinstance(move, (bool, np.bool_)) or not isinstance(move, (int, np.integer))
+                    or not 0 <= move < hi - lo):
+                raise ValueError("solution uses an absent edge")
+            vertex = int(self.targets[lo + int(move)])
+            path.append(vertex)
+        return path

@@ -15,8 +15,9 @@ from time import perf_counter
 import jax
 import numpy as np
 
+from .beam_adjacency import AdjacencyGraph
 from .beam_permutation_search import (
-    _validated_start, estimate_permutation_capacity, local_tpu_mesh, prepare_permutation_search,
+    _validated_start, estimate_permutation_capacity, local_tpu_mesh, prepare_graph_search,
 )
 from .beam_depth_driver import _SAMPLE_READY
 from .beam_hamming import hamming_targets as _hamming_targets, hamming_q as _hamming_q
@@ -126,6 +127,15 @@ def _tensorcore_info(mesh):
 
 def _graph(path):
     data = json.loads(path.read_text(encoding="utf-8"))
+    formats = {"generators", "adjacency", "indptr"}.intersection(data)
+    if len(formats) != 1 or ("targets" in data) != ("indptr" in data):
+        raise ValueError("specify one of generators, adjacency or CSR indptr/targets")
+    if "generators" not in data:
+        graph = AdjacencyGraph(data.get("adjacency"), indptr=data.get("indptr"),
+                               targets=data.get("targets"), scores=data.get("scores"))
+        graph.encode(data["start"])
+        graph.encode(data["goal"])
+        return tuple(range(len(graph))), graph, data["goal"], [("start", data["start"])]
     moves = data["generators"]
     if not isinstance(moves, dict) or not moves or not all(moves):
         raise ValueError("generators must map nonempty action names to permutations")
@@ -170,8 +180,8 @@ def _parser():
     common.add_argument("--trace-dir", type=Path, help="private XProf output for --trace-depth")
     common.add_argument("--output", type=Path, help="also save the JSON result")
     common.add_argument("--plan", action="store_true", help="prepare on this target without searching")
-    solve = sub.add_parser("solve", parents=[common], help="labelled permutation graph with Hamming Q")
-    solve.add_argument("graph", type=Path, help="JSON with goal, start and ordered generators")
+    solve = sub.add_parser("solve", parents=[common], help="ordered directed edges or labelled permutations")
+    solve.add_argument("graph", type=Path, help="JSON start, goal and generators, adjacency or CSR indptr/targets")
     solve.add_argument("--cpu", action="store_true", help="single CPU Pallas interpreter for small tasks")
     cube = sub.add_parser("cube555", parents=[common], help="released ResMLPQ and competition inputs")
     cube.add_argument("--row", action="append", type=int, default=[], help="initial_state_id, repeatable")
@@ -239,10 +249,15 @@ def _run(args, events):
         options = dict(reuse_frontier=True)
     else:
         names, moves, goal, tasks = _graph(args.graph)
-        scorer, weights = _hamming_q, _hamming_targets(moves, goal)
-        options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
-        result.update(scorer="hamming_q", distinct_hamming_targets=len(weights.values),
-                      scorer_work=weights.work(len(goal)))
+        if isinstance(moves, AdjacencyGraph):
+            scorer = weights = None
+            options = dict(interpret=cpu)
+            result.update(scorer="vertex_priority", score_classes=len(moves.score_values))
+        else:
+            scorer, weights = _hamming_q, _hamming_targets(moves, goal)
+            options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
+            result.update(scorer="hamming_q", distinct_hamming_targets=len(weights.values),
+                          scorer_work=weights.work(len(goal)))
     program = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                result.get("checkpoint"), timed=None, storage=None)
     capacity = FullInputEvidence(root, program)
@@ -262,7 +277,7 @@ def _run(args, events):
     estimate = args.beam == "max"
     if estimate and not args.plan:
         raise ValueError("--beam max requires --plan")
-    prepare = estimate_permutation_capacity if estimate else prepare_permutation_search
+    prepare = estimate_permutation_capacity if estimate else prepare_graph_search
     if not estimate:
         options.update(beam_width=args.beam, _delivery_evidence=evidence)
     session = prepare(
@@ -283,8 +298,11 @@ def _run(args, events):
             plan, rings=input_rings, retained_width=retained)
     result.update(geometry=asdict(plan), setup_seconds=perf_counter() - started,
                   prepare_events=dict(events.counters),
-                  peer_wave=(plan.s3_peer_batch_size or packed_peer_wave(mesh)) if mesh.size > 1 else 0,
-                  graph=dict(orbit_sizes=list(map(len, structure.orbits)),
+                  peer_wave=(plan.s3_peer_batch_size or packed_peer_wave(mesh)) if mesh.size > 1 else 0)
+    if isinstance(moves, AdjacencyGraph):
+        result["graph"] = asdict(structure)
+    else:
+        result["graph"] = dict(orbit_sizes=list(map(len, structure.orbits)),
                              support=list(structure.supports), actions=len(names),
                              distinct_action_bound=structure.action_images,
                              commuting_on_quotient=structure.commuting,
@@ -311,7 +329,7 @@ def _run(args, events):
                                  plan.parents_per_slot, plan.rings_per_consume, rings=input_rings),
                              state_upper_bound=str(structure.state_upper_bound),
                              layer_upper_bound=str(structure.max_layer_states),
-                             s2="delta" if session.sparse_s2 else "dense"))
+                             s2="delta" if session.sparse_s2 else "dense")
     # Already loaded weights and runtime allocations affect host availability.
     def history_budget():
         return plan_history(plan, actions=len(names), depth=args.max_steps,
@@ -320,8 +338,9 @@ def _run(args, events):
     result["history_budget"] = asdict(history_budget())
     if args.plan:
         result["observed_capacity"] = capacity.report(plan)
-        for _, start in tasks:
-            _validated_start(start, goal, structure)
+        if not isinstance(moves, AdjacencyGraph):
+            for _, start in tasks:
+                _validated_start(start, goal, structure)
     if estimate:
         result.update(status="estimated", hardware_verified=False,
                       full_input_layers_upper_bound=session.full_input_layers_upper_bound,
@@ -331,7 +350,7 @@ def _run(args, events):
     result["reader_intermediate_bytes_per_rank"] = session.reader_intermediate_bytes_per_rank
     readers = GatherEvidence(
         root, target if session.reader_intermediate_bytes_per_rank else None,
-        plan, args.max_steps, baseline=session.frontier_reader)
+        plan, args.max_steps, baseline=session.frontier_reader, implementation=evidence.implementation)
     used_prior = False
     if args.plan:
         result.update(status="prepared")
@@ -433,6 +452,8 @@ def _run(args, events):
                 full_transition=transitions > 0, first_full_depth=first_full,
                 full_transitions=transitions,
                 replayed=len(paths), events=dict(events.counters - before)))
+            if isinstance(moves, AdjacencyGraph):
+                result["searches"][-1]["vertices"] = [moves.vertex_path(start, path) for path in paths]
             if args.measure_full_layer:
                 result["searches"][-1]["forecast"] = project_remaining(
                     result["searches"][-1], beam=args.beam, horizon=args.max_steps,

@@ -545,7 +545,9 @@ def plan_permutation_search_geometry(
         raise ValueError(f'parents_per_slot * move_count must be in [1, {MAX_CANDIDATE_CAPACITY}]')
     if shard_count is not None and (type(shard_count) is not int or not 1 <= shard_count <= MAX_LOGICAL_SHARDS):
         raise ValueError(f'shard_count must be in [1, {MAX_LOGICAL_SHARDS}]')
-    logical_width = sum(map(len, structure.orbits)) if structure is not None else None
+    logical_width = getattr(structure, "logical_width", None)
+    if structure is not None and logical_width is None:
+        logical_width = sum(map(len, structure.orbits))
     if score_layout is not None and (
             not isinstance(score_layout, SplitQLayout) or not window_scorer
             or score_layout.actions != move_count or score_layout.state_len > state_width

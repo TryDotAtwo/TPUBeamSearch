@@ -9,6 +9,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 from . import beam_search_observations as _observations
+from .beam_adjacency import AdjacencyGraph, AdjacencyStructure, successor_codes
 from .beam_depth_driver import (
     BeamSearchResult,
     ReplayedSolution,
@@ -75,7 +76,8 @@ def _geometry_target(mesh, generators, goal, score_ring, weights, options):
     except TypeError:
         return None
     switches = sorted((k, v) for k, v in os.environ.items() if k.startswith("TPUBS_EXPERIMENTAL_"))
-    return (tuple(mesh.devices.flat), model, generators.tobytes(), goal.tobytes(),
+    graph = generators.identity() if isinstance(generators, AdjacencyGraph) else generators.tobytes()
+    return (tuple(mesh.devices.flat), model, graph, goal.tobytes(),
             options, tuple(switches))
 
 
@@ -193,7 +195,7 @@ class PermutationSearchSession:
     """Reusable preparation for serial searches from independent host states."""
 
     _session: ShardedSearchSession
-    _generators: np.ndarray
+    _generators: np.ndarray | AdjacencyGraph
     _goal: np.ndarray
     _max_steps: int
     geometry: PermutationSearchGeometry
@@ -201,7 +203,7 @@ class PermutationSearchSession:
     _first: bool = False
     geometry_timing_target: object = None
     _first_request: object = None
-    structure: GraphStructure | None = None
+    structure: GraphStructure | AdjacencyStructure | None = None
     sparse_s2: bool = False
     frontier_reader: str | None = None
     reader_intermediate_bytes_per_rank: int = 0
@@ -237,7 +239,8 @@ class PermutationSearchSession:
         """
         from .beam_history import replay_history_slice
 
-        root = _byte_state(start, 'start')
+        root = (self._generators.encode(start) if isinstance(self._generators, AdjacencyGraph)
+                else _byte_state(start, 'start'))
         if root.shape != self._goal.shape:
             raise ValueError('start must match the logical goal width')
         if hasattr(published, 'root') and not np.array_equal(root, published.root):
@@ -315,7 +318,8 @@ class PermutationSearchSession:
         """
         if on_depth is not None and not callable(on_depth):
             raise TypeError("on_depth must be callable")
-        start = _validated_start(start, self._goal, self.structure, self._session.frontier_codec)
+        start = (self._generators.encode(start) if isinstance(self._generators, AdjacencyGraph)
+                 else _validated_start(start, self._goal, self.structure, self._session.frontier_codec))
 
         def replay(result):
             solutions = replay_sharded_search_result(
@@ -398,9 +402,19 @@ def local_tpu_mesh():
 class PermutationCapacityEstimate:
     """Static admission bound. There are no device calls or search state here."""
     geometry: PermutationSearchGeometry
-    structure: GraphStructure
+    structure: GraphStructure | AdjacencyStructure
     sparse_s2: bool
     full_input_layers_upper_bound: int
+
+
+def prepare_graph_search(graph, goal, *args, **options):
+    """Prepare a directed AdjacencyGraph or a table of permutation actions.
+
+    For directed graphs, call session.search(vertex_id). The returned
+    moves index outgoing rows in original order. Use graph.vertex_path
+    to recover the vertex list. For permutations use a logical byte root.
+    """
+    return prepare_permutation_search(graph, goal, *args, **options)
 
 
 def estimate_permutation_capacity(generators, goal, score_ring=None, weights=None, *, max_steps, **options):
@@ -467,7 +481,9 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     ``s3_peer_batch_size`` optionally sets the number of remote peers per S3 wave.
     ``reuse_frontier=None`` admits a single orbit-packed arena when it saves
     peak storage without growing S2 work, or the wide plan cannot fit. Pin
-    True or False to require a particular representation. Gather paged rows from
+    True or False to require a particular representation. The installed search
+    may also reuse verified complete-request costs across equivalent layouts
+    that preserve scorer inputs and S3 ownership. Gather paged rows from
     the current published depth with ``read_rank``. Advancing the session
     consumes its storage; the committed history remains available for recovery.
     ``packed_frontier_moves`` applies moves directly to packed words in this arena.
@@ -480,17 +496,30 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             "beam_width='max' requires full-step capacity verification; "
             'inspect plan_permutation_search_geometry for the named-array limit '
             'and prepare a numeric beam_width')
-    goal = _byte_state(goal, 'goal')
-    state_len = goal.size
-    if not 1 <= state_len <= 256:
-        raise ValueError('goal must have a logical width in [1, 256]')
-    generators = np.asarray(generators)
-    if (generators.ndim != 2 or generators.shape[1] != state_len
-            or not 1 <= generators.shape[0] <= 256
-            or not np.issubdtype(generators.dtype, np.integer)
-            or not np.all(np.sort(generators, axis=1) == np.arange(state_len))):
-        raise ValueError('generators must be nonempty integer permutations of the logical positions')
-    generators = generators.astype(np.int32)
+    explicit = isinstance(generators, AdjacencyGraph)
+    if explicit:
+        if (score_ring is not None or weights is not None or score_mode != 'parent_q'
+                or score_scale is not None or score_max_q is not None):
+            raise ValueError('supply vertex scores in AdjacencyGraph')
+        if reuse_frontier or packed_frontier_moves or sparse_s2 or touch_bfs_radius:
+            raise ValueError('permutation codecs, delta hashes and touch BFS require permutations')
+        reuse_frontier = sparse_s2 = packed_frontier_moves = False
+        goal = generators.encode(goal)
+        state_len = goal.size
+        score_ring, weights = successor_codes, generators.transition_table()
+        score_scale, score_max_q = 1, len(generators.score_values) - 1
+    else:
+        goal = _byte_state(goal, 'goal')
+        state_len = goal.size
+        if not 1 <= state_len <= 256:
+            raise ValueError('goal must have a logical width in [1, 256]')
+        generators = np.asarray(generators)
+        if (generators.ndim != 2 or generators.shape[1] != state_len
+                or not 1 <= generators.shape[0] <= 256
+                or not np.issubdtype(generators.dtype, np.integer)
+                or not np.all(np.sort(generators, axis=1) == np.arange(state_len))):
+            raise ValueError('generators must be nonempty integer permutations of the logical positions')
+        generators = generators.astype(np.int32)
     move_count = generators.shape[0]
     if reuse_frontier is not None and type(reuse_frontier) is not bool:
         raise ValueError('reuse_frontier must be True, False or None')
@@ -573,7 +602,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     forward_depth, radius = plan_sharded_search_budget(max_steps, touch_bfs_radius)
     if sparse_s2 is not None and type(sparse_s2) is not bool:
         raise ValueError('sparse_s2 must be True, False or None for automatic selection')
-    graph = analyse_permutations(generators, goal, state_width=base_width)
+    graph = (generators.structure if explicit else
+             analyse_permutations(generators, goal, state_width=base_width))
     # The solved arena is ten uint32 planes per rank, independent of K.
     solved_bytes = 10 * np.dtype(np.uint32).itemsize * solved_capacity
     if hbm_budget_bytes is not None and solved_bytes > hbm_budget_bytes:
@@ -584,10 +614,15 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         raise ValueError('sparse S2 requires immediate-child goal checking')
     # The RNG stride belongs to the hash ABI. Changing the physical row
     # width must not change any of the four keys for a logical position.
-    class_count = int(goal.max()) + 1
+    class_count = 256 if explicit else int(goal.max()) + 1
     hash_rows = np.random.default_rng(zobrist_seed).integers(
         0, 1 << 32, size=(4, base_width, class_count), dtype=np.uint32)
     hash_rows[:, state_len:] = 0
+    if explicit:
+        # Keep every vertex distinct even if the remaining Zobrist words
+        # collide. Ordinary permutation tables are completely unchanged.
+        for column in range(state_len):
+            hash_rows[0, column] = np.arange(class_count, dtype=np.uint32) << (8 * column)
     neighborhood = None
     shared = solved_bytes + sum(int(getattr(x, 'nbytes', 0)) for x in jax.tree.leaves(weights))
     if radius:
@@ -599,7 +634,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     from .beam_cube555_frontier_codec import (
         CUBE555_LOGICAL_BYTES, prepare_cube555_packed_move_plan, prepare_orbit_frontier_codec)
     paged_width = (CUBE555_LOGICAL_BYTES + 4 + 15) // 16 * 16
-    eligible = (state_len <= CUBE555_LOGICAL_BYTES and all(
+    eligible = (not explicit and state_len <= CUBE555_LOGICAL_BYTES and all(
         np.unique(goal[list(orbit)]).size <= 1 << 5 for orbit in graph.orbits))
     if neighborhood is not None:
         shared += neighborhood.table.words.nbytes
@@ -619,13 +654,20 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     if not isinstance(score_layout, SplitQLayout):
         score_layout = None
 
-    def layout(reuse_frontier, sparse_s2=sparse_s2):
+    reuse_pin, sparse_pin = reuse_frontier, sparse_s2
+
+    def layout(reuse_frontier, sparse_s2=sparse_s2, *,
+               packed_frontier_moves=packed_frontier_moves, delivery=None):
         state_width = paged_width if reuse_frontier else base_width
         structure = (graph if state_width == base_width else
                      analyse_permutations(generators, goal, state_width=state_width))
         codec = prepare_orbit_frontier_codec(goal, structure) if reuse_frontier else None
-        device_generators = np.tile(np.arange(state_width, dtype=np.int32), (move_count, 1))
-        device_generators[:, :state_len] = generators
+        # A graph table is shared by expansion and final materialization.
+        # Account for it once, in weights, then place it once below.
+        device_generators = None
+        if not explicit:
+            device_generators = np.tile(np.arange(state_width, dtype=np.int32), (move_count, 1))
+            device_generators[:, :state_len] = generators
         device_goal = np.pad(goal, (0, state_width - state_len))
         zobrist = (hash_rows if state_width == base_width else
                    np.pad(hash_rows, ((0, 0), (0, state_width - base_width), (0, 0))))
@@ -637,7 +679,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             # Irregular permutations may use the generic bit mover instead.
             if packed_frontier_moves or candidate.operations.shape[1] <= 128:
                 move_plan = candidate
-        fixed = (shared + device_generators.nbytes + device_goal.nbytes +
+        fixed = (shared + (0 if explicit else device_generators.nbytes) + device_goal.nbytes +
                  sum(x.nbytes for x in jax.tree.leaves(codec)))
         # The generic bit mover also handles these pages. An optional register
         # table must not change feasibility or reduce the maximum width.
@@ -657,6 +699,13 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins,
             score_layout=score_layout, s3_peer_batch_size=s3_peer_batch_size,
             direct_word_features=bool(reuse_frontier and word_abi and codec.arithmetic is not None))
+        if delivery is not None:
+            # Reprice the measured implementation. Let neither its tables
+            # nor the new memory limit change the scorer or tie traversal.
+            original, chunk, peer = delivery
+            options.update(shard_count=original.shard_count, parents_per_slot=original.parents_per_slot,
+                           rings_per_consume=original.rings_per_consume,
+                           final_chunk_width=chunk, s3_peer_batch_size=peer)
         # Direct checking admits both exact hash layouts. With a folded
         # alphabet the correction table can be smaller than the dense one.
         # Neither implementation may veto the other before planning, including
@@ -692,7 +741,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         # Built-in tables are a pure function of the already bound graph.
         # Never identify a user-supplied model by its shape.
         timing_target = _geometry_target(
-            mesh, generators, goal, score_ring, () if automatic_hamming else weights,
+            mesh, generators, goal, score_ring, () if automatic_hamming or explicit else weights,
             (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
              stop_on_found, solution_mode, solved_capacity, reuse_frontier,
              move_plan is not None, interpret))
@@ -758,24 +807,68 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     if measured is not None:
         plan = measured
     elif _delivery_evidence is not None:
-        chunk = _delivery_evidence.select(
-            plan, max_steps, pinned=final_chunk_width is not None or peer_pinned, structure=structure)
-        peer = _delivery_evidence.decision.get("s3_peer_batch_size", plan.s3_peer_batch_size)
-        if (chunk, peer) != (plan.final_chunk_width, plan.s3_peer_batch_size):
-            # Re-enter ordinary admission with all semantic dimensions fixed.
+        from .beam_hamming import hamming_q
+
+        def scored_input(geometry, settings):
+            # Hamming sums at most 256 exact byte mismatches after slicing
+            # the logical row. For other scorers keep both pre-slice widths:
+            # the paged word reader can bypass the decoded storage tail.
+            if score_mode == 'parent_q' and score_ring is hamming_q:
+                return ('integer_hamming',)
+            return (settings['state_width'], geometry.retained_label_bytes_per_parent)
+
+        # installed_target covers code, model, graph, hardware and flags.
+        # These settings also constrain callers of the preparation API.
+        shape = scored_input(plan, options)
+        scoring = (shape, score_mode, score_scale, score_max_q, zobrist_seed, radius,
+                   stop_on_found, solution_mode, solved_capacity, collect_limits, interpret)
+        implementation = (plan.frontier_arena_count, sparse_s2, host_move_plan is not None)
+
+        def variants():
+            # Only identities. Construct no tables or programs to look up a cost.
+            for paged in (False, True):
+                if reuse_pin not in (None, paged) or (paged and not eligible):
+                    continue
+                for delta in (False, True):
+                    if sparse_pin not in (None, delta) or (delta and radius):
+                        continue
+                    for packed in (False, True):
+                        if packed_frontier_moves not in (None, packed) or (packed and not (paged and word_abi)):
+                            continue
+                        yield (1 if paged else 2, delta, packed)
+
+        preferred = None
+
+        def admit(mode):
+            nonlocal preferred
+            chunk, peer, arenas, delta, packed = mode
             try:
-                plan = plan_permutation_search_geometry(
-                    **(options | dict(parents_per_slot=plan.parents_per_slot,
-                                      shard_count=plan.shard_count,
-                                      rings_per_consume=plan.rings_per_consume,
-                                      final_chunk_width=chunk, s3_peer_batch_size=peer)),
-                    weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+                trial = layout(arenas == 1, delta, packed_frontier_moves=packed,
+                               delivery=(plan, chunk, peer or None))
             except GeometryCapacityError:
-                # The sampled allocator peak can understate the new phase bound.
-                # A stale alternative must never displace a legal structural plan.
-                _delivery_evidence.decision.update(
-                    method="structural", selected=plan.final_chunk_width,
-                    s3_peer_batch_size=plan.s3_peer_batch_size, trial_exceeds_budget=True)
+                return False
+            proposed, settings = trial[:2]
+            if (proposed.bank_capacity != plan.bank_capacity
+                    or proposed.frontier_capacity != plan.frontier_capacity
+                    or scored_input(proposed, settings) != shape
+                    or (proposed.frontier_arena_count, trial[-1], trial[4] is not None) != mode[2:]):
+                return False
+            storage = _delivery_evidence.storage_eligible
+            if storage is not None and not storage(proposed, settings['structure']):
+                return False
+            preferred = trial
+            return True
+
+        _delivery_evidence.select(
+            plan, max_steps, pinned=final_chunk_width is not None or peer_pinned, structure=structure,
+            scoring=scoring, implementation=implementation, alternatives=variants(), admit=admit)
+        if preferred is not None:
+            (plan, options, fixed, codec, host_move_plan, device_generators, device_goal,
+             zobrist, sparse_s2) = preferred
+            structure = options['structure']
+            state_width = options['state_width']
+            timing_target = options['timing_target']
+            reuse_frontier = options['reuse_frontier']
     elif expected_full_layers is None and not peer_pinned:
         axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width, None)
         preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
@@ -866,6 +959,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     neutral[6] = np.iinfo(np.uint32).max
     device_generators, device_goal, beam, force, neutral = jax.device_put(
         (device_generators, device_goal, beam, np.zeros((1,), np.uint32), neutral), replicated)
+    if explicit:
+        device_generators = weights
     if not sparse_s2:
         zobrist = jax.device_put(zobrist, replicated)
     session = prepare_sharded_search_session(
@@ -879,7 +974,9 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         _checked_equal=structure.correction_classes if sparse_s2 else (),
         _s2_reference_move=structure.reference_move if sparse_s2 else None,
         _checked_graph=structure if sparse_s2 else None)
-    generators.flags.writeable = goal.flags.writeable = False
+    if not explicit:
+        generators.flags.writeable = False
+    goal.flags.writeable = False
     first_request = (_observations.FirstRequest(prepare_started) if timing_target is not None
                      and max_steps else None)
     return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits, first,

@@ -838,7 +838,7 @@ def run_sharded_frontier_depth(calls, pool, state, frontier,
         capacity = locator.shape[1] if valid else 0
     if not valid or any(count > capacity for count in frontier_counts):
         raise ValueError('frontier storage does not cover the published rank counts')
-    if generators.ndim != 2 or generators.shape[0] != calls.move_count:
+    if len(generators.shape) != 2 or generators.shape[0] != calls.move_count:
         raise ValueError('generator table does not match the compiled move_count')
     if (k1_table is not None) != calls.has_k1_table:
         raise ValueError('K1 table presence must match the compiled sharded calls')

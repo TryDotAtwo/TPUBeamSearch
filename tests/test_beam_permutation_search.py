@@ -371,6 +371,65 @@ def test_measured_peer_wave_reaches_worker_without_combining_unmeasured_choices(
         run(peer=8)
 
 
+@pytest.mark.parametrize("integer_hamming", [True, False])
+def test_verified_delivery_rebuilds_only_compatible_layouts(tmp_path, monkeypatch, integer_hamming):
+    from tpu_beam_search import beam_permutation_search as api
+    from tpu_beam_search.beam_delivery_evidence import DeliveryEvidence
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    monkeypatch.setattr(api, "make_sharded_search_calls", lambda *a, **kw: kw)
+    monkeypatch.setattr(api, "prepare_sharded_search_session", lambda calls, **kw: dict(kw, calls=calls))
+    scorer = () if integer_hamming else (lambda x, _: x[:, :2].astype(jnp.float32), ())
+    tasks = [("problem", [2, 1, 0])]
+    peaks = []
+
+    def prepare(*, cost=None, links="ordered", **pins):
+        cache = DeliveryEvidence(tmp_path, "same-graph-model-and-mesh")
+        app = prepare_permutation_search(
+            [[1, 0, 2], [0, 2, 1]], [0, 1, 2], *scorer, mesh=mesh, beam_width=2,
+            max_steps=3, parents_per_slot=8, shard_count=1, rings_per_consume=1,
+            interpret=True, _delivery_evidence=cache, **pins)
+        plan = app.geometry
+        if cost is not None:
+            # Supply host-only timing fixtures at the installed cache boundary.
+            row = dict(status="depth_limit", history_mode="ram", counts=[2],
+                       paths=[], verification={"layers": [links]})
+            peaks.append(plan.estimated_device_peak_bytes_per_rank)
+            assert cache.observe(plan, tasks, [row], cost,
+                                 [{"allocator": {"peak_bytes_in_use": peaks[-1]}}], {})
+        return app, cache
+
+    control, _ = prepare(cost=10.)
+    assert control.geometry.frontier_arena_count == 2
+    delta = control.sparse_s2
+    fixed = dict(reuse_frontier=True, final_chunk_width=control.geometry.final_chunk_width)
+    prepare(**fixed, sparse_s2=delta, packed_frontier_moves=False, cost=6.)
+    prepare(**fixed, sparse_s2=delta, packed_frontier_moves=True, cost=1., links="different")
+    prepare(**fixed, sparse_s2=not delta, packed_frontier_moves=True, cost=4.)
+
+    budget = max(peaks)
+    active, cache = prepare(hbm_budget_bytes=budget)
+    if not integer_hamming:
+        # An equal logical slice does not authorize a different padded input
+        # to a model even when the sampled histories happened to match.
+        assert active.geometry.frontier_arena_count == 2
+        assert active._session["generators"].shape[-1] == 16
+        return
+    assert active.geometry.frontier_arena_count == 1
+    assert active._session["generators"].shape[-1] == 160
+    assert active._session["calls"]["packed_move_plan"] is not None
+    assert active._session["sparse_s2"] != delta
+    assert prepare(reuse_frontier=False)[0].geometry.frontier_arena_count == 2
+    assert prepare(sparse_s2=delta)[0]._session["calls"]["packed_move_plan"] is None
+
+    # The failure belongs to the selected tables, not the structural control.
+    cache.device_oom(active.geometry, tasks)
+    retry, _ = prepare(hbm_budget_bytes=budget)
+    assert retry.geometry.frontier_arena_count == 1
+    assert retry._session["sparse_s2"] == delta
+    assert retry._session["calls"]["packed_move_plan"] is None
+
+
 def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     from dataclasses import replace
     from tpu_beam_search.beam_delivery_evidence import FullInputEvidence, project_remaining, ready_transition

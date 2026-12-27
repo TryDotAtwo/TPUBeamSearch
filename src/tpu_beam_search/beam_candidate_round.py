@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from .beam_runner import StreamRoundState, make_stream_round_call
+from .beam_adjacency import GraphTransitions
 from .beam_stream2_batch import pallas_stream2_batch
 from .beam_stream2_sparse import pallas_sparse_hash_goal_window
 from .beam_solved_service import make_solved_batch_service
@@ -249,12 +250,21 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
                 found=jnp.where(payload_overflow,
                                 jnp.zeros_like(batch.found),batch.found))
             batches.append(batch)
-        return assemble_candidate_ring(
+        ring = assemble_candidate_ring(
             tuple(batches),parent_controls,
             slot_candidate_capacity=slot_capacity,
             move_count=generators.shape[0],
             candidate_capacity=candidate_capacity,
             interpret=interpret)
+        if isinstance(generators, GraphTransitions):
+            # Leave every physical ordinal in place. A missing edge
+            # removes just its own lane, also on the last partial ring.
+            edge = (score_slots != 0).reshape(1, -1)
+            edge = jnp.pad(edge, ((0, 0), (0, candidate_capacity - edge.size)))
+            mask = jnp.where(edge & (ring.error[0, 0] == 0), ring.valid_mask, 0)
+            live = jnp.zeros_like(ring.live_count).at[0, 0].set(mask.sum(dtype=jnp.uint32))
+            ring = ring._replace(valid_mask=mask, live_count=live)
+        return ring
 
     def produce_scored_ring(parent_slots,score_one_slot,weights,generators,
                             central,zobrist,parent_counts,parent_bases,

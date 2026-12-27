@@ -829,6 +829,9 @@ def replay_history_slice(history, root, root_rank, generators, depth, world_size
             or np.any(moves >= generators.shape[0])):
         raise ValueError('accepted history has an invalid root or move')
 
+    from .beam_adjacency import AdjacencyGraph
+    if isinstance(generators, AdjacencyGraph):
+        return generators.walk(root, moves)
     rows = np.broadcast_to(root, (count, len(root)))
     for move in moves:
         rows = np.take_along_axis(rows, generators[move], axis=1)

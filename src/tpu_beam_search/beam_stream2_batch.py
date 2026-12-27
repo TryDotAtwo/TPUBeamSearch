@@ -4,6 +4,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from .beam_adjacency import GraphTransitions, transition_metadata
 from .beam_candidate_metadata import pallas_candidate_metadata
 from .beam_stream2 import pallas_hash_goal
 from .beam_stream2_k1 import pallas_hash_k1_goal
@@ -55,7 +56,15 @@ def pallas_stream2_batch(parents, generators, central, zobrist, parent_count,
     safe_count = jnp.where(parent_count <= parents.shape[0], parent_count,
                            jnp.uint32(0))
     args = (parents, generators, central, zobrist, safe_count)
-    if suffix_words is not None:
+    if isinstance(generators, GraphTransitions):
+        if (k1_table is not None or not score_bins or scores.dtype != jnp.uint32
+                or scores.shape != (parents.shape[0], generators.move_count)):
+            raise ValueError("graph expansion requires checked vertex codes and immediate goals")
+        hashes, found, valid, scores = transition_metadata(
+            scores, generators, central, zobrist, safe_count)
+        solution = hashes
+        ids = jnp.zeros_like(found)
+    elif suffix_words is not None:
         hashes, found, valid, solution, ids = pallas_hash_k2_goal(
             *args, k1_table, suffix_words, bucket_count=bucket_count,
             suffix_count=suffix_count, interpret=interpret)
