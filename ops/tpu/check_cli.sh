@@ -9,6 +9,20 @@ cd "$root/installed"
 unset PYTHONPATH
 cube=(cube555 --row 40 --beam 1000 --max-steps 4 --cache-dir "$root/data" --check-inputs)
 cli=("$root/venv/bin/tpubeam")
+spec="$GITHUB_WORKSPACE/ops/tpu/request.json"
+if jq -e '.case.prefix_tree' "$spec" >/dev/null; then
+    b=$(jq -er '.case.prefix_tree[0]' "$spec")
+    d=$(jq -er '.case.prefix_tree[1]' "$spec")
+    k=$(( b**d ))
+    jq -e --argjson k "$k" --argjson d "$d" \
+        '.case.beam == $k and .case.depth == $d+2 and .case.verify_frontier' "$spec" >/dev/null
+    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/layered_graph.py" "$b" "$d" graph.npz
+    "${cli[@]}" solve graph.npz --cpu --plan --beam "$k" --max-steps "$((d+2))" \
+        --cache-dir "$root/data" --output plan.json
+    jq -e --argjson k "$k" '.geometry.beam_width == $k and
+        .graph.edge_count > $k and .graph.vertex_count > $k' plan.json
+    exit 0
+fi
 if n=$(jq -er '.case.star_positions' "$GITHUB_WORKSPACE/ops/tpu/request.json"); then
     k=$(( (n-1)*(n-2)+1 ))
     jq -e --argjson k "$k" '.case.beam == $k and .case.depth == 3 and .case.verify_frontier' \

@@ -201,8 +201,10 @@ class AdjacencyGraph:
         # A dense row requires no offset gathers, but its padding can
         # exceed the entire CSR directory. Compare bytes before allocating.
         dense = n * self.shape[0] <= _MAX_INDEX and dense_bytes <= csr_bytes
+        reachable = np.zeros(n, dtype=bool)
+        reachable[self.targets] = True
         self.structure = AdjacencyStructure(
-            n, edges, max(1, degree), max(1, int(np.count_nonzero(np.bincount(self.targets)))),
+            n, edges, max(1, degree), max(1, int(np.count_nonzero(reachable))),
             "dense" if dense else "csr", dense_bytes, csr_bytes)
 
     def __len__(self):

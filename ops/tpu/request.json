@@ -1,7 +1,18 @@
 {
-  "mode": "prepare",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [],
-  "notebook_delivery": true
+  "targets": [
+    "v5e8"
+  ],
+  "previous_commit": "ca287839f57d6ddda3978eff8389a81e64dd63f7",
+  "case": {
+    "prefix_tree": [
+      32,
+      4
+    ],
+    "beam": 1048576,
+    "depth": 6,
+    "verify_frontier": true
+  }
 }

@@ -126,7 +126,20 @@ def _tensorcore_info(mesh):
 
 
 def _graph(path):
-    data = json.loads(path.read_text(encoding="utf-8"))
+    if path.suffix.lower() == ".npz":
+        # Load integer arrays directly for large CSR inputs. No pickle
+        # and no expansion to millions of Python integers.
+        with np.load(path, allow_pickle=False) as archive:
+            if "indptr" not in archive or not set(archive.files) <= {
+                    "indptr", "targets", "start", "goal", "scores"}:
+                raise ValueError("NPZ input requires a single directed CSR graph")
+            data = {field: archive[field] for field in archive.files}
+        for field in ("goal", "start"):
+            if field not in data or data[field].ndim != 0:
+                raise ValueError(f"{field} must be a scalar vertex ID")
+            data[field] = data[field].item()
+    else:
+        data = json.loads(path.read_text(encoding="utf-8"))
     formats = {"generators", "adjacency", "indptr"}.intersection(data)
     if len(formats) != 1 or ("targets" in data) != ("indptr" in data):
         raise ValueError("specify one of generators, adjacency or CSR indptr/targets")
@@ -181,7 +194,7 @@ def _parser():
     common.add_argument("--output", type=Path, help="also save the JSON result")
     common.add_argument("--plan", action="store_true", help="prepare on this target without searching")
     solve = sub.add_parser("solve", parents=[common], help="ordered directed edges or labelled permutations")
-    solve.add_argument("graph", type=Path, help="JSON start, goal and generators, adjacency or CSR indptr/targets")
+    solve.add_argument("graph", type=Path, help="JSON start, goal and generators or adjacency, or JSON/NPZ CSR indptr/targets")
     solve.add_argument("--cpu", action="store_true", help="single CPU Pallas interpreter for small tasks")
     cube = sub.add_parser("cube555", parents=[common], help="released ResMLPQ and competition inputs")
     cube.add_argument("--row", action="append", type=int, default=[], help="initial_state_id, repeatable")

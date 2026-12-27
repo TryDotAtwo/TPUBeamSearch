@@ -48,7 +48,8 @@ def publish():
 
     prefix = "cube555/r8-github/" + run_id
     if portable:
-        task = "permutations" if "star_positions" in request["case"] else "cube555"
+        task = ("directed" if "prefix_tree" in request["case"] else
+                "permutations" if "star_positions" in request["case"] else "cube555")
         prefix = task + "/portable/" + run_id + "/" + target
     api = HfApi(token=exchange())
     commit = api.upload_folder(

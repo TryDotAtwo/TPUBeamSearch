@@ -279,7 +279,14 @@ class PermutationSearchSession:
         if not np.array_equal(previous, published.counts):
             raise ValueError('last history layer does not match the final frontier')
         # Match a delivery chunk to bound host replay and device readback.
-        # Each CPU move follows the original logical permutation table.
+        # Follow the host's original operation table, independently of
+        # the chosen device encoding. Finite vertex IDs also admit exact
+        # set validation for one bit per vertex.
+        seen = None
+        if isinstance(self._generators, AdjacencyGraph):
+            vertices = self._generators.structure.vertex_count
+            seen = np.zeros((vertices + 7) // 8, np.uint8)
+            smallest, greatest = vertices, -1
         width = self.geometry.final_chunk_width
         for rank, count in enumerate(published.counts):
             for first in range(0, count, width):
@@ -296,8 +303,21 @@ class PermutationSearchSession:
                     offset, column = np.argwhere(expected != actual)[0]
                     raise ValueError(f'frontier mismatch at depth {published.depth}, rank {rank}, '
                                      f'row {first + offset}, byte {column}')
-        return dict(final_rows=int(sum(published.counts)), logical_bytes_per_row=int(root.size),
-                    checked_links=sum(item["count"] for item in checks), layers=checks)
+                if seen is not None:
+                    ids = np.ascontiguousarray(expected).view("<u4").reshape(-1) - 1
+                    index = ids >> 3
+                    bit = (np.uint32(1) << (ids & 7)).astype(np.uint8)
+                    if len(np.unique(ids)) != len(ids) or (seen[index] & bit).any():
+                        raise ValueError('duplicate vertex in the published frontier')
+                    np.bitwise_or.at(seen, index, bit)
+                    smallest = min(smallest, int(ids.min()))
+                    greatest = max(greatest, int(ids.max()))
+        report = dict(final_rows=int(sum(published.counts)), logical_bytes_per_row=int(root.size),
+                      checked_links=sum(item["count"] for item in checks), layers=checks)
+        if seen is not None:
+            report.update(distinct_vertices=report["final_rows"],
+                          vertex_range=[smallest, greatest] if greatest >= 0 else None)
+        return report
 
     def search(self, start, *, history_directory=None, on_depth=None,
                on_gather_choice=None, _gather_prior=None,

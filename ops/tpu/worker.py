@@ -107,7 +107,12 @@ def run(sha, bucket, launch):
                 receipt.update(ok="keys" in receipt["score_boundary"], stage="score_only")
                 return
 
-            if "star_positions" in spec:
+            if "prefix_tree" in spec:
+                b, depth = spec["prefix_tree"]
+                graph = root / "layered.npz"
+                step("graph", [python, "examples/layered_graph.py", str(b), str(depth), str(graph)], 120)
+                task = ["solve", str(graph)]
+            elif "star_positions" in spec:
                 # An ordinary graph JSON. No case logic is imported by the solver.
                 step("graph", [python, "examples/star_transpositions.py", str(spec["star_positions"])], 60)
                 task = ["solve", str(root / "graph.log")]

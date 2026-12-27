@@ -30,6 +30,8 @@ def test_ordered_csr_edges_use_global_cutoff_and_replay_through_a_sink(tmp_path,
     assert search["vertices"] == [[0, 259, 4, 6]]
     assert search["verification"]["checked_links"] == 4
     assert search["verification"]["final_rows"] == 2
+    assert search["verification"]["distinct_vertices"] == 2
+    assert search["verification"]["vertex_range"] == [4, 5]
 
 
 def test_dense_boundary_and_checked_birth_request():

@@ -485,6 +485,43 @@ def portable_result(receipt, destination):
             len(set(ranks_on_mesh)) != ranks or any(not a[2] for a in ranks_on_mesh) or
             any(d["platform"] != "tpu" for d in raw["devices"])):
         raise ValueError("Requested TPU or problem size differs from installed execution")
+    if "prefix_tree" in requested:
+        b, d = requested["prefix_tree"]
+        row, = raw["searches"]
+        verify = row["verification"]
+        first = (k - 1) // (b - 1) + k
+        expected = [b - 1] * (d - 1) + [b - 2, 1 + (k - 2) % (b - 2), 0]
+        sizes = [b**i for i in range(1, d + 1)] + [k]
+        # All K distinct IDs in this K-wide interval prove exact set
+        # equality. History replay checks the original per-parent ordinals.
+        if (b**d != k or row["status"] != "stop" or row["depth"] != d + 1
+                or row["paths"] != [expected] or row["replayed"] != 1
+                or verify["vertex_range"] != [first, first + k - 1]
+                or verify["distinct_vertices"] != k or verify["checked_links"] != sum(sizes)
+                or [v["count"] for v in verify["layers"]] != sizes):
+            raise ValueError("Directed graph cutoff, route or replay differs from the prefix construction")
+        layer = row["layers"][d]
+        if (layer["status"] != "published" or sum(layer["input_counts"]) != k
+                or sum(layer["counts"]) != k):
+            raise ValueError("Missing complete directed transition")
+        q, r = divmod(k, b - 2)
+        edges = k + q * ((b - 2) * (b - 1) // 2) + r * (r + 1) // 2
+        out = select(raw, "requested_beam max_steps versions scorer score_classes geometry devices "
+                          "tensorcores graph peer_wave setup_seconds")
+        out.update(status="passed", variant="search", run=NAME, source=SHA,
+                   accelerator=TYPE, zone=ZONE, chips=CHIPS, prefix_tree=[b, d],
+                   provisioning=launch_request.get("provisioning", "flex-start"),
+                   elapsed_seconds=receipt["elapsed_seconds"],
+                   full_layer=dict(ready=not (layer["events"].get("backend_events") or layer["traced"]),
+                                   seconds=layer["seconds"], live_edges=edges, logical_slots=k * b),
+                   search=select(row, "status depth counts seconds paths vertices replayed layers verification"))
+        print("Verified search", TYPE, "directed", row["paths"], "cold s", row["seconds"])
+        print("Geometry", json.dumps(geometry))
+        print("Directed graph", json.dumps(out["graph"]))
+        print("Verified frontier", json.dumps(verify))
+        print("Full directed layer", json.dumps(out["full_layer"]))
+        print("Directed timings", json.dumps(row["layers"]))
+        return write_metrics(out, destination)
     if "star_positions" in requested:
         row, = raw["searches"]
         n = requested["star_positions"]
