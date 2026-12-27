@@ -186,8 +186,16 @@ publication including checks, transfer, packing and writes.
 
 [The host-memory revision](https://github.com/TryDotAtwo/TPUBeamSearch/commit/ed2f19112ebfd582d3fc23778d4f02a10b38c63d) is newer than the
 pinned precompiled notebook. It has a separate cache identity. For the
-current capacity calculation in a checkout use
-`uv run tpubeam.py cube555 --row 40 --beam max --max-steps 111 --plan`.
+current capacity calculation on a TPU host, run
+
+```sh
+uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/6e3efb1bbf3e191a67c3576c0fa1b3ca637c674a/tpubeam.py \
+  cube555 --row 40 --beam max --max-steps 111 --plan
+```
+
+The [clean Linux check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52135281351/job/161211300743)
+installed this URL outside the checkout, verified the Cube555 inputs, ran a
+small CPU search through replay and read its observations in a fresh process.
 The [measured sizing inputs](docs/research/2026-12-27-selection-audit.md#host-history-under-memory-pressure)
 show how the host and device limits differ.
 
