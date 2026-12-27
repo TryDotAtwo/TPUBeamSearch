@@ -1210,6 +1210,31 @@ def test_paged_permutation_uses_real_action_ids_and_recovers_short_roots(tmp_pat
     np.testing.assert_array_equal(rebuilt.read_rank(0, np.arange(5)), rows)
 
 
+def test_auto_hash_admission_uses_smaller_orbit_table_before_rejecting_beam():
+    # A high global alphabet, but no orbit has a high/low column conflict.
+    # Pin the physical geometry so that shrinking a window cannot hide a veto.
+    goal = np.arange(100, 256, dtype=np.uint8)
+    moves = np.tile(np.arange(len(goal), dtype=np.int32), (3, 1))
+    for i, move in enumerate(moves):
+        move[i:i+2] = [i+1, i]
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+
+    def prepare(**options):
+        return prepare_permutation_search(
+            moves, goal, lambda rows, _: jnp.zeros((len(rows), len(moves)), jnp.uint32),
+            (), mesh=mesh, beam_width=6, max_steps=2, parents_per_slot=128, shard_count=1,
+            rings_per_consume=1, score_scale=1, score_max_q=1, interpret=True, **options)
+
+    sparse = prepare(sparse_s2=True)
+    assert sparse.structure.delta_bytes < 4 * 160 * 256 * 4
+    budget = sparse.geometry.estimated_device_peak_bytes_per_rank
+    automatic = prepare(hbm_budget_bytes=budget)
+    assert automatic.sparse_s2
+    assert automatic.geometry.device_memory_phases == sparse.geometry.device_memory_phases
+    with pytest.raises(ValueError):
+        prepare(hbm_budget_bytes=budget, sparse_s2=False)
+
+
 def test_scalar_s2_pads_one_parent_tile_per_ring_before_admission():
     # One full producer window. Only Q scoring can fuse the sixteen
     # partial tiles. The two scorers must keep their original input ABI.

@@ -426,8 +426,8 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
     configured score range.
     The total move budget and optional K1 radius are fixed across searches.
     The K1 entry limit bounds the full inverse move tree. With sparse_s2=None,
-    direct goal checks use the sparse correction only if it reduces padded
-    position work and its table fits. Explicit True/False pins the method.
+    direct goal checks admit the smaller exact table first and prefer less
+    padded position work when both fit. Explicit True/False pins the method.
     Explicit ``solution_mode='first'`` or ``'collect'`` takes precedence over
     ``stop_on_found``. First returns one replayed path. Multiple ranks drain
     the first successful depth and choose by total length, parent, route,
@@ -606,7 +606,12 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
             if packed_frontier_moves or candidate.operations.shape[1] <= 128:
                 move_plan = candidate
         fixed = (shared + device_generators.nbytes + device_goal.nbytes +
-                 sum(x.nbytes for x in jax.tree.leaves((codec, move_plan))))
+                 sum(x.nbytes for x in jax.tree.leaves(codec)))
+        # The generic bit mover also handles these pages. An optional register
+        # table must not change feasibility or reduce the maximum width.
+        move_bytes = sum(x.nbytes for x in jax.tree.leaves(move_plan))
+        if packed_frontier_moves:
+            fixed += move_bytes
         # First resolve the representation independently of any measurements.
         # Otherwise even a stale record could suppress paged storage.
         options = dict(
@@ -619,23 +624,38 @@ def prepare_permutation_search(generators, goal, score_ring, weights, *, mesh=No
             structure=structure, reuse_frontier=reuse_frontier,
             window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins,
             score_layout=score_layout)
-        plan = plan_permutation_search_geometry(
-            **options, weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
-        if sparse_s2 is None:
+        # Direct checking admits both exact hash layouts. With a folded
+        # alphabet the correction table can be smaller than the dense one.
+        # Neither implementation may veto the other before planning, including
+        # the inverse (beam='max') query. K1 lookup requires dense hashes.
+        automatic = sparse_s2 is None and not radius
+        table = (min(structure.delta_bytes, zobrist.nbytes) if automatic else
+                 structure.delta_bytes if sparse_s2 else zobrist.nbytes)
+        plan = plan_permutation_search_geometry(**options, weights_bytes=fixed + table)
+        room = (float("inf") if hbm_budget_bytes is None else
+                hbm_budget_bytes - plan.estimated_device_peak_bytes_per_rank)
+        if automatic:
             dense, delta = structure.s2_positions(
                 state_width, plan.parents_per_slot, plan.rings_per_consume,
                 window_scorer=options["window_scorer"], rings=plan.work.rings)
-            extra = structure.delta_bytes - zobrist.nbytes
-            sparse_s2 = (radius == 0 and delta < dense and
-                         (hbm_budget_bytes is None or
-                          plan.estimated_device_peak_bytes_per_rank + extra <= hbm_budget_bytes))
-            if sparse_s2:
-                # A fixed table has the same size in every phase. Its addition
-                # cannot change the winning order among the admitted shapes.
-                plan = replace(plan,
-                    known_device_bytes_per_rank=plan.known_device_bytes_per_rank + extra,
-                    estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
-                    device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
+            sparse_s2 = (zobrist.nbytes > table + room or
+                         (structure.delta_bytes <= table + room and delta < dense))
+        else:
+            sparse_s2 = bool(sparse_s2)
+        extra = (structure.delta_bytes if sparse_s2 else zobrist.nbytes) - table
+        if packed_frontier_moves is None and move_plan is not None:
+            if extra + move_bytes <= room:
+                fixed += move_bytes
+                extra += move_bytes
+            else:
+                move_plan = None
+        if extra:
+            # All the selected tables live through every phase. Keep the
+            # measured-layout recheck and session accounting on the same ABI.
+            plan = replace(plan,
+                known_device_bytes_per_rank=plan.known_device_bytes_per_rank + extra,
+                estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
+                device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
         timing_target = _geometry_target(
             mesh, generators, goal, score_ring, weights,
             (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
