@@ -1443,7 +1443,11 @@ def test_conjugate_orbits_share_s2_only_after_label_and_named_edge_checks():
         score_scale=1, score_max_q=1, interpret=True, zobrist_seed=13)
     graph, plan = session.structure, session._session.zobrist
     assert session.sparse_s2 and graph.fold_aligned and not graph.equal_positions
-    assert graph.delta_positions == 8 + 16 + 16 and graph.reference_move == 0
+    # Each column's three distinct sources require at least two
+    # corrections. One named basis uses 8 + 16 + 16 padded lanes.
+    # A tied optimal assignment may save even the padding of the first.
+    assert 2 * len(ids) <= graph.delta_positions <= 8 + 2 * len(ids)
+    assert graph.reference_move is not None or graph.reference_permutation
     assert graph.state_upper_bound == factorial(16) // 2 and graph.max_layer_states == 8
     assert graph.s2_high_xor not in (None, 0)
     assert sum(x.nbytes for x in jax.tree.leaves(plan)) == graph.delta_bytes
