@@ -1012,13 +1012,15 @@ class ShardedSearchSession:
             suffix_words=self.suffix_words, solution_collection=solution_collection,
             stop_on_depth_hit=stop_on_depth_hit, on_depth=on_depth, before_depth=before_depth)
 
-    def _search_from_root(self, start, *, at_goal, history_directory=None, solution_collection=None,
+    def _search_from_root(self, start, *, at_goal, history_directory=None, packed_ram=False,
+                          solution_collection=None,
                           stop_on_depth_hit=False, on_depth=None, before_depth=None):
         from .beam_history import RankHistoryStore
 
         _, max_depth = self._step_budget
         history = RankHistoryStore(
-            world_size=self.calls.frontier_calls.world_size, directory=history_directory)
+            world_size=self.calls.frontier_calls.world_size, directory=history_directory,
+            packed_ram=packed_ram)
         state = self._initialize_round_state()
         if at_goal or max_depth == 0:
             counts = (0,) * self.calls.frontier_calls.world_size

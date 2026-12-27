@@ -717,6 +717,28 @@ def test_window_admission_and_host_history_account_for_peak_lifetimes():
     assert (disk.mode, disk.disk_payload_bytes, disk.full_horizon_payload_fits) == (
         'temporary', kept, True)
 
+    # Replay the sizing query recorded by the hosted v5e-8 job 52131434065.
+    # The first five layers fit below K. Sizing a 111-step upper bound
+    # needs no state allocations and does not establish TPU capacity.
+    from types import SimpleNamespace
+    beam = 632_123_392
+    layout = SimpleNamespace(rank_count=8, frontier_capacity=beam // 8,
+                             frontier_arena_count=1, beam_width=beam)
+    rows = sum(30**i for i in range(1, 6)) + (111 - 5) * beam
+    def host(ram, *, explicit=False, actions=30):
+        return _choose(layout, actions=actions, depth=111, explicit=explicit,
+                       ram=ram, disk=95_079_305_216)
+    limit = 5 * rows + 12 * beam
+    projected = host(393_018_310_656)
+    assert (projected.mode, projected.memory_payload_bytes, projected.unpacked_memory_payload_bytes,
+            projected.full_horizon_payload_fits) == ('packed_ram', 5*rows, 12*rows, True)
+    assert host(12 * (beam + rows)).mode == 'ram'
+    assert host(limit).mode == 'packed_ram'
+    assert host(limit - 1).mode == 'temporary'
+    assert not host(limit - 1).full_horizon_payload_fits
+    assert host(limit, explicit=True).mode == 'persistent'
+    assert host(limit, actions=33).mode == 'temporary'
+
 
 def test_public_maximum_beam_requires_full_step_verification_before_preparation(monkeypatch, tmp_path):
     from tpu_beam_search import beam_permutation_search
@@ -1319,7 +1341,8 @@ def test_orbit_storage_selection_uses_width_and_alphabet_and_preserves_hashes(mo
     assert prepare(140, 32, hbm_budget_bytes=bound, touch_bfs_radius=1).geometry.frontier_arena_count == 1
 
 
-def test_paged_permutation_uses_real_action_ids_and_recovers_short_roots(tmp_path):
+@pytest.mark.parametrize('constrained', [False, True])
+def test_paged_permutation_uses_real_action_ids_and_recovers_short_roots(tmp_path, monkeypatch, constrained):
     from tpu_beam_search.beam_paged_publication import recover_paged_depth
 
     mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
@@ -1335,12 +1358,25 @@ def test_paged_permutation_uses_real_action_ids_and_recovers_short_roots(tmp_pat
         assert rows.shape[1] == len(goal)
         return jnp.zeros((rows.shape[0], len(gen)), dtype=jnp.uint32)
 
+    if constrained:
+        # Exercise the same wire as large parent domains without a giant arena.
+        monkeypatch.setenv("TPUBS_EXPERIMENTAL_R8_HISTORY", "0")
     session = prepare_permutation_search(
         gen, goal, scorer, (), mesh=mesh, beam_width=5, max_steps=3,
         parents_per_slot=8, score_scale=1, score_max_q=1, sparse_s2=True,
         reuse_frontier=True, interpret=True)
     choices = []
-    result, solutions = session.search(start, history_directory=tmp_path, on_gather_choice=choices.append)
+    if constrained:
+        from tpu_beam_search import beam_history_budget
+        # At most 3*5 stored rows, plus one uncompressed pending export.
+        free = 12 * session.geometry.frontier_capacity + 3 * 5 * 5
+        monkeypatch.setattr(beam_history_budget, '_linux_free_bytes', lambda: free)
+    result, solutions = session.search(start, history_directory=None if constrained else tmp_path,
+                                       on_gather_choice=choices.append)
+    if constrained:
+        history = result.published.history
+        assert history.directory is None
+        assert [layer._data.nbytes for layer in history._layers[0]] == [3*5, 5*5]
     assert result.status == 'stop' and result.published.depth == 2
     # Even though the beam filled, it cannot provide one complete window.
     choice, = choices

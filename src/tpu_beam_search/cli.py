@@ -412,7 +412,7 @@ def _run(args, events):
             try:
                 outcome, solutions = session.search(
                     start, history_directory=storage, on_depth=observe if args.timings else None,
-                    _gather_prior=prior,
+                    _gather_prior=prior, _packed_ram=budget.mode == "packed_ram",
                     on_gather_choice=(note_reader if args.tune_paged_gather
                                       and "gather_choice" not in result else None))
             finally:

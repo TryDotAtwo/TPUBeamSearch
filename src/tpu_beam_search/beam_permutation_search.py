@@ -297,13 +297,16 @@ class PermutationSearchSession:
                     checked_links=sum(item["count"] for item in checks), layers=checks)
 
     def search(self, start, *, history_directory=None, on_depth=None,
-               on_gather_choice=None, _gather_prior=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
+               on_gather_choice=None, _gather_prior=None,
+               _packed_ram=None) -> tuple[BeamSearchResult, tuple[ReplayedSolution, ...]]:
         """Return the ordinary search result and byte-verified logical paths.
 
         ``history_directory`` optionally retains accepted history in unique
         file-backed storage beneath that directory, instead of accumulating
         the preceding generations in anonymous host RAM. It is a runtime
-        storage choice and does not change compiled search shapes.
+        storage choice and does not change compiled search shapes. If wide
+        links exceed available RAM, the same five-byte format used for
+        bounded files can retain the complete horizon in RAM when it fits.
         A callback in ``on_depth`` requests synchronized per-depth timings,
         including the pending history copy. Such runs are not training
         observations for untouched searches. An explicit on_gather_choice callback
@@ -331,6 +334,16 @@ class PermutationSearchSession:
                 move_count=self._generators.shape[0], replay=replay)
         clock = self._first_request.take() if self._first_request is not None else None
         extra = {} if on_depth is None else {'on_depth': on_depth}
+        if _packed_ram is None and history_directory is None:
+            from .beam_history_budget import plan_history
+            _packed_ram = plan_history(
+                self.geometry, actions=len(self._generators), depth=self._max_steps,
+                structure=self.structure).mode == 'packed_ram'
+        if _packed_ram:
+            # Storage now includes synchronous validation and packing. Such
+            # a request cannot teach the asynchronous transfer selector.
+            clock = None
+            extra['packed_ram'] = True
         restore = None
         if on_depth is not None or on_gather_choice is not None or _gather_prior is not None:
             clock = None

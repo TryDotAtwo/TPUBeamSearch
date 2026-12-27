@@ -47,6 +47,7 @@ on:
       - 'tests/test_beam_permutation_search.py'
       - 'src/tpu_beam_search/beam_hamming.py'
       - 'tests/test_beam_checked_history_export.py'
+      - 'tests/test_beam_history_publication.py'
 permissions:
   contents: read
 jobs:
@@ -114,6 +115,7 @@ jobs:
           tests/test_beam_final_paged_arena.py::test_paged_history_word_uses_safe_geometry_by_default
           tests/test_beam_final_paged_arena.py::test_paged_delivery_validates_full_intervals_then_replays_only_balance
           tests/test_beam_checked_history_export.py::test_compact_history_matches_wire_layout_at_all_move_and_rank_boundaries
+          tests/test_beam_history_publication.py::test_five_byte_disk_history_boundary_and_wide_fallback
           tests/test_beam_checked_history_export.py::test_eight_rank_compact_history_preserves_owner_source_and_max_parent
           tests/test_beam_paged_publication.py::test_paged_recovery_restores_cross_rank_moves_after_arena_deletion
           tests/test_beam_frontier_scheduler.py::test_sharded_frontier_scores_one_rank_local_batch_per_window

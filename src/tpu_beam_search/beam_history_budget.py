@@ -66,6 +66,7 @@ class HistoryBudget:
     available_ram_bytes: int | None
     available_disk_bytes: int | None
     full_horizon_payload_fits: bool | None
+    unpacked_memory_payload_bytes: int
 
 
 def _choose(plan, *, actions, depth, explicit, ram, disk, structure=None):
@@ -77,8 +78,8 @@ def _choose(plan, *, actions, depth, explicit, ram, disk, structure=None):
     # solved hits and the padded transfer retain their full labelled ABI.
     unique = min(plan.beam_width, structure.max_layer_states) if structure else plan.beam_width
     rows = _rows(unique, structure.effective_actions if structure else actions, depth)
-    # Canonical wide links have uint64 parent and uint32 route. On disk the
-    # constrained three-field layout uses a uint32 and one byte per row.
+    # Canonical wide links have a uint64 parent and uint32 route. A checked
+    # uint32 + byte layer can be retained either in RAM or on disk.
     per_link = 4 if packed else 12
     per_file = 5 if not packed and packed_disk_history_allowed(ranks, actions, cap) else per_link
     ram_bytes, disk_bytes = rows * per_link, rows * per_file
@@ -87,18 +88,25 @@ def _choose(plan, *, actions, depth, explicit, ram, disk, structure=None):
     # available space as evidence about payloads only, never promise no OOM.
     memory_fits = None if ram is None else ram_bytes + pending <= ram
     file_fits = None if disk is None else disk_bytes <= disk
+    # Retain asynchronous transfers whenever they fit. Packing needs the
+    # same wide device export but only the live, encoded links persist.
+    retained = ram_bytes
     if explicit:
-        mode = "persistent"
-    elif memory_fits is False:
-        mode = "temporary"
+        mode, fits = "persistent", file_fits
+    elif memory_fits is not False:
+        mode, fits = "ram", memory_fits
+    elif per_file < per_link and disk_bytes + pending <= ram:
+        mode, fits, retained = "packed_ram", True, disk_bytes
     else:
-        mode = "ram"
-    return HistoryBudget(mode, rows, ram_bytes, disk_bytes, pending, ram, disk,
-                         memory_fits if mode == "ram" else file_fits)
+        mode, fits = "temporary", file_fits
+    return HistoryBudget(mode, rows, retained, disk_bytes, pending, ram, disk, fits, ram_bytes)
 
 
-def plan_history(plan, *, actions, depth, cache_dir, history_directory=None, structure=None):
-    """Pick disk automatically only when measured host space rules out RAM."""
+def plan_history(plan, *, actions, depth, cache_dir=None, history_directory=None, structure=None):
+    """Choose host retention without resizing the device beam or creating files."""
+    if cache_dir is None and history_directory is None:
+        return _choose(plan, actions=actions, depth=depth, explicit=False,
+                       ram=_linux_free_bytes(), disk=None, structure=structure)
     path = Path(history_directory if history_directory is not None else cache_dir).absolute()
     while not path.exists() and path != path.parent:
         path = path.parent

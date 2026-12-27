@@ -47,7 +47,7 @@ def compact_paged_history_enabled(ranks, move_count, capacity):
 
 
 def packed_disk_history_allowed(world_size, move_count, parent_capacity):
-    """Whether three-word device history can use five-byte disk records."""
+    """Whether three-word device history can use five-byte host records."""
     return (type(world_size) is int and 1 <= world_size <= 8
             and type(move_count) is int and 1 <= move_count <= 32
             and type(parent_capacity) is int and 0 <= parent_capacity <= _PACKED_DISK_PARENT_CAPACITY)
@@ -335,7 +335,7 @@ def _write_disk_chunks(path, chunks):
         os.fsync(stream.fileno())
 
 
-def _pack_disk_history(low, high, routes, previous_counts, move_count, *, parent_bits):
+def _pack_disk_history(low, high, routes, previous_counts, move_count, *, parent_bits, out=None):
     source = routes >> 16
     owner = (routes >> 8) & 255
     move = routes & 255
@@ -343,8 +343,9 @@ def _pack_disk_history(low, high, routes, previous_counts, move_count, *, parent
     if (np.any(high) or np.any(low >= 1 << parent_bits)
             or np.any(source >= len(previous_counts)) or np.any(owner >= len(previous_counts))
             or np.any(move >= move_count) or np.any(low >= previous_counts[source])):
-        raise ValueError('invalid packed disk history record')
-    packed = np.empty(low.size, dtype=_PACKED_DISK_DTYPE)
+        layout = 'disk' if out is None else 'RAM'
+        raise ValueError(f'invalid packed {layout} history record')
+    packed = np.empty(low.size, dtype=_PACKED_DISK_DTYPE) if out is None else out
     packed['parent_move'] = low | (move << parent_bits)
     packed['ranks'] = (source << 3) | owner
     return packed
@@ -356,6 +357,44 @@ def _unpack_disk_history(records, *, parent_bits):
     parents = (words & ((1 << parent_bits) - 1)).astype(np.uint64)
     routes = (words >> parent_bits) | ((ranks & 7) << 8) | ((ranks >> 3) << 16)
     return parents, routes
+
+
+class _PackedMemoryLayer:
+    """Keep the checked file representation in RAM. Decode only requested rows."""
+
+    def __init__(self, records, count, previous, moves, parent_bits):
+        data = np.empty(count, dtype=_PACKED_DISK_DTYPE)
+        start = 0
+        for low, high, route in _device_history_chunks(records, count):
+            stop = start + low.size
+            _pack_disk_history(low, high, route, previous, moves, parent_bits=parent_bits,
+                               out=data[start:stop])
+            start = stop
+        if start != count:
+            raise ValueError('incomplete packed history transfer')
+        data.flags.writeable = False
+        self._count = count
+        self._packed_parent_bits = parent_bits
+        self._data = data
+
+    def read_entry(self, index):
+        if not isinstance(index, int) or not 0 <= index < self._count:
+            raise IndexError('history parent index out of range')
+        parent, route = self.read_many(index)
+        return HistoryEntry(int(parent), int(route))
+
+    def read_many(self, indices):
+        return _unpack_disk_history(self._data[indices], parent_bits=self._packed_parent_bits)
+
+    def resolve(self):
+        # Explicit access to the entire layer does not retain a second copy.
+        return self.read_many(slice(None))
+
+    def __iter__(self):
+        return iter(self.resolve())
+
+    def __getitem__(self, index):
+        return self.resolve()[index]
 
 
 class _DiskHistoryLayer:
@@ -445,7 +484,7 @@ def _retain_host_history(directory, rank, parents, routes):
 
 def _retain_device_history(directory, rank, records, count, *, world_size,
                            packed_previous_counts=None, move_count=None):
-    if directory is None:
+    if directory is None and (packed_previous_counts is None or records.shape[0] == 1):
         return _PackedDeviceHistory(records, count, world_size=world_size)
     if not count:
         return array('Q'), array('I')
@@ -457,6 +496,9 @@ def _retain_device_history(directory, rank, records, count, *, world_size,
         # Keep legacy 26-bit files byte-identical; bit 31 is available to move5
         # only in a layer explicitly tagged with the 27-bit parent layout.
         parent_bits = 26 if np.max(packed_previous_counts) <= 1 << 26 else 27
+        if directory is None:
+            return _PackedMemoryLayer(
+                records, count, packed_previous_counts, move_count, parent_bits)
         stored = _DiskHistoryLayer(directory, rank, count, packed_parent_bits=parent_bits)
         _write_disk_chunks(stored._path, (
             _pack_disk_history(low, high, routes, packed_previous_counts, move_count,
@@ -476,6 +518,9 @@ def _retain_device_history(directory, rank, records, count, *, world_size,
     return stored
 
 
+_INDEXED_LAYERS = (_PackedDeviceHistory, _PackedMemoryLayer, _DiskHistoryLayer)
+
+
 class RankHistoryStore:
     """Append-only history of uint64 parents and uint32 routes.
 
@@ -487,11 +532,14 @@ class RankHistoryStore:
     of accepted files. The store has one host writer.
     """
 
-    def __init__(self, *, world_size: int, directory=None):
+    def __init__(self, *, world_size: int, directory=None, packed_ram=False):
         if not isinstance(world_size,int) or not 1 <= world_size <= 65536:
             raise ValueError('invalid history world_size')
         if array('Q').itemsize != 8 or array('I').itemsize != 4:
             raise RuntimeError('host array word sizes do not match history ABI')
+        if type(packed_ram) is not bool or (packed_ram and directory is not None):
+            raise ValueError('packed RAM requires in-memory history')
+        self._packed_ram = packed_ram
         self._layers = [[] for _ in range(world_size)]
         self._pending = ()
         self._directory = None
@@ -591,8 +639,8 @@ class RankHistoryStore:
                                     previous_counts=None, move_count=None):
         """Stage ordered compact words or [parent_lo, parent_hi, route].
 
-        Optional source bounds and move count allow five-byte disk storage
-        for a three-word input layer without changing device or RAM history.
+        Source bounds and move count allow five-byte storage on disk or in
+        constrained RAM. The device wire and the ordinary async path are unchanged.
         """
         import jax
         import numpy as np
@@ -612,7 +660,7 @@ class RankHistoryStore:
                 raise ValueError('invalid previous logical frontier counts')
             if type(move_count) is not int or not 1 <= move_count <= 256:
                 raise ValueError('invalid history move count')
-            if (self.directory is not None
+            if ((self.directory is not None or self._packed_ram)
                     and packed_disk_history_allowed(world_size, move_count, max(previous_counts))):
                 packed_previous_counts = np.asarray(previous_counts, dtype=np.uint32)
         for records, count in zip(records_by_rank, target_counts, strict=True):
@@ -620,6 +668,9 @@ class RankHistoryStore:
                     or records.shape[0] not in (1, 3) or records.dtype != np.uint32
                     or not isinstance(count, int) or not 0 <= count <= records.shape[1]):
                 raise ValueError('invalid checked device history geometry')
+            if (self._packed_ram and records.shape[0] == 3 and count
+                    and packed_previous_counts is None):
+                raise ValueError('wide history cannot fit the selected host encoding')
             if (records.shape[0] == 1
                     and records.shape[1] > compact_final_history_parent_capacity(world_size)):
                 raise ValueError('invalid compact device history geometry')
@@ -649,7 +700,7 @@ class RankHistoryStore:
         return records_by_rank, target_counts
 
     def _published_lengths(self):
-        return tuple(tuple(layer._count if isinstance(layer, (_PackedDeviceHistory, _DiskHistoryLayer))
+        return tuple(tuple(layer._count if isinstance(layer, _INDEXED_LAYERS)
                            else len(layer[0]) for layer in ranks) for ranks in self._layers)
 
     def ordered_link_digest(self, depth, counts, *, visit=None):
@@ -719,7 +770,7 @@ class RankHistoryStore:
 
     def read_entry(self, rank, layer, index):
         stored = self._stored_layer(rank, layer)
-        if isinstance(stored, (_PackedDeviceHistory, _DiskHistoryLayer)):
+        if isinstance(stored, _INDEXED_LAYERS):
             return stored.read_entry(index)
         parents,routes = stored
         if not isinstance(index,int) or not 0 <= index < len(parents):
@@ -740,7 +791,7 @@ class RankHistoryStore:
             return np.empty(0, np.uint64), np.empty(0, np.uint32)
         if indices.dtype.kind not in 'iu':
             raise ValueError('history indices must be one-dimensional integers')
-        private = isinstance(stored, (_PackedDeviceHistory, _DiskHistoryLayer))
+        private = isinstance(stored, _INDEXED_LAYERS)
         count = stored._count if private else len(stored[0])
         if int(indices.min()) < 0 or int(indices.max()) >= count:
             raise IndexError('history parent index out of range')

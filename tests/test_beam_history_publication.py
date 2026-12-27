@@ -252,11 +252,20 @@ def test_five_byte_disk_history_boundary_and_wide_fallback(
     assert rank_file.stat().st_size == 5 * counts[0]
     assert accepted._layers[0][0]._packed_parent_bits == parent_bits
 
+    memory = RankHistoryStore(world_size=8, packed_ram=True)._stage_checked_device_layer(
+        records, target_counts=counts, depth=0, previous_counts=previous, move_count=32)
+    assert memory._layers[0][0]._data.tobytes() == expected_bytes
+    assert memory.same_published_links(accepted)
+    assert memory.ordered_link_digest(1, counts) == accepted.ordered_link_digest(1, counts)
+
     def forbid_resolve(*args):
         pytest.fail('sparse five-byte read expanded the full disk layer')
 
     with monkeypatch.context() as patch:
         patch.setattr(beam_history._DiskHistoryLayer, 'resolve', forbid_resolve)
+        patch.setattr(beam_history._PackedMemoryLayer, 'resolve', forbid_resolve)
+        assert memory.read_entry(0, 0, 0) == HistoryEntry(limit - 1, maximal_route)
+        np.testing.assert_array_equal(memory.read_many(0, 0, [1, 0, 1])[0], [4, limit - 1, 4])
         assert accepted.read_entry(0, 0, 0) == HistoryEntry(limit - 1, maximal_route)
         parents, routes = accepted.read_many(0, 0, [1, 0, 1])
         np.testing.assert_array_equal(parents, [4, limit - 1, 4])
@@ -273,6 +282,11 @@ def test_five_byte_disk_history_boundary_and_wide_fallback(
             accepted._stage_checked_device_layer(
                 (*records[:-1], invalid), target_counts=(*counts[:-1], 1), depth=1,
                 previous_counts=previous, move_count=32)
+        with pytest.raises(ValueError, match='invalid packed RAM history record'):
+            memory._stage_checked_device_layer(
+                (*records[:-1], invalid), target_counts=(*counts[:-1], 1), depth=1,
+                previous_counts=previous, move_count=32)
+        assert memory.same_published_links(accepted)
         assert list(store.directory.glob('layer-*/rank-*')) == [rank_file]
         assert rank_file.read_bytes() == expected_bytes
 
