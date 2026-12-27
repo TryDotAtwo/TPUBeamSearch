@@ -179,6 +179,21 @@ def show_outcome(name, raw):
 
 def show_timings(receipt):
     """Print numeric stage timings only. The paired check still decides publication."""
+    if "search" in receipt:
+        raw = receipt["search"]
+        dims = ("beam_width", "rank_count", "shard_count", "bank_capacity", "resident_reserve",
+                "parents_per_slot", "rings_per_consume", "candidate_capacity", "final_chunk_width")
+        print("Physical layout", {k: int(v) for k, v in raw.get("geometry", {}).items() if k in dims})
+        for case in raw.get("searches", ()):
+            for layer in case.get("layers", ()):
+                status = layer.get("status")
+                if status not in {"published", "error", "solved_overflow", "stop", "exhausted"}:
+                    status = "other"
+                print("Search attempt", int(layer["depth"]), status, "input",
+                      list(map(int, layer["input_counts"])), "output", list(map(int, layer["counts"])),
+                      "epochs", int(layer.get("consumed_rings", -1)), "seconds", float(layer["seconds"]),
+                      "backend events", int(layer["events"].get("backend_events", 0)))
+        return
     phases = ("driver_entry", "reset_round", "candidate_s1_s5", "candidate_exit",
               "final_freeze_and_retire_banks", "final_compaction_and_routing_dispatch",
               "final_selection_and_routing", "final_birth_plan", "final_materialize_and_ready",
@@ -451,8 +466,7 @@ def portable_result(receipt, destination):
             if flag in receipt.get("diagnosis", ""):
                 print("Diagnostic", flag)
         if "search" in receipt:
-            for case in receipt["search"]["searches"]:
-                print("Last status", case["status"], case["depth"], case["counts"])
+            show_timings(receipt)
         raise RuntimeError("Installed entry did not complete")
     if requested.get("score_only"):
         boundary = receipt["score_boundary"]
