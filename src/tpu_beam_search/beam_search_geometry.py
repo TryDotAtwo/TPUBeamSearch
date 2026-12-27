@@ -323,6 +323,74 @@ class LayoutWork:
         return touches, self.windows, self.padded_parents, self.rings
 
 
+def _s4_work(ranks, beam, live_rows, moves, shards, bank, resident, live):
+    logical = _ceil_div(beam, ranks * shards * 1024) * 1024
+    trigger = max(logical, 1 << (max(logical, live).bit_length() - 2))
+    ready = clean_ready_threshold(capacity=bank, logical_shards=shards, stream3_batch=live)
+    dirty = max(1, min(trigger, ready - _ceil_div(resident, 2)))
+    per_shard = _ceil_div(live_rows * moves, shards)
+    jobs = _ceil_div(per_shard, dirty)
+    live_prefix = min(bank, resident + min(per_shard, dirty))
+    # Charge the actual static branch used by switch_s4_sort_width.
+    # Not every intervening power of two has a compiled network.
+    width = next(size for size in s4_sort_widths(bank) if size >= live_prefix)
+    # A staged ordered merge has one pass per binary distance. This is a
+    # proxy, not a model of the compiler's sort implementation or seconds.
+    merge = jobs * shards * width * (width.bit_length() - 1)
+    return width, merge
+
+
+def _structural_parent_counts(*, maximum, live_rows, moves, ranks, beam, shards, frontier_capacity):
+    """Descending representatives for the unsplit scorer's structural order.
+
+    Keep pitch, bank and dirty trigger fixed. Within such a band a larger
+    parent count can only reduce the available dirty span. The job count
+    cannot fall, but crossing a smaller S4 sort width can still win.
+    """
+    resident = _ceil_div(frontier_capacity, shards)
+    wave = ranks * moves
+    limit = _record_bank_limit(ranks, shards)
+    high = maximum
+    while high > 0:
+        live = moves * high
+        raw_bank = next_power_of_two(resident + wave * high)
+        bank = max(128, raw_bank)
+        # The trigger changes AT powers of two, the pitch and bank just
+        # AFTER them. Sub-tile splits are harmless when a minimum applies.
+        low = max(_ceil_div(1 << (live.bit_length() - 1), moves),
+                  (next_power_of_two(live) // 2) // moves + 1,
+                  (raw_bank // 2 - resident) // wave + 1)
+        if bank > limit:
+            high = low - 1
+            continue
+
+        def span(parents):
+            return _s4_work(ranks, beam, live_rows, moves, shards, bank, resident, moves * parents)[0]
+
+        if low < high:
+            target = span(high)
+            if span(low) > target:
+                # Use the same ready threshold and compiled widths as the
+                # cost function, including discontinuities in either.
+                right = high
+                while low < right:
+                    mid = (low + right) // 2
+                    if span(mid) > target:
+                        low = mid + 1
+                    else:
+                        right = mid
+
+        # Equal ring count and pitch imply the same window (including an
+        # HBM fallback), transfer size and peak. Sort planes cannot decrease
+        # with P. The score count strictly grows, so only the left endpoint
+        # can win. Yield lazily to preserve the outer admission cutoff.
+        while high >= low:
+            rings = _ceil_div(live_rows, high)
+            first = max(low, _ceil_div(live_rows, rings))
+            yield first
+            high = first - 1
+
+
 def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window,
                  resident, bins=None, window_scorer=True, score_layout=None):
     """Uncalibrated lane passes, solely for ordering unmeasured legal shapes.
@@ -370,19 +438,7 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     # non-power-of-two meshes. Both salts use the same integer reducer.
     route_passes = modulo_lane_work(shards) + modulo_lane_work(ranks)
     route = rings * (pitch * route_passes + 128 * (ranks - 1 + directory))
-    logical = _ceil_div(beam, ranks * shards * 1024) * 1024
-    trigger = max(logical, 1 << (max(logical, live).bit_length() - 2))
-    ready = clean_ready_threshold(capacity=bank, logical_shards=shards, stream3_batch=live)
-    dirty = max(1, min(trigger, ready - _ceil_div(resident, 2)))
-    per_shard = _ceil_div(live_rows * moves, shards)
-    jobs = _ceil_div(per_shard, dirty)
-    live_prefix = min(bank, resident + min(per_shard, dirty))
-    # Charge the actual static branch used by switch_s4_sort_width.
-    # Not every intervening power of two has a compiled network.
-    width = next(size for size in s4_sort_widths(bank) if size >= live_prefix)
-    # A staged ordered merge has one pass per binary distance. This is a
-    # proxy, not a model of the compiler's sort implementation or seconds.
-    merge = jobs * shards * width * (width.bit_length() - 1)
+    width, merge = _s4_work(ranks, beam, live_rows, moves, shards, bank, resident, live)
     scan = 2 * shards * bank
     delivery = next_power_of_two(min(beam, scan))
     return LayoutWork(rings, windows, slots, slots * moves, planes, rings * pitch,
@@ -615,8 +671,6 @@ def plan_permutation_search_geometry(
     # than a complete input buys no further ring reduction here. Explicit
     # and measured shapes can keep additional rows for scorer tiling.
     largest_useful = min(last_parent, live_rows)
-    parents_options = (range(largest_useful, 0, -1)
-                       if parents_per_slot is None else (parents_per_slot,))
     # A request refers to the OUTPUT of this depth, one level beyond
     # the parent scorer. No padded row or impossible graph state needs
     # to drive the automatic balanced transfer width.
@@ -696,6 +750,16 @@ def plan_permutation_search_geometry(
                 chosen.bank_capacity, chosen.rings_per_consume, chosen.final_chunk_width)
     else:
         for shards in shard_options:
+            if parents_per_slot is not None:
+                parents_options = (parents_per_slot,)
+            elif score_layout is not None:
+                # Split lookup/head buffers vary with the exact parent count
+                # and retained label width, even at constant pitch.
+                parents_options = range(largest_useful, 0, -1)
+            else:
+                parents_options = _structural_parent_counts(
+                    maximum=largest_useful, live_rows=live_rows, moves=move_count, ranks=rank_count,
+                    beam=beam_width, shards=shards, frontier_capacity=frontier_capacity)
             for parents in parents_options:
                 rings = _ceil_div(live_rows, parents)
                 if best_cost is not None:
