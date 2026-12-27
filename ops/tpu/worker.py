@@ -85,19 +85,6 @@ def run(sha, bucket, launch):
             receipt["prepare_seconds"] = time.monotonic() - started
             output = root / "search.json"
             spec = request["case"]
-            args = [str(root / "venv/bin/tpubeam"), "cube555",
-                    "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
-                    "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
-                    "--seed", str(spec["seed"]), "--cache-dir", str(work),
-                    "--timings", "--output", str(output)]
-            if spec.get("measure_full_layer"):
-                args.append("--measure-full-layer")
-                if "budget_seconds" in spec:
-                    args.extend(["--forecast-budget-seconds", str(spec["budget_seconds"])])
-            if spec.get("verify_frontier"):
-                args.append("--verify-frontier")
-            if spec.get("tune_gather"):
-                args.append("--tune-paged-gather")
             env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
                        JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none")
             env.pop("PYTHONPATH", None)
@@ -117,9 +104,22 @@ def run(sha, bucket, launch):
 
             if spec.get("score_only"):
                 boundary()
-                receipt.update(ok=True, stage="score_only")
+                receipt.update(ok="keys" in receipt["score_boundary"], stage="score_only")
                 return
 
+            args = [str(root / "venv/bin/tpubeam"), "cube555",
+                    "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
+                    "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
+                    "--seed", str(spec["seed"]), "--cache-dir", str(work),
+                    "--timings", "--output", str(output)]
+            if spec.get("measure_full_layer"):
+                args.append("--measure-full-layer")
+                if "budget_seconds" in spec:
+                    args.extend(["--forecast-budget-seconds", str(spec["budget_seconds"])])
+            if spec.get("verify_frontier"):
+                args.append("--verify-frontier")
+            if spec.get("tune_gather"):
+                args.append("--tune-paged-gather")
             if spec.get("export_cache"):
                 # Nested Mosaic bytecode can retain installation paths
                 # even if JAX strips the outer computation's debug info.
