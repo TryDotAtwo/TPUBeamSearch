@@ -1,17 +1,7 @@
 {
-  "mode": "search",
+  "mode": "prepare",
   "project_number": "464602775770",
   "workload": "portable",
-  "targets": [
-    "v6e1eu"
-  ],
-  "previous_commit": "f7b30801995a274e8f0347961860fba133970ed3",
-  "case": {
-    "star_positions": 256,
-    "beam": 64771,
-    "depth": 3,
-    "verify_frontier": true
-  },
-  "provisioning": "spot",
-  "queue_minutes": 30
+  "targets": [],
+  "notebook_delivery": true
 }
