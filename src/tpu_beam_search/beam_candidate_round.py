@@ -440,8 +440,7 @@ def make_candidate_round_call(mesh, *, bins, period, clean_ready_threshold,
         slot_candidate_capacity=parents_per_slot*move_count
         parents_per_ring=parents_per_slot*slot_count
         ring_capacity=slot_candidate_capacity*slot_count
-        if (slot_candidate_capacity < 128 or slot_candidate_capacity % 128
-                or ring_capacity > candidate_capacity
+        if (ring_capacity > candidate_capacity
                 or pool.candidate_capacity != candidate_capacity):
             raise ValueError('outer-ring slot geometry must fit candidate_capacity')
         ring_epochs=(max(frontier_counts)+parents_per_ring-1)//parents_per_ring

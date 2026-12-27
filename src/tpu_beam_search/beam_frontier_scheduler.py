@@ -278,8 +278,6 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
     if (type(parents_per_slot) is not int or parents_per_slot <= 0
             or type(slot_count) is not int or not 1 <= slot_count <= 128
             or type(move_count) is not int or not 1 <= move_count <= 256
-            or parents_per_slot * move_count < 128
-            or parents_per_slot * move_count % 128
             or parents_per_slot * slot_count * move_count > capacity):
         raise ValueError('invalid fixed candidate-ring slot geometry')
     if type(bucket_count) is not int or bucket_count < 0:

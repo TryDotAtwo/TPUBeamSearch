@@ -1,7 +1,7 @@
 """Host-side sizing for the ordinary permutation search."""
 
 from dataclasses import dataclass
-from math import gcd, isfinite
+from math import isfinite
 from .beam_decision import matched_horizons
 from .beam_score_layout import SplitQLayout
 from .beam_hash import modulo_lane_work
@@ -33,6 +33,11 @@ _MAX_BEAM_WIDTH = (1 << 31) - 1
 
 def next_power_of_two(value):
     return 1 << (value - 1).bit_length()
+
+
+def _candidate_pitch(live):
+    # S2 rounds to 128-lane tiles. S3 scans a power of two such tiles.
+    return max(128, next_power_of_two(live))
 
 
 def _resident_bytes(shards, bank):
@@ -88,7 +93,7 @@ def _window_payload_bytes(parents, actions, width, *, window_scorer, immediate, 
     Scalar and one-ring calls use the explicit S2 ABI. Error/count tiles
     and compiler temporaries remain outside this payload estimate.
     """
-    pitch = next_power_of_two(parents * actions)
+    pitch = _candidate_pitch(parents * actions)
     batched = width > 1 and window_scorer
     planes = 8 + 1 + 1  # record words, hit and live mask
     if not batched:
@@ -198,8 +203,7 @@ def _maximum_named_beam_width(*, rank_count, move_count, state_width, parents_pe
     can reduce it. A selection carrier can also double *inside* a tile
     when the number of ranks does not divide its power-of-two width.
     """
-    alignment = 128 // gcd(128, move_count)
-    parents = (range(alignment, MAX_CANDIDATE_CAPACITY // move_count + 1, alignment)
+    parents = (range(1, MAX_CANDIDATE_CAPACITY // move_count + 1)
                if parents_per_slot is None else (parents_per_slot,))
     shards = range(1, MAX_LOGICAL_SHARDS + 1) if shard_count is None else (shard_count,)
     tile = rank_count * 128
@@ -227,9 +231,10 @@ def _maximum_named_beam_width(*, rank_count, move_count, state_width, parents_pe
                     break
                 # Forward admission rounds the actual requirement up to
                 # the next power of two. Never credit an unrealizable bank.
-                lower = max(0, (bank // 2 - reserve) * count // 128 * tile)
+                lower = (max(0, (bank // 2 - reserve) * count // 128 * tile)
+                         if bank > 128 else 0)
                 if parents_per_slot is None:
-                    lower = max(lower, (p - alignment) * rank_count)
+                    lower = max(lower, (p - 1) * rank_count)
                 # On overlapping intervals the smaller P already fits
                 # this same bank with no larger window payload.
                 ceiling = min(ceiling, lower)
@@ -329,7 +334,7 @@ def _layout_work(*, ranks, beam, live_rows, moves, shards, bank, parents, window
     # Scalar-child calls materialize only the live rings of a tail window.
     slots = (windows * window if window_scorer else rings) * parents
     live = parents * moves
-    pitch = next_power_of_two(live)
+    pitch = _candidate_pitch(live)
     # S3 checks a complete [shard,8,128] control block on *each*
     # ring. The optional four-job S4 sort does not batch this check.
     admission = rings * shards * 8 * 128
@@ -536,11 +541,10 @@ def plan_permutation_search_geometry(
     if type(reuse_frontier) is not bool or (reuse_frontier and state_width != 160):
         raise ValueError('frontier reuse requires the 160-byte decoded permutation ABI')
 
-    alignment = 128 // gcd(128, move_count)
+    last_parent = MAX_CANDIDATE_CAPACITY // move_count
     if parents_per_slot is not None and (type(parents_per_slot) is not int
-            or parents_per_slot < alignment or parents_per_slot % alignment
-            or parents_per_slot * move_count > MAX_CANDIDATE_CAPACITY):
-        raise ValueError('parents_per_slot * move_count must be a multiple of 128 in [128, 16384]')
+                                         or not 1 <= parents_per_slot <= last_parent):
+        raise ValueError(f'parents_per_slot * move_count must be in [1, {MAX_CANDIDATE_CAPACITY}]')
     if shard_count is not None and (type(shard_count) is not int or not 1 <= shard_count <= MAX_LOGICAL_SHARDS):
         raise ValueError(f'shard_count must be in [1, {MAX_LOGICAL_SHARDS}]')
     logical_width = sum(map(len, structure.orbits)) if structure is not None else None
@@ -607,12 +611,11 @@ def plan_permutation_search_geometry(
         raise ValueError('expected_full_layers must be finite and nonnegative')
 
     shard_options = range(1, MAX_LOGICAL_SHARDS + 1) if shard_count is None else (shard_count,)
-    # The last legal ring is set by the pitch and row alignment. For the
-    # structural fallback discard widths beyond a single complete input.
-    # Manual and measured widths can still request larger padded shapes.
-    last_parent = MAX_CANDIDATE_CAPACITY // move_count // alignment * alignment
-    largest_useful = min(last_parent, _ceil_div(live_rows, alignment) * alignment)
-    parents_options = (range(alignment, largest_useful + 1, alignment)
+    # Any whole number of parents can fill the physical scan. Wider
+    # than a complete input buys no further ring reduction here. Explicit
+    # and measured shapes can keep additional rows for scorer tiling.
+    largest_useful = min(last_parent, live_rows)
+    parents_options = (range(largest_useful, 0, -1)
                        if parents_per_slot is None else (parents_per_slot,))
     # A request refers to the OUTPUT of this depth, one level beyond
     # the parent scorer. No padded row or impossible graph state needs
@@ -627,7 +630,7 @@ def plan_permutation_search_geometry(
     def admitted(shards, parents, window, transfer=final_chunk_width):
         nonlocal phase_refusal
         resident = _ceil_div(frontier_capacity, shards)
-        bank = next_power_of_two(resident + wave_per_parent * parents)
+        bank = max(128, next_power_of_two(resident + wave_per_parent * parents))
         if bank > _record_bank_limit(rank_count, shards):
             return None
         if (reuse_frontier and uses_split_paged_selection_geometry(shards, bank, beam_width)
@@ -667,7 +670,7 @@ def plan_permutation_search_geometry(
                 or not valid_peer_wave(plan.s3_peer_batch_size)
                 or (s3_peer_batch_size is not None and plan.s3_peer_batch_size != s3_peer_batch_size)
                 or plan.shard_count not in shard_options
-                or plan.parents_per_slot not in range(alignment, last_parent + 1, alignment)
+                or not 1 <= plan.parents_per_slot <= last_parent
                 or plan.max_live_candidates != plan.parents_per_slot * move_count
                 or not 1 <= plan.rings_per_consume <= MAX_RINGS_PER_CONSUME
                 or plan.final_chunk_width < 128 or plan.final_chunk_width & (plan.final_chunk_width - 1)
@@ -695,6 +698,13 @@ def plan_permutation_search_geometry(
         for shards in shard_options:
             for parents in parents_options:
                 rings = _ceil_div(live_rows, parents)
+                if best_cost is not None:
+                    # A lower bound on the structural objective only. Every
+                    # ring reads all admission tiles. Smaller P cannot reduce
+                    # the ring count or the number of required live scores.
+                    admission = rings * shards * 8 * 128
+                    if admission + live_rows * move_count > best_cost[0]:
+                        break
                 window = rings_per_consume or _window_size(rings)
                 bounds = admitted(shards, parents, window)
                 if bounds is None and rings_per_consume is None and window > 1:
@@ -760,7 +770,7 @@ def plan_permutation_search_geometry(
     (shard_count, resident_reserve, parents_per_slot, bank_capacity,
      rings_per_consume, final_chunk_width) = best
     max_live = parents_per_slot * move_count
-    candidate_capacity = next_power_of_two(max_live)
+    candidate_capacity = _candidate_pitch(max_live)
     stream3 = make_stream3_capacity_plan(
         rank_count=rank_count, shard_count=shard_count, candidate_capacity=candidate_capacity,
         max_live_candidates=max_live, bank_capacity=bank_capacity,

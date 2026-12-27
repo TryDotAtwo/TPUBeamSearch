@@ -12,7 +12,7 @@ def _check_admission(plan, moves):
     assert plan.frontier_capacity % 128 == 0
     assert plan.frontier_capacity * plan.rank_count >= plan.beam_width
     assert plan.max_live_candidates == plan.parents_per_slot * moves
-    assert plan.max_live_candidates % 128 == 0
+    assert plan.candidate_capacity == max(128, 1 << (plan.max_live_candidates - 1).bit_length())
     assert plan.max_live_candidates <= plan.candidate_capacity <= 16384
     assert plan.receive_capacity == (plan.rank_count - 1) * plan.max_live_candidates
     assert plan.resident_reserve == -(-plan.frontier_capacity // plan.shard_count)
@@ -769,7 +769,8 @@ def test_maximum_named_beam_fits_exactly_at_layout_limits(reuse_frontier, parent
         assert limit == 505_413_632
         automatic = plan_permutation_search_geometry(
             **(options | {'parents_per_slot': None}), beam_width=limit + 1, hbm_budget_bytes=budget)
-        assert automatic.beam_width == limit + 1 and automatic.parents_per_slot <= 192
+        # Admission now allows a decrement smaller than 64 parents.
+        assert automatic.beam_width == limit + 1 and automatic.parents_per_slot < parents
         _check_admission(automatic, 30)
     else:
         # 1,048,576 compact rows/rank and 64 two-bank shards of 32,768 records.
@@ -1372,6 +1373,51 @@ def test_auto_hash_admission_uses_smaller_orbit_table_before_rejecting_beam():
         prepare(hbm_budget_bytes=budget, sparse_s2=False)
 
 
+def test_partial_s2_tiles_preserve_the_last_action_and_the_next_slot():
+    from tpu_beam_search.beam_candidate_ring import assemble_candidate_ring
+    from tpu_beam_search.beam_stream2_batch import pallas_stream2_batch
+    from tpu_beam_search.beam_stream2_sparse import (
+        pallas_sparse_hash_goal_window, prepare_sparse_hash_inputs)
+
+    # With 255 moves the first exactly aligned P would need 32640 slots.
+    # The only solution in the last lane must still be found and replayed.
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices('cpu')[:1]), ('core',))
+    goal = np.arange(16, dtype=np.uint8)
+    moves = np.tile(goal.astype(np.int32), (255, 1))
+    moves[-1, :2] = [1, 0]
+    start = goal[moves[-1]]
+    session = prepare_permutation_search(
+        moves, goal, mesh=mesh, beam_width=2, max_steps=1, interpret=True)
+    _check_admission(session.geometry, 255)
+    assert session.geometry.max_live_candidates == 255
+    result, paths = session.search(start)
+    assert result.status == 'stop' and paths[0].path.moves == (254,)
+    assert paths[0].replay.reached_goal
+
+    # Two physically aligned S2 blocks must feed one contiguous S3 ring.
+    table = np.random.default_rng(0).integers(2**32, size=(4, 16*16), dtype=np.uint32)
+    plan = prepare_sparse_hash_inputs(moves, goal, table)
+    states = jnp.asarray(np.tile(start, (1, 2, 1, 1)))
+    counts = jnp.ones((1, 2), jnp.uint32)
+    tiles = pallas_sparse_hash_goal_window(states, plan, counts, interpret=True)
+    live = jnp.zeros((2, 128), jnp.uint32).at[:, 0].set(1)
+    batches = tuple(pallas_stream2_batch(
+        states[0, i], jnp.asarray(moves), jnp.asarray(goal), plan, counts[0, i:i+1],
+        jnp.arange(255, dtype=jnp.uint32)[None], jnp.uint32([i, 0]), jnp.uint32([i*255]),
+        sparse_hash_goal=tuple(x[0, i] for x in tiles), interpret=True)
+        for i in range(2))
+    ring = assemble_candidate_ring(
+        batches, live, slot_candidate_capacity=255, move_count=255,
+        candidate_capacity=512, interpret=True)
+    np.testing.assert_array_equal(np.flatnonzero(ring.valid_mask), np.arange(510))
+    np.testing.assert_array_equal(np.flatnonzero(ring.batch.found), [254, 509])
+    np.testing.assert_array_equal(ring.batch.payload[0, :510], np.arange(510))
+    np.testing.assert_array_equal(ring.batch.words[4, :510], np.arange(510) // 255)
+    np.testing.assert_array_equal(ring.batch.words[7, :510], np.arange(510) % 255)
+    np.testing.assert_array_equal(ring.batch.words[6, 510:], [0xffffffff, 0xffffffff])
+    assert int(ring.error[0, 0]) == 0 and int(ring.live_count[0, 0]) == 510
+
+
 def test_scalar_s2_pads_one_parent_tile_per_ring_before_admission():
     # One full producer window. Only Q scoring can fuse the sixteen
     # partial tiles. The two scorers must keep their original input ABI.
@@ -1602,7 +1648,8 @@ def test_common_depth_images_size_work_and_history_without_changing_beam():
         move_count=3, state_width=16, structure=graph)
     assert plan.frontier_capacity == plan.beam_width == beam
     assert plan.work.rings == plan.rings_per_consume == 1
-    assert plan.work.padded_parents == 128  # smallest aligned 3-move ring
+    assert plan.work.padded_parents == 3
+    assert (plan.max_live_candidates, plan.candidate_capacity) == (9, 128)
     assert _choose(plan, actions=3, depth=100, explicit=False, ram=None,
                    disk=None, structure=graph).max_rows == 300
 

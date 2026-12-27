@@ -45,6 +45,7 @@ on:
       - 'src/tpu_beam_search/beam_stream3_capacity.py'
       - 'tests/test_beam_*paged*.py'
       - 'tests/test_beam_permutation_search.py'
+      - 'src/tpu_beam_search/beam_hamming.py'
       - 'tests/test_beam_checked_history_export.py'
 permissions:
   contents: read
@@ -82,6 +83,7 @@ jobs:
           tests/test_beam_permutation_search.py::test_common_depth_images_size_work_and_history_without_changing_beam
           tests/test_beam_permutation_search.py::test_orbits_bound_growth_without_dropping_labelled_actions
           tests/test_beam_permutation_search.py::test_auto_hash_admission_uses_smaller_orbit_table_before_rejecting_beam
+          tests/test_beam_permutation_search.py::test_partial_s2_tiles_preserve_the_last_action_and_the_next_slot
           tests/test_beam_permutation_search.py::test_scalar_s2_pads_one_parent_tile_per_ring_before_admission
           tests/test_beam_permutation_search.py::test_move_stable_equalities_reduce_corrections_without_merging_scores
           tests/test_beam_permutation_search.py::test_conjugate_orbits_share_s2_only_after_label_and_named_edge_checks
@@ -100,6 +102,7 @@ jobs:
           tests/test_beam_external_stream3.py::test_directory_wire_fills_aligned_span_of_narrow_sort[implicit-prime-routing]
           tests/test_beam_external_stream3.py::test_r8_rank11_directory_preserves_wire_and_falls_back_before_dedup
           tests/test_beam_external_stream3.py::test_directory_ordinal_key_matches_payload_order_and_falls_back
+          tests/test_beam_external_stream3.py::test_shared_split_local_count_is_one_tile_at_directory_overflow
           tests/test_beam_permutation_search.py::test_maximum_named_beam_fits_exactly_at_layout_limits
           tests/test_beam_permutation_search.py::test_maximum_named_beam_searches_beyond_the_row_dma_layout_boundary
           tests/test_beam_permutation_search.py::test_bulk_geometry_compares_larger_banks_with_more_shards

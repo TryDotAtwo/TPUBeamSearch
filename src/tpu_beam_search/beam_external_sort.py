@@ -711,7 +711,10 @@ def _pack_stream3_winners(words, payload, live, *, local_rank, world_size, inter
 
     wire, local_count, peer_counts, controls = _select_hash_winners(
         keys, live, _STREAM3_HASH_ORDER, widths, pack, empty, interpret=interpret)
-    return wire[:, :capacity], wire, local_count, peer_counts, controls
+    # Local admission reads one scalar in a 128-lane count tile. The
+    # absolute-owner offset directory needs a further entry at R=128,
+    # but it never belongs to the collector's local count.
+    return wire[:, :capacity], wire, local_count[:, :128], peer_counts, controls
 
 
 def _projected_stream3_order(words, keys, key_planes, *, bins, buckets):

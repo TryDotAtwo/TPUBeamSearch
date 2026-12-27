@@ -4,6 +4,14 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from .beam_stream2_batch import Stream2Batch
+from .tpu_layout import pad_to_multiple
+
+
+def _slot_pitch(slot_candidate_capacity):
+    """S2 operates on 128 lanes. Logical slot intervals stay adjacent."""
+    if type(slot_candidate_capacity) is not int or slot_candidate_capacity <= 0:
+        raise ValueError('slot_candidate_capacity must be a positive integer')
+    return pad_to_multiple(slot_candidate_capacity, 128)
 
 
 class CandidateRingBatch(NamedTuple):
@@ -33,10 +41,7 @@ def pallas_candidate_ring_validity(parent_counts, *, slot_candidate_capacity,
             or parent_counts.dtype != jnp.uint32):
         raise ValueError('parent_counts must be uint32 [slot_count,128]')
     slots = parent_counts.shape[0]
-    if (type(slot_candidate_capacity) is not int
-            or slot_candidate_capacity < 128
-            or slot_candidate_capacity % 128):
-        raise ValueError('slot_candidate_capacity must be a positive multiple of 128')
+    _slot_pitch(slot_candidate_capacity)
     if (type(move_count) is not int or not 1 <= move_count <= 256
             or slot_candidate_capacity % move_count):
         raise ValueError('move_count must divide the fixed slot capacity')
@@ -90,22 +95,19 @@ def assemble_candidate_ring(slot_batches, parent_counts, *,
     if not isinstance(slot_batches, tuple) or not 1 <= len(slot_batches) <= 128:
         raise ValueError('slot_batches must be a tuple with 1..128 entries')
     slots = len(slot_batches)
-    if (type(slot_candidate_capacity) is not int
-            or slot_candidate_capacity < 128
-            or slot_candidate_capacity % 128):
-        raise ValueError('slot_candidate_capacity must be a positive multiple of 128')
+    pitch = _slot_pitch(slot_candidate_capacity)
     ring_capacity = slots * slot_candidate_capacity
     has_payload = slot_batches[0].payload is not None
     for batch in slot_batches:
-        payload_ok = (batch.payload is not None and batch.payload.shape == (1, slot_candidate_capacity)
+        payload_ok = (batch.payload is not None and batch.payload.shape == (1, pitch)
                       if has_payload else batch.payload is None)
-        if (batch.words.shape != (8,slot_candidate_capacity)
+        if (batch.words.shape != (8,pitch)
                 or not payload_ok
                 or batch.count.shape != (1,)
                 or batch.error.shape != (2,128)
-                or batch.found.shape != (1,slot_candidate_capacity)
-                or batch.solution_hashes.shape != (4,slot_candidate_capacity)
-                or batch.suffix_ids.shape != (1,slot_candidate_capacity)
+                or batch.found.shape != (1,pitch)
+                or batch.solution_hashes.shape != (4,pitch)
+                or batch.suffix_ids.shape != (1,pitch)
                 or any(x.dtype != jnp.uint32 for x in batch if x is not None)):
             raise ValueError('slot Stream2Batch does not match the fixed ring slot ABI')
     if (parent_counts.shape != (slots,128)
@@ -125,7 +127,10 @@ def assemble_candidate_ring(slot_batches, parent_counts, *,
     )
 
     def pack_plane(name, rows):
-        values = jnp.stack(tuple(getattr(batch,name) for batch in slot_batches))
+        # Trim each physical S2 tail *before* joining the slots. The
+        # implicit ordinal and explicit payload must name the same lane.
+        values = jnp.stack(tuple(getattr(batch, name)[:, :slot_candidate_capacity]
+                                 for batch in slot_batches))
         return jnp.transpose(values,(1,0,2)).reshape((rows,ring_capacity))
 
     words = pack_plane('words',8)

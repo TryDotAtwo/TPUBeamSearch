@@ -295,4 +295,12 @@ def pallas_sparse_hash_goal_window(parent_slots, plan, parent_counts, *, interpr
             rows, rings, slots, slot_width).transpose(1, 2, 0, 3)
         return jnp.where(valid, restored, jnp.uint32(0))
 
-    return restore_slots(hashes), restore_slots(found), valid.astype(jnp.uint32)
+    # The shared hash pass packs logical children contiguously. Restore
+    # each S2 tile boundary only after splitting by logical slot width.
+    tail = pad_to_multiple(slot_width, 128) - slot_width
+
+    def physical(x):
+        return jnp.pad(x, ((0, 0), (0, 0), (0, 0), (0, tail))) if tail else x
+
+    return (physical(restore_slots(hashes)), physical(restore_slots(found)),
+            physical(valid.astype(jnp.uint32)))
