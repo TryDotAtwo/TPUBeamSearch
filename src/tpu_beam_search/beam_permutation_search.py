@@ -467,7 +467,9 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     ``s3_peer_batch_size`` optionally sets the number of remote peers per S3 wave.
     ``reuse_frontier=None`` admits a single orbit-packed arena when it saves
     peak storage without growing S2 work, or the wide plan cannot fit. Pin
-    True or False to require a particular representation. Gather paged rows from
+    True or False to require a particular representation. The installed search
+    may also reuse verified complete-request costs across equivalent layouts
+    that preserve scorer inputs and S3 ownership. Gather paged rows from
     the current published depth with ``read_rank``. Advancing the session
     consumes its storage; the committed history remains available for recovery.
     ``packed_frontier_moves`` applies moves directly to packed words in this arena.
@@ -619,7 +621,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     if not isinstance(score_layout, SplitQLayout):
         score_layout = None
 
-    def layout(reuse_frontier, sparse_s2=sparse_s2):
+    reuse_pin, sparse_pin = reuse_frontier, sparse_s2
+
+    def layout(reuse_frontier, sparse_s2=sparse_s2, *,
+               packed_frontier_moves=packed_frontier_moves, delivery=None):
         state_width = paged_width if reuse_frontier else base_width
         structure = (graph if state_width == base_width else
                      analyse_permutations(generators, goal, state_width=state_width))
@@ -657,6 +662,13 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins,
             score_layout=score_layout, s3_peer_batch_size=s3_peer_batch_size,
             direct_word_features=bool(reuse_frontier and word_abi and codec.arithmetic is not None))
+        if delivery is not None:
+            # Reprice the measured implementation. Let neither its tables
+            # nor the new memory limit change the scorer or tie traversal.
+            original, chunk, peer = delivery
+            options.update(shard_count=original.shard_count, parents_per_slot=original.parents_per_slot,
+                           rings_per_consume=original.rings_per_consume,
+                           final_chunk_width=chunk, s3_peer_batch_size=peer)
         # Direct checking admits both exact hash layouts. With a folded
         # alphabet the correction table can be smaller than the dense one.
         # Neither implementation may veto the other before planning, including
@@ -758,24 +770,68 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     if measured is not None:
         plan = measured
     elif _delivery_evidence is not None:
-        chunk = _delivery_evidence.select(
-            plan, max_steps, pinned=final_chunk_width is not None or peer_pinned, structure=structure)
-        peer = _delivery_evidence.decision.get("s3_peer_batch_size", plan.s3_peer_batch_size)
-        if (chunk, peer) != (plan.final_chunk_width, plan.s3_peer_batch_size):
-            # Re-enter ordinary admission with all semantic dimensions fixed.
+        from .beam_hamming import hamming_q
+
+        def scored_input(geometry, settings):
+            # Hamming sums at most 256 exact byte mismatches after slicing
+            # the logical row. For other scorers keep both pre-slice widths:
+            # the paged word reader can bypass the decoded storage tail.
+            if score_mode == 'parent_q' and score_ring is hamming_q:
+                return ('integer_hamming',)
+            return (settings['state_width'], geometry.retained_label_bytes_per_parent)
+
+        # installed_target covers code, model, graph, hardware and flags.
+        # These settings also constrain callers of the preparation API.
+        shape = scored_input(plan, options)
+        scoring = (shape, score_mode, score_scale, score_max_q, zobrist_seed, radius,
+                   stop_on_found, solution_mode, solved_capacity, collect_limits, interpret)
+        implementation = (plan.frontier_arena_count, sparse_s2, host_move_plan is not None)
+
+        def variants():
+            # Only identities. Construct no tables or programs to look up a cost.
+            for paged in (False, True):
+                if reuse_pin not in (None, paged) or (paged and not eligible):
+                    continue
+                for delta in (False, True):
+                    if sparse_pin not in (None, delta) or (delta and radius):
+                        continue
+                    for packed in (False, True):
+                        if packed_frontier_moves not in (None, packed) or (packed and not (paged and word_abi)):
+                            continue
+                        yield (1 if paged else 2, delta, packed)
+
+        preferred = None
+
+        def admit(mode):
+            nonlocal preferred
+            chunk, peer, arenas, delta, packed = mode
             try:
-                plan = plan_permutation_search_geometry(
-                    **(options | dict(parents_per_slot=plan.parents_per_slot,
-                                      shard_count=plan.shard_count,
-                                      rings_per_consume=plan.rings_per_consume,
-                                      final_chunk_width=chunk, s3_peer_batch_size=peer)),
-                    weights_bytes=fixed + (structure.delta_bytes if sparse_s2 else zobrist.nbytes))
+                trial = layout(arenas == 1, delta, packed_frontier_moves=packed,
+                               delivery=(plan, chunk, peer or None))
             except GeometryCapacityError:
-                # The sampled allocator peak can understate the new phase bound.
-                # A stale alternative must never displace a legal structural plan.
-                _delivery_evidence.decision.update(
-                    method="structural", selected=plan.final_chunk_width,
-                    s3_peer_batch_size=plan.s3_peer_batch_size, trial_exceeds_budget=True)
+                return False
+            proposed, settings = trial[:2]
+            if (proposed.bank_capacity != plan.bank_capacity
+                    or proposed.frontier_capacity != plan.frontier_capacity
+                    or scored_input(proposed, settings) != shape
+                    or (proposed.frontier_arena_count, trial[-1], trial[4] is not None) != mode[2:]):
+                return False
+            storage = _delivery_evidence.storage_eligible
+            if storage is not None and not storage(proposed, settings['structure']):
+                return False
+            preferred = trial
+            return True
+
+        _delivery_evidence.select(
+            plan, max_steps, pinned=final_chunk_width is not None or peer_pinned, structure=structure,
+            scoring=scoring, implementation=implementation, alternatives=variants(), admit=admit)
+        if preferred is not None:
+            (plan, options, fixed, codec, host_move_plan, device_generators, device_goal,
+             zobrist, sparse_s2) = preferred
+            structure = options['structure']
+            state_width = options['state_width']
+            timing_target = options['timing_target']
+            reuse_frontier = options['reuse_frontier']
     elif expected_full_layers is None and not peer_pinned:
         axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width, None)
         preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
