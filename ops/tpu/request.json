@@ -1,12 +1,13 @@
 {
-  "mode": "inspect",
+  "mode": "stop",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
     "v5e8",
     "v6e8eu"
   ],
-  "run_ids": {
+  "previous_commit": "40f89a97310dd1ddd9986503b62a1d08d22222f6",
+  "stop_runs": {
     "v5e8": 52100372687,
     "v6e8eu": 52099695706
   }
