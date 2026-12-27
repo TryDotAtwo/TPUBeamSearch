@@ -29,7 +29,8 @@ def runtime_key(result):
               for d in devices]
     flags = {k: v for k, v in os.environ.items()
              if k.startswith("TPUBS_EXPERIMENTAL_") or k in (
-                 "XLA_FLAGS", "LIBTPU_INIT_ARGS", "JAX_ENABLE_X64", "JAX_DEFAULT_MATMUL_PRECISION")}
+                 "XLA_FLAGS", "LIBTPU_INIT_ARGS", "JAX_ENABLE_X64", "JAX_DEFAULT_MATMUL_PRECISION",
+                 "JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS", "JAX_TRACEBACK_IN_LOCATIONS_LIMIT")}
     signature = (code, result["versions"], list(sys.version_info[:2]), layout, flags,
                  result["requested_beam"], result["max_steps"], result["checkpoint"])
     return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()

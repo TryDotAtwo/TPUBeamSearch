@@ -120,6 +120,11 @@ def run(sha, bucket, launch):
                 receipt.update(ok=True, stage="score_only")
                 return
 
+            if spec.get("export_cache"):
+                # Nested Mosaic bytecode can retain installation paths
+                # even if JAX strips the outer computation's debug info.
+                env.update(JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS="1",
+                           JAX_TRACEBACK_IN_LOCATIONS_LIMIT="0")
             if spec.get("cache_replay"):
                 env.update(JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
                            JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="-1",

@@ -1,10 +1,12 @@
 {
-  "mode": "prepare",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
     "v6e1eu"
   ],
+  "previous_commit": "4565039e2f8b2cb792159deacfcd1af0136dd616",
+  "provisioning": "spot",
   "case": {
     "row": 40,
     "scramble": 20,
@@ -21,7 +23,6 @@
         "v6e": "91e06cc8bcc0d24de4f14373055a33472e6df3ea4b9678596d6cd6f0e99d7f95"
       }
     },
-    "score_only": true,
-    "export_cache": true
+    "score_only": true
   }
 }
