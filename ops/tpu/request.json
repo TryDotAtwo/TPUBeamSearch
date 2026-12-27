@@ -1,9 +1,35 @@
 {
-  "mode": "inspect",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v6e8eu"
+    "v5e8"
   ],
-  "run_id": 52099695706
+  "case": {
+    "beam": 1048576,
+    "depth": 111,
+    "row": 40,
+    "scramble": 20,
+    "seed": 20261122,
+    "profile": false,
+    "measure_full_layer": true,
+    "budget_seconds": 41400,
+    "verify_frontier": true,
+    "estimate_capacity": false,
+    "cache_replay": true,
+    "score_boundary": {
+      "parents": 512,
+      "window": 16,
+      "shards": 32,
+      "first": "8ad458c31b586720b784742a5c514e8483c4d5ef711aa119d4bf3dd1ff0b1777",
+      "unique": 736,
+      "reference": {
+        "v5e": "feb18b3de04e8caa5b42eda1b20d553bf7907bf4949008cede246bd858cf833d",
+        "v6e": "91e06cc8bcc0d24de4f14373055a33472e6df3ea4b9678596d6cd6f0e99d7f95"
+      }
+    },
+    "export_cache": true
+  },
+  "previous_commit": "5cf1f84f7c340ebac2fe9748478579d3a1215830",
+  "queue_minutes": 30
 }

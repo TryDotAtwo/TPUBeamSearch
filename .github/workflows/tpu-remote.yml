@@ -166,7 +166,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cube555-${{ matrix.target }}
-          path: ${{ runner.temp }}/public/*.json
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/public/*.json
+            ${{ runner.temp }}/public/tpubeamsearch-xla-cache.zip
           if-no-files-found: error
   publish:
     needs: [inputs, cloud]
@@ -181,7 +184,7 @@ jobs:
       contents: read
       id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:

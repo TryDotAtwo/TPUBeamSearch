@@ -1,4 +1,5 @@
 """Publish only the validated reports selected for this Actions run, without a key file."""
+import hashlib
 import os
 from pathlib import Path
 from urllib.request import urlopen
@@ -34,6 +35,16 @@ def publish():
                 or doc["run"] != "tpubs-gh-" + run_id + "-1" + suffix):
             raise ValueError("Artifact and Actions run differ")
 
+    if portable and request.get("case", {}).get("export_cache") and doc.get("cache_archive"):
+        info = doc["cache_archive"]
+        cache = directory / "tpubeamsearch-xla-cache.zip"
+        if cache.is_symlink() or not cache.is_file() or cache.stat().st_size != info["bytes"]:
+            raise ValueError("Missing or invalid TPU seed")
+        with cache.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != info["sha256"]:
+                raise ValueError("TPU seed differs from the verified notebook run")
+        paths.append(cache)
+
     prefix = "cube555/r8-github/" + run_id
     if portable:
         prefix = "cube555/portable/" + run_id + "/" + target
@@ -51,13 +62,15 @@ def publish():
             time.sleep(delay)
             try:
                 with urlopen(url, timeout=30) as response:
-                    if response.read() != path.read_bytes():
+                    same = (response.read() == path.read_bytes() if path.suffix == ".json" else
+                            hashlib.file_digest(response, "sha256").hexdigest() == info["sha256"])
+                    if not same:
                         raise ValueError("Different published content for " + path.name)
                     break
             except OSError:
                 if delay == 6:
                     raise
-    print("Verified anonymous retrieval of", len(paths), "report(s) at the published revision")
+    print("Verified anonymous retrieval of", len(paths), "file(s) at the published revision")
 
 
 if __name__ == "__main__":

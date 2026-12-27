@@ -347,6 +347,54 @@ def archive_control():
     print("candidate history word bytes", int(other.get("geometry", {}).get("history_transport_bytes_per_state", 0)))
 
 
+ARCHIVE = "tpubeamsearch-xla-cache.zip"
+
+
+def retrieve_seed(receipt, result, destination):
+    """Only transport the exact compiler archive installed by the replay process."""
+    import hashlib
+    import subprocess
+    import zipfile
+    from controller import BUCKET
+
+    info = receipt.get("cache_archive", {})
+    warm = receipt.get("cache_replay", {}).get("result", {})
+    stats = result.get("stats", {})
+    installed = warm.get("cache_seed", {})
+    if not info:
+        print("Release seed skipped", installed.get("status", "unavailable"),
+              result.get("reason", "not all executable keys hit"))
+        for line in receipt.get("cache_diagnosis", "").splitlines():
+            frame = re.search(r'/([a-zA-Z0-9_]+\.py)", line (\d+), in ([a-zA-Z0-9_<>]+)', line)
+            if frame:
+                print("Notebook frame", *frame.groups())
+        return None
+    if not (result.get("path_verified") and installed.get("status") == "installed"
+            and info["entries"] == installed["entries"] == result["entries"]
+            and info["target"] == receipt["search"]["cache_target"] == warm["cache_target"]
+            and re.fullmatch(r"[a-f0-9]{64}", info["target"])
+            and stats["used_keys"] == stats["hit_keys"] > 0 and not stats["missed_keys"]):
+        raise ValueError("Unverified compiler cache")
+    path = WORK / ARCHIVE
+    subprocess.run(["gcloud", "storage", "cp", f"gs://{BUCKET}/actions/{NAME}/{ARCHIVE}",
+                    str(path), "--quiet"], check=True, timeout=600)
+    with path.open("rb") as stream:
+        if (path.stat().st_size != info["bytes"] or
+                hashlib.file_digest(stream, "sha256").hexdigest() != info["sha256"]):
+            raise ValueError("Corrupt compiler cache in transfer")
+    with zipfile.ZipFile(path) as seed:
+        if (len(seed.infolist()) != len(set(seed.namelist())) or
+                len(seed.infolist()) != info["entries"] or
+                any(not re.fullmatch(r"[A-Za-z0-9_.$-]+-[0-9a-f]{64}-cache", name)
+                    for name in seed.namelist())):
+            raise ValueError("The release may only contain distinct compiler files")
+    path.rename(destination / ARCHIVE)
+    public = select(info, "bytes entries seed_bytes sha256 target")
+    public.update(install_seconds=installed["seconds"])
+    print("Release cache", json.dumps(public))
+    return public
+
+
 def portable_result(receipt, destination):
     """Publish only aggregate measurements, names of replayed moves and numeric profiler summaries."""
     from controller import TYPE, ZONE, CHIPS
@@ -501,6 +549,8 @@ def portable_result(receipt, destination):
             result = dict(status="unavailable", reason=replay.get("reason", "missing"))
         out["cache_replay"] = result
         print("Cache replay", json.dumps(result))
+        if requested.get("export_cache"):
+            out["cache_archive"] = retrieve_seed(receipt, result, destination)
     if requested.get("score_boundary"):
         # Export only integer keys, source ordinals and non-reversible comparisons.
         ref = requested["score_boundary"]

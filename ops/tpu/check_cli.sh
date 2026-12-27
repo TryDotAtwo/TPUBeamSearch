@@ -9,12 +9,21 @@ cd "$root/installed"
 unset PYTHONPATH
 cube=(cube555 --row 40 --beam 1000 --max-steps 4 --cache-dir "$root/data" --check-inputs)
 cli=("$root/venv/bin/tpubeam")
+if jq -e '.case.export_cache' "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null; then
+    "$root/venv/bin/python" "$GITHUB_WORKSPACE/ops/tpu/run_release_notebook.py" --check
+    # Exercise the actual pinned wheel and the no-compatible-TPU fallback.
+    cli=("$root/tools/bin/uv" run "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/tpubeam.py")
+    cube+=(--cache-seed missing.zip unused incompatible)
+fi
 if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
     # Use the published script and the same isolated dependencies on every invocation.
     cli=("$root/tools/bin/uv" run "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/tpubeam.py")
 fi
 "${cli[@]}" "${cube[@]}" --output cube.json
 jq -e '.status == "inputs_verified"' cube.json >/dev/null
+if jq -e '.case.export_cache' "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null; then
+    jq -e '.cache_seed.status == "incompatible"' cube.json >/dev/null
+fi
 if jq -e '.case.score_boundary' "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null; then
     "$root/venv/bin/python" -B "$GITHUB_WORKSPACE/ops/tpu/score_boundary.py" "$root/data"
 fi

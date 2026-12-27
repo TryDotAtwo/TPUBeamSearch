@@ -13,10 +13,13 @@ from urllib.request import Request, urlopen
 
 def send(bucket, run, name, data):
     """Use the attached create-only account. Never overwrite an earlier result."""
+    blob = isinstance(data, Path)
+    key = data.name if blob else name + ".json"
     query = urlencode({"uploadType": "media", "ifGenerationMatch": "0",
-                       "name": f"actions/{run}/{name}.json"})
+                       "name": f"actions/{run}/{key}"})
     endpoint = f"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?{query}"
-    payload = json.dumps(data, allow_nan=False, separators=(",", ":")).encode()
+    if not blob:
+        payload = json.dumps(data, allow_nan=False, separators=(",", ":")).encode()
     for delay in (0, 2, 5, 10, 20):
         time.sleep(delay)
         try:
@@ -25,10 +28,18 @@ def send(bucket, run, name, data):
                 headers={"Metadata-Flavor": "Google"})
             with urlopen(request, timeout=8) as r:
                 token = json.load(r)["access_token"]
-            request = Request(endpoint, data=payload, headers={
-                "Content-Type": "application/json", "Authorization": "Bearer " + token})
-            with urlopen(request, timeout=25) as r:
-                r.read()
+            if blob:
+                with data.open("rb") as stream:
+                    request = Request(endpoint, data=stream, headers={
+                        "Content-Type": "application/zip", "Authorization": "Bearer " + token,
+                        "Content-Length": str(data.stat().st_size)})
+                    with urlopen(request, timeout=240) as r:
+                        r.read()
+            else:
+                request = Request(endpoint, data=payload, headers={
+                    "Content-Type": "application/json", "Authorization": "Bearer " + token})
+                with urlopen(request, timeout=25) as r:
+                    r.read()
             return
         except HTTPError as e:
             if e.code == 412:
@@ -137,7 +148,40 @@ def run(sha, bucket, launch):
                     receipt["capacity"] = json.loads(capacity.read_text())
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     receipt["capacity"] = {"status": "unavailable", "reason": type(exc).__name__}
-            if spec.get("cache_replay"):
+            if spec.get("export_cache"):
+                # The notebook gets a clean writable cache and its own copy
+                # of the pinned inputs, as on a new Kaggle session.
+                archive = root / "tpubeamsearch-xla-cache.zip"
+                try:
+                    step("pack_cache", [python, "-B", "-m", "tpu_beam_search.beam_cache_seed",
+                         str(work / "xla"), str(archive)], 240, cwd=root)
+                    info = json.loads((root / "pack_cache.log").read_text().splitlines()[-1])
+                    target = receipt["search"]["cache_target"]
+                    if not target:
+                        raise ValueError("Unidentified wheel or topology")
+                    notebook_env = dict(env, JAX_COMPILATION_CACHE_DIR=str(root / "notebook-xla"),
+                                        XDG_CACHE_HOME=str(root / "notebook-home"),
+                                        UV_CACHE_DIR=str(root / "uv-cache"),
+                                        PATH=str(root / "tools/bin") + os.pathsep + os.environ["PATH"])
+                    before = time.monotonic()
+                    step("notebook", [python, "-B", str(repo / "ops/tpu/run_release_notebook.py"),
+                         str(archive), info["sha256"], target], 1200, env=notebook_env, cwd=root)
+                    warm = json.loads((root / "cube555-result.json").read_text())
+                    receipt["cache_replay"] = dict(process_seconds=time.monotonic() - before,
+                        entries=info["entries"], seed_bytes=info["seed_bytes"], result=warm)
+                    stats = warm["cache_stats"]
+                    if (warm.get("cache_seed", {}).get("status") == "installed"
+                            and warm["cache_target"] == target
+                            and stats["used_keys"] == stats["hit_keys"] > 0
+                            and not stats["missed_keys"]):
+                        send(bucket, launch, "cache", archive)
+                        receipt["cache_archive"] = dict(info, target=target)
+                except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+                    receipt.setdefault("cache_replay", {"reason": type(exc).__name__})
+                    log = root / (receipt["stage"] + ".log")
+                    if log.is_file():
+                        receipt["cache_diagnosis"] = log.read_text(errors="replace")[-4096:]
+            elif spec.get("cache_replay"):
                 # A new process sees a clean cache populated only with the
                 # compiler entries from this search. Keep model inputs in place.
                 import shutil
