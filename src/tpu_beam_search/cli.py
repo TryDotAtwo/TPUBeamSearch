@@ -161,7 +161,7 @@ def _graph(path):
     return tuple(moves), generators, goal, [("start", data["start"])]
 
 
-def _parser():
+def _parser(*, in_memory=False):
     parser = argparse.ArgumentParser(prog="tpubeam",
         description="Search one single-host TPU mesh with exact solution replay.")
     sub = parser.add_subparsers(dest="task", required=True)
@@ -194,7 +194,9 @@ def _parser():
     common.add_argument("--output", type=Path, help="also save the JSON result")
     common.add_argument("--plan", action="store_true", help="prepare on this target without searching")
     solve = sub.add_parser("solve", parents=[common], help="ordered directed edges or labelled permutations")
-    solve.add_argument("graph", type=Path, help="JSON start, goal and generators or adjacency, or JSON/NPZ CSR indptr/targets")
+    if not in_memory:
+        solve.add_argument("graph", type=Path,
+                           help="JSON start, goal and generators or adjacency, or JSON/NPZ CSR indptr/targets")
     solve.add_argument("--cpu", action="store_true", help="single CPU Pallas interpreter for small tasks")
     cube = sub.add_parser("cube555", parents=[common], help="released ResMLPQ and competition inputs")
     cube.add_argument("--row", action="append", type=int, default=[], help="initial_state_id, repeatable")
@@ -261,11 +263,18 @@ def _run(args, events):
         # table only on supported hardware with room under the live peak.
         options = dict(reuse_frontier=True)
     else:
-        names, moves, goal, tasks = _graph(args.graph)
+        if hasattr(args, "directed_input"):
+            moves, start, goal = args.directed_input
+            moves.encode(start)
+            moves.encode(goal)
+            names, tasks = range(len(moves)), [("start", int(start))]
+            goal = int(goal)
+        else:
+            names, moves, goal, tasks = _graph(args.graph)
         if isinstance(moves, AdjacencyGraph):
             scorer = weights = None
             options = dict(interpret=cpu)
-            result.update(scorer="vertex_priority", score_classes=len(moves.score_values))
+            result.update(scorer="vertex_priority", score_classes=moves.priority_limit + 1)
         else:
             scorer, weights = _hamming_q, _hamming_targets(moves, goal)
             options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
@@ -425,7 +434,7 @@ def _run(args, events):
                 and readers.available()):
             def prior(depth):
                 nonlocal used_prior
-                adopt = readers.select(index, depth)
+                adopt = readers.select(index, depth, start=start)
                 result.setdefault("gather_selections", []).append(dict(readers.decision, task=name))
                 used_prior |= adopt
                 attempt["reader"] = readers.decision["selected"]
@@ -518,9 +527,27 @@ def _run(args, events):
     return result
 
 
+def run_graph_cli(graph, start, goal, argv=None):
+    """Run the installed solve command on a directed graph defined by trusted Python.
+
+    Pass ordinary solve options in argv, or use the calling script's
+    command line. No callback, pickle or module is loaded from a data file.
+    """
+    if not isinstance(graph, AdjacencyGraph):
+        raise TypeError("expected an AdjacencyGraph or ImplicitGraph")
+    options = sys.argv[1:] if argv is None else argv
+    return _main(["solve", *options], directed_input=(graph, start, goal))
+
+
 def main():
-    parser = _parser()
-    args = parser.parse_args()
+    return _main()
+
+
+def _main(argv=None, *, directed_input=None):
+    parser = _parser(in_memory=directed_input is not None)
+    args = parser.parse_args(argv)
+    if directed_input is not None:
+        args.directed_input = directed_input
     if args.beam == "max" and not args.plan:
         parser.error("--beam max requires --plan. Use a numeric width for execution")
     if args.hbm_budget_bytes is not None and args.hbm_budget_bytes <= 0:

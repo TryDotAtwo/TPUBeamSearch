@@ -18,12 +18,21 @@ if jq -e '.case.prefix_tree' "$spec" >/dev/null; then
         '.case.beam == $k and .case.depth == $d+2 and .case.verify_frontier' "$spec" >/dev/null
     prefix=$(jq -er '.case.parallel_prefix // 0' "$spec")
     root_prefix=$(jq -er '.case.root_prefix // 0' "$spec")
-    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/layered_graph.py" "$b" "$d" graph.npz \
-        --parallel-prefix "$prefix" --root-prefix "$root_prefix"
-    "${cli[@]}" solve graph.npz --cpu --plan --beam "$k" --max-steps "$((d+2))" \
+    example=("$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/layered_graph.py" "$b" "$d"
+             --parallel-prefix "$prefix" --root-prefix "$root_prefix")
+    if jq -e '.case.implicit' "$spec" >/dev/null; then
+        first=$(jq -er '.case.first // 0' "$spec")
+        solve=("${example[@]}" --implicit --first "$first" --)
+    else
+        "${example[@]}" graph.npz
+        solve=("${cli[@]}" solve graph.npz)
+    fi
+    "${solve[@]}" --cpu --plan --beam "$k" --max-steps "$((d+2))" \
         --cache-dir "$root/data" --output plan.json
-    jq -e --argjson k "$k" '.geometry.beam_width == $k and
-        .graph.edge_count > $k and .graph.vertex_count > $k' plan.json
+    jq -e --argjson k "$k" --slurpfile spec "$spec" '.geometry.beam_width == $k and
+        .graph.vertex_count > $k and
+        (if $spec[0].case.implicit then (.graph.layout == "implicit" and .graph.edge_count == null)
+         else .graph.edge_count > $k end)' plan.json
     jq '{graph:.graph, physical:.geometry.parents_per_slot, logical:.geometry.logical_parents_per_slot,
          rings:.geometry.work.rings, live_edges:.geometry.work.live_edges_upper_bound,
          certified:.geometry.reserve_certified}' plan.json

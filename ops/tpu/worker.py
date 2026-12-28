@@ -107,7 +107,14 @@ def run(sha, bucket, launch):
                 receipt.update(ok="keys" in receipt["score_boundary"], stage="score_only")
                 return
 
-            if "prefix_tree" in spec:
+            command_prefix = [str(root / "venv/bin/tpubeam")]
+            if spec.get("implicit"):
+                b, depth = spec["prefix_tree"]
+                command_prefix = [python, "-B", str(repo / "examples/layered_graph.py")]
+                task = [str(b), str(depth), "--implicit", "--first", str(spec.get("first", 0)),
+                        "--parallel-prefix", str(spec.get("parallel_prefix", 0)),
+                        "--root-prefix", str(spec.get("root_prefix", 0)), "--"]
+            elif "prefix_tree" in spec:
                 b, depth = spec["prefix_tree"]
                 graph = root / "layered.npz"
                 step("graph", [python, "examples/layered_graph.py", str(b), str(depth), str(graph),
@@ -121,7 +128,7 @@ def run(sha, bucket, launch):
             else:
                 task = ["cube555", "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
                         "--seed", str(spec["seed"])]
-            args = [str(root / "venv/bin/tpubeam"), *task,
+            args = [*command_prefix, *task,
                     "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
                     "--cache-dir", str(work), "--timings", "--output", str(output)]
             if spec.get("measure_full_layer"):

@@ -671,8 +671,14 @@ class GatherEvidence:
             by_start[problem] = windows * transitions / calls
         return by_start
 
-    def select(self, task, depth):
-        """Decide using just the prefix already published on this request."""
+    def select(self, task, depth, *, start=None):
+        """Price a repeat from its own completed searches before pooling different inputs.
+
+        No result from the current search is visible here. A known input
+        may pay for an additional executable only when it has a pair in
+        every observed load regime. With no such observations, retain the
+        conservative projection across starts.
+        """
         if not self.key:
             return False
         budget = self.plan.device_memory_budget_bytes
@@ -685,6 +691,21 @@ class GatherEvidence:
                     SELECT regime, problem, AVG(net), AVG(gain), AVG(build), MIN(peak), MAX(peak)
                     FROM priced_windows WHERE scope = ? GROUP BY regime, problem
                 """, (self._scope(task, depth),)).fetchall()
+            work = self._exposures(self._scope(task, depth), depth)
+            requested = None if start is None else _key(np.asarray(start).tolist())
+            matched = [row for row in rows if row[1] == requested]
+            if matched:
+                self.decision["conditioned_on_start"] = True
+                if {r[0] for r in matched} != {r[0] for r in rows}:
+                    self.decision["method"] = "incomplete_regime_coverage"
+                    return False
+                rows = matched
+                work = {requested: work[requested]} if requested in work else {}
+            elif requested in work:
+                # Only terminal exposure is known for this input. It
+                # cannot inherit long searches from the calibrated subset.
+                self.decision["work_conditioned_on_start"] = True
+                work = {requested: work[requested]}
             gains = defaultdict(list)
             costs = defaultdict(dict)
             for regime, problem, gain, per_window, build, low, high in rows:
@@ -697,7 +718,6 @@ class GatherEvidence:
                 return False
             estimates = {k: paired_posterior(v) for k, v in gains.items()}
             adopt = all(v.expected_gain_seconds > 0 for v in estimates.values())
-            work = self._exposures(self._scope(task, depth), depth)
             if work:
                 # The calibrated inputs can overrepresent long searches.
                 # Preserve known pairing. With different empirical supports

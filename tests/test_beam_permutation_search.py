@@ -728,9 +728,22 @@ def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(t
     more = fresh()
     assert not more.select(0, 1)
     assert more.decision["net_gain_range_seconds"]["cold"] == [-1., -1.]
+    exposure_only = fresh()
+    assert not exposure_only.select(0, 1, start=[2])
+    assert exposure_only.decision["net_gain_range_seconds"]["cold"] == [-3., -3.]
     stopped = dict(search, status="stop", verification=dict(layers=[dict(count=513)]))
     assert fresh().observe(0, [2], stopped, observed, devices)
     assert not fresh().select(0, 1)  # the early stop paid for a load but gained no full depth
+    assert fresh().select(0, 1, start=[1])
+    assert not fresh().select(0, 1, start=[2])
+    assert not fresh().select(0, 1, start=[3])  # unseen start uses both examples
+    hits = dict(observed, events=dict(cache_hits=1, compile_requests_use_cache=1))
+    assert fresh().observe(0, [2], stopped, hits, devices)
+    unpaired = fresh()
+    assert not unpaired.select(0, 1, start=[1])
+    assert unpaired.decision["method"] == "incomplete_regime_coverage"
+    assert fresh().observe(0, [1], search, hits, devices)
+    assert fresh().select(0, 1, start=[1])
 
     # A line-compatible TPU uses aligned reads during the ramp. Only the
     # cost of switching away from that reader belongs in its next decision.

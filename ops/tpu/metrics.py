@@ -512,7 +512,8 @@ def portable_result(receipt, destination):
         b, d = requested["prefix_tree"]
         row, = raw["searches"]
         verify = row["verification"]
-        first = (k - 1) // (b - 1) + k
+        origin = requested.get('first', 0) if requested.get('implicit') else 0
+        first = origin + (k - 1) // (b - 1) + k
         prefix = requested.get("parallel_prefix", 0)
         expected = [b - 1] * (d - 1) + [b - 2, prefix + 1 + (k - 2) % (b - 2), prefix]
         root_prefix = requested.get("root_prefix", 0)
@@ -541,13 +542,18 @@ def portable_result(receipt, destination):
         slots = epochs * geometry["candidate_capacity"] * ranks
         if not epochs or edges > slots:
             raise ValueError("Consumed S3 rings could not hold every live edge")
-        if raw["graph"]["edge_count"] != b * ((k - 1) // (b - 1)) + edges + 1 + prefix + root_prefix:
+        if requested.get("implicit"):
+            if (raw["graph"]["edge_count"] is not None or raw["graph"]["layout"] != "implicit"
+                    or raw["graph"]["vertex_count"] != first + 2 * k + 1
+                    or row["vertices"][0][0] != origin or row["vertices"][0][-1] != first + 2 * k):
+                raise ValueError("Missing implicit expansion or incorrect vertex domain")
+        elif raw["graph"]["edge_count"] != b * ((k - 1) // (b - 1)) + edges + 1 + prefix + root_prefix:
             raise ValueError("Edge stream size differs from the original adjacency construction")
         out = select(raw, "requested_beam max_steps versions scorer score_classes geometry devices "
                           "tensorcores graph peer_wave setup_seconds")
         out.update(status="passed", variant="search", run=NAME, source=SHA,
                    accelerator=TYPE, zone=ZONE, chips=CHIPS, prefix_tree=[b, d], parallel_prefix=prefix,
-                   root_prefix=root_prefix,
+                   root_prefix=root_prefix, first=origin,
                    provisioning=launch_request.get("provisioning", "flex-start"),
                    elapsed_seconds=receipt["elapsed_seconds"],
                    full_layer=dict(ready=not (layer["events"].get("backend_events") or layer["traced"]),
