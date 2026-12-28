@@ -1,23 +1,12 @@
 {
-  "mode": "search",
+  "mode": "stop",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
     "v5e4"
   ],
-  "previous_commit": "b148e3f51990aa5e91449adc24afaf44957a3db1",
-  "case": {
-    "implicit": true,
-    "prefix_tree": [
-      32,
-      4
-    ],
-    "first": 4291787740,
-    "parallel_prefix": 224,
-    "root_prefix": 224,
-    "beam": 1048576,
-    "depth": 6,
-    "verify_frontier": true
-  },
-  "provisioning": "flex-start"
+  "previous_commit": "d4d83904670b02f67818e2fe245ccad27b781feb",
+  "stop_runs": {
+    "v5e4": 52408839784
+  }
 }
