@@ -1,9 +1,21 @@
 {
-  "mode": "inspect",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
     "v6e1eu"
   ],
-  "run_id": 52145935435
+  "previous_commit": "2a9862e380e70d84d6e3c50b43d3a266e07b13d7",
+  "case": {
+    "prefix_tree": [
+      4,
+      10
+    ],
+    "root_prefix": 252,
+    "beam": 1048576,
+    "depth": 12,
+    "verify_frontier": true,
+    "check_compact_csr": true
+  },
+  "provisioning": "spot"
 }
