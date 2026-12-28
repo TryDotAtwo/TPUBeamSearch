@@ -72,6 +72,10 @@ permissions:
   contents: read
 jobs:
   paged:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [graphs, search]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -85,7 +89,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -e '.[test]' 'jax[cpu]==0.10.2'
-      - run: >-
+      - if: matrix.suite == 'graphs'
+        run: >-
           python -m pytest -q -x
           tests/test_beam_permutation_search.py::test_verified_delivery_rebuilds_only_compatible_layouts
           tests/test_beam_remote_exchange.py::test_eight_rank_stream3_accepts_donor_s3_capacity_per_peer
@@ -96,9 +101,10 @@ jobs:
           tests/test_beam_stream2.py::test_wide_permutation_search_and_hamming_replay
           tests/test_beam_final_materialize.py::test_materialize_gather_bitwidth_and_all_byte_values
           tests/test_beam_adjacency.py
-          tests/test_beam_permutation_search.py::test_structural_parent_breakpoints_preserve_exhaustive_choice
-      - run: >-
+      - if: matrix.suite == 'search'
+        run: >-
           python -m pytest -q -rs
+          tests/test_beam_permutation_search.py::test_structural_parent_breakpoints_preserve_exhaustive_choice
           tests/test_beam_s4_s5_service.py::test_s4_ordinal_domain_preserves_full_winners_and_detects_hidden_collision
           tests/test_beam_s4_s5_service.py::test_pressure_sort_keeps_the_best_origin_across_the_clean_boundary
           tests/test_beam_s4_s5_service.py::test_eight_rank_service_traces_expected_abi

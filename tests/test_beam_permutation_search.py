@@ -128,11 +128,22 @@ def test_structural_parent_breakpoints_preserve_exhaustive_choice(monkeypatch):
     single = plan_permutation_search_geometry(**args, parents_per_slot=563, shard_count=1,
                                               rings_per_consume=1)
     # Include both physical hash shapes throughout the pruning proof.
-    # This geometry deliberately budgets the smaller table.
+    # Bind the smaller executable at the actual limiting phase. Dense
+    # S2 groups two moves in a 128-column tile, packing four indices in
+    # each u32. That operand is dead before the selection pass.
     dense_bytes = 4 * 48 * (int(goal.max()) + 1) * 4
     args["_hash_tables"] = ((False, dense_bytes), (True, structure.delta_bytes))
-    args["hbm_budget_bytes"] = single.estimated_device_peak_bytes_per_rank + min(
-        dense_bytes, structure.delta_bytes)
+    sources = 4 * (48 // 4) * 128
+    dense_peak = dense_bytes + max(
+        size + (sources if phase == "candidate_windows" else 0)
+        for phase, size in single.device_memory_phases)
+    delta_peak = structure.delta_bytes + single.estimated_device_peak_bytes_per_rank
+    args["hbm_budget_bytes"] = min(dense_peak, delta_peak)
+    pinned = dict(args, parents_per_slot=563, shard_count=1, rings_per_consume=1)
+    assert plan_permutation_search_geometry(**pinned).estimated_device_peak_bytes_per_rank == min(
+        dense_peak, delta_peak)
+    with pytest.raises(ValueError, match="cannot fit"):
+        plan_permutation_search_geometry(**dict(pinned, hbm_budget_bytes=args["hbm_budget_bytes"] - 1))
     evaluated = []
     work = geometry._layout_work
 
