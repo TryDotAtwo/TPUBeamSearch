@@ -708,8 +708,8 @@ def _apply_received_segments(a,b,prepared,*,interpret=False):
 
 
 def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
-                           admitted, interpret=False):
-    """Apply both checked plans with at most one read and write per bank tile."""
+                           admitted, interpret=False, cache_plan=None):
+    """Apply both checked plans using one statically chosen scatter layout."""
     import jax
     from jax import lax
     import jax.numpy as jnp
@@ -718,10 +718,10 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
 
     shards = a.shape[0]
     source_count = received.grouped.shape[0] + 1
-    # Keep the scalar-prefetched table bounded to 8 KiB for search meshes.
-    # Larger tables still use the validated source spans, in source order.
-    from .beam_stream3_capacity import uses_extent_table
-    if not uses_extent_table(shards, source_count):
+    from .beam_stream3_capacity import plan_collector_cache
+    if cache_plan is None:
+        cache_plan = plan_collector_cache(shards, source_count)
+    if not cache_plan.coalesced:
         def apply_by_source():
             next_a, next_b = pallas_apply_collector_partition(
                 a, b, local, local_plan, local_offsets, interpret=interpret)
@@ -742,9 +742,9 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
     # path through the scatter and predicate the DMA on the agreed extents.
     ends = jnp.where(admitted, extents[..., 2], extents[..., 1])
     extents = extents.at[..., 2].set(ends)
-    static_sources = source_count == 4
-    all_sources_cached = source_count <= 8
-    cache_slots = source_count if all_sources_cached else 1
+    cache_slots = cache_plan.cache_slots
+    all_sources_cached = cache_slots == source_count
+    delayed_writes = cache_plan.bank_tiles == 2
     source_pitch = max(local.shape[1], received.grouped.shape[2])
 
     def scatter(plan, ar, br, local_ref, peers, ao, bo, source_tiles, tags, bank_tiles, sem,
@@ -757,7 +757,7 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
             dma.wait()
 
         def bank_scratch(tile):
-            return bank_tiles.at[tile & 1] if all_sources_cached else bank_tiles
+            return bank_tiles.at[tile & 1] if delayed_writes else bank_tiles
 
         def append_sibling(shard, sibling):
             def bounds(source, current):
@@ -776,13 +776,13 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
             def write_tile(tile, *, wait):
                 address = (pl.ds(shard, 1), slice(None), pl.ds(tile * 128, 128))
                 scratch = bank_scratch(tile)
-                write_sem = write_sems[0].at[tile & 1] if all_sources_cached else sem
+                write_sem = write_sems[0].at[tile & 1] if delayed_writes else sem
 
                 def transfer(target):
                     dma = pltpu.make_async_copy(scratch, target.at[address], write_sem)
                     if not wait:
                         dma.start()
-                    if wait or not all_sources_cached:
+                    if wait or not delayed_writes:
                         dma.wait()
 
                 @pl.when(sibling == 0)
@@ -794,7 +794,7 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
                     transfer(bo)
 
             def update_tile(tile, _):
-                if all_sources_cached:
+                if delayed_writes:
                     # Reconstruct the last DMA using this slot before any
                     # read or initialization can overwrite the buffer.
                     @pl.when(tile - first_tile >= 2)
@@ -836,17 +836,13 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
                             return aligned if all_sources_cached else source * source_pitch + aligned
 
                         def fill_source(aligned):
-                            if static_sources:
-                                ref = local_ref if source == 0 else peers.at[source - 1]
-                                copy(ref.at[:, pl.ds(aligned, 128)], source_tile)
-                            else:
-                                @pl.when(source == 0)
-                                def read_local():
-                                    copy(local_ref.at[:, pl.ds(aligned, 128)], source_tile)
+                            @pl.when(source == 0)
+                            def read_local():
+                                copy(local_ref.at[:, pl.ds(aligned, 128)], source_tile)
 
-                                @pl.when(source != 0)
-                                def read_peer():
-                                    copy(peers.at[source - 1, :, pl.ds(aligned, 128)], source_tile)
+                            @pl.when(source != 0)
+                            def read_peer():
+                                copy(peers.at[source - 1, :, pl.ds(aligned, 128)], source_tile)
 
                             tags[cache_slot] = tag(aligned)
 
@@ -872,18 +868,12 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
                         live = (base + lanes >= first) & (base + lanes < end)
                         bank_tile[...] = jnp.where(live[None, None], values[None], bank_tile[...])
 
-                if static_sources:
-                    # Fixed slots keep the local/remote reference and cache index
-                    # static while applying the extents in the original order.
-                    for source in range(source_count):
-                        merge_source(source, None)
-                else:
-                    lax.fori_loop(0, source_count, merge_source, None)
+                lax.fori_loop(0, source_count, merge_source, None)
 
                 write_tile(tile, wait=False)
 
             lax.fori_loop(first_tile, stop_tile, update_tile, None)
-            if all_sources_cached:
+            if delayed_writes:
                 # No copies escape this sibling's loop, including a
                 # single-tile interval. An untouched sibling waits on none.
                 lax.fori_loop(jnp.maximum(first_tile, stop_tile - 2), stop_tile,
@@ -904,8 +894,8 @@ def _apply_collector_round(a, b, local, local_plan, local_offsets, received, *,
             append_shard(pl.program_id(0), None)
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    bank_shape = (2, 1, 8, 128) if all_sources_cached else (1, 8, 128)
-    write_sems = (pltpu.SemaphoreType.DMA((2,)),) if all_sources_cached else ()
+    bank_shape = (2, 1, 8, 128) if delayed_writes else (1, 8, 128)
+    write_sems = (pltpu.SemaphoreType.DMA((2,)),) if delayed_writes else ()
     grid = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=1, grid=() if all_sources_cached else (shards,),
         in_specs=(hbm, hbm, hbm, hbm),

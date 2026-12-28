@@ -30,6 +30,7 @@ from .beam_search_geometry import (
     _full_layer_limit,
     plan_permutation_search_geometry,
 )
+from .beam_stream2 import PARENT_TILE_BYTES
 from .beam_s4_histogram import score_histogram_width
 from .beam_s4_ready import clean_ready_threshold
 from .stream1_reference import apply_all_moves
@@ -77,6 +78,8 @@ def _geometry_target(mesh, generators, goal, score_ring, weights, options):
         return None
     switches = sorted((k, v) for k, v in os.environ.items() if k.startswith("TPUBS_EXPERIMENTAL_"))
     graph = generators.identity() if isinstance(generators, AdjacencyGraph) else generators.tobytes()
+    if graph is None:
+        return None  # No stable, caller-independent identity for executable transitions.
     return (tuple(mesh.devices.flat), model, graph, goal.tobytes(),
             options, tuple(switches))
 
@@ -282,12 +285,19 @@ class PermutationSearchSession:
             raise ValueError('last history layer does not match the final frontier')
         # Match a delivery chunk to bound host replay and device readback.
         # Follow the host's original operation table, independently of
-        # the chosen device encoding. Finite vertex IDs also admit exact
-        # set validation for one bit per vertex.
-        seen = None
-        if isinstance(self._generators, AdjacencyGraph):
+        # the chosen device encoding. When IDs are sparse, sort one
+        # uint32 per accepted row instead of allocating a bit per vertex.
+        live = int(sum(published.counts))
+        seen = accepted = None
+        directed = isinstance(self._generators, AdjacencyGraph)
+        if directed:
             vertices = self._generators.structure.vertex_count
-            seen = np.zeros((vertices + 7) // 8, np.uint8)
+            bitmap_bytes = (vertices + 7) // 8
+            if live * np.dtype(np.uint32).itemsize < bitmap_bytes:
+                accepted = np.empty(live, np.uint32)
+                offset = 0
+            else:
+                seen = np.zeros(bitmap_bytes, np.uint8)
             smallest, greatest = vertices, -1
         width = self.geometry.final_chunk_width
         for rank, count in enumerate(published.counts):
@@ -305,18 +315,28 @@ class PermutationSearchSession:
                     offset, column = np.argwhere(expected != actual)[0]
                     raise ValueError(f'frontier mismatch at depth {published.depth}, rank {rank}, '
                                      f'row {first + offset}, byte {column}')
-                if seen is not None:
-                    ids = np.ascontiguousarray(expected).view("<u4").reshape(-1) - 1
-                    index = ids >> 3
-                    bit = (np.uint32(1) << (ids & 7)).astype(np.uint8)
-                    if len(np.unique(ids)) != len(ids) or (seen[index] & bit).any():
-                        raise ValueError('duplicate vertex in the published frontier')
-                    np.bitwise_or.at(seen, index, bit)
+                if directed:
+                    ids = np.ascontiguousarray(expected).view("<u4").reshape(-1) - np.uint32(1)
+                    if accepted is not None:
+                        accepted[offset:offset + len(ids)] = ids
+                        offset += len(ids)
+                    else:
+                        index = ids >> 3
+                        bit = (np.uint32(1) << (ids & 7)).astype(np.uint8)
+                        if len(np.unique(ids)) != len(ids) or (seen[index] & bit).any():
+                            raise ValueError('duplicate vertex in the published frontier')
+                        np.bitwise_or.at(seen, index, bit)
                     smallest = min(smallest, int(ids.min()))
                     greatest = max(greatest, int(ids.max()))
-        report = dict(final_rows=int(sum(published.counts)), logical_bytes_per_row=int(root.size),
+        if accepted is not None:
+            accepted.sort()
+            for first in range(1, live, width):
+                stop = min(live, first + width)
+                if np.any(accepted[first:stop] == accepted[first - 1:stop - 1]):
+                    raise ValueError('duplicate vertex in the published frontier')
+        report = dict(final_rows=live, logical_bytes_per_row=int(root.size),
                       checked_links=sum(item["count"] for item in checks), layers=checks)
-        if seen is not None:
+        if directed:
             report.update(distinct_vertices=report["final_rows"],
                           vertex_range=[smallest, greatest] if greatest >= 0 else None)
         return report
@@ -430,7 +450,7 @@ class PermutationCapacityEstimate:
 
 
 def prepare_graph_search(graph, goal, *args, **options):
-    """Prepare a directed AdjacencyGraph or a table of permutation actions.
+    """Prepare an AdjacencyGraph, an ImplicitGraph or permutation actions.
 
     For directed graphs, call session.search(vertex_id). The returned
     moves index outgoing rows in original order. Use graph.vertex_path
@@ -536,12 +556,14 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         goal = generators.encode(goal)
         state_len = goal.size
         score_ring, weights = successor_codes, generators.transition_table()
-        score_scale, score_max_q = 1, len(generators.score_values) - 1
+        score_scale, score_max_q = 1, generators.priority_limit
     else:
         goal = _byte_state(goal, 'goal')
         state_len = goal.size
-        if not 1 <= state_len <= 256:
-            raise ValueError('goal must have a logical width in [1, 256]')
+        # Four bytes of a response row carry the destination index.
+        logical_limit = PARENT_TILE_BYTES - np.dtype(np.uint32).itemsize
+        if not 1 <= state_len <= logical_limit:
+            raise ValueError(f'goal must have a logical width in [1, {logical_limit}] for tiled delivery')
         generators = np.asarray(generators)
         if (generators.ndim != 2 or generators.shape[1] != state_len
                 or not 1 <= generators.shape[0] <= 256
@@ -741,7 +763,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             rank_count=mesh.size, beam_width=beam_width, move_count=move_count,
             state_width=state_width, parents_per_slot=parents_per_slot, shard_count=shard_count,
             rings_per_consume=rings_per_consume, final_chunk_width=final_chunk_width,
-            hbm_budget_bytes=hbm_budget_bytes,
+            hbm_budget_bytes=hbm_budget_bytes, tensorcore_info=hardware,
             structure=structure, reuse_frontier=reuse_frontier,
             window_scorer=score_mode == 'parent_q', immediate=not radius, score_bins=bins,
             score_layout=score_layout, s3_peer_batch_size=s3_peer_batch_size,
@@ -769,7 +791,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                                                 _hash_tables=tuple(tables))
         if explicit:
             plan = certify(plan)
-            if not plan.reserve_certified:
+            if not plan.reserve_certified and routed_bounds:
                 # The balanced K/R/S estimate can leave both A and B
                 # occupied after request 2. Reconsider P, S and B jointly
                 # at the same K before relying on dynamic admission.
@@ -882,7 +904,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         plan = measured
     elif _delivery_evidence is not None:
         def scored_input(geometry, settings):
-            # Hamming sums at most 256 exact byte mismatches after slicing
+            # Hamming sums exact integer byte mismatches after slicing
             # the logical row. For other scorers keep both pre-slice widths:
             # the paged word reader can bypass the decoded storage tail.
             if score_mode == 'parent_q' and score_ring is hamming_q:

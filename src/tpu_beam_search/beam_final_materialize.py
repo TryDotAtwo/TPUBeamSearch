@@ -10,6 +10,15 @@ from .beam_final_validation import pallas_validate_final_requests
 from .beam_final_error_summary import pallas_final_error_summary
 from .beam_history import COMPACT_HISTORY_VALID, unpack_final_history_word
 from .beam_state_width_bridge import pallas_expand_state_rows
+from .tpu_layout import TPU_COL_ALIGNMENT
+
+
+def supports_tiled_final_parent(width):
+    """Include every aligned row fitting S2's single vector of packed byte labels."""
+    # Each final gather reads one 128-byte tile. The tile count need not
+    # be a power of two. Keep the wider standalone materializer unchanged.
+    vector_bytes = TPU_COL_ALIGNMENT * jnp.dtype(jnp.uint32).itemsize
+    return 0 < width <= vector_bytes and width % TPU_COL_ALIGNMENT == 0
 
 
 def invalid_local_birth_history(history, target_count, rank, *, world_size,
@@ -81,7 +90,7 @@ def pallas_materialize_final(parents,generators,requests,count,target_count,*,st
             parents = pallas_expand_state_rows(
                 parents, state_len=state_len, kernel_width=width, interpret=interpret)
         requests = requests.at[0].set(lanes)
-    if width in (128, 256, 512):
+    if supports_tiled_final_parent(width):
         return _materialize_final_tiled(
             parents, generators, requests, count, errors,
             state_len=state_len, interpret=interpret), errors
@@ -216,7 +225,7 @@ def pallas_materialize_history_local_final(
     capacity, width = frontier.shape
     parent_width = parents.shape[1]
     if (frontier.dtype != jnp.uint8 or not 0 < capacity < 1 << 31 or capacity % 128
-            or parents.dtype != jnp.uint8 or parent_width not in (128, 256, 512)
+            or parents.dtype != jnp.uint8 or not supports_tiled_final_parent(parent_width)
             or parent_width < width or width % 16 or not 0 < state_len <= width
             or generators.shape[1] != parent_width or generators.dtype != jnp.int32
             or history.shape != (capacity // 128, 1, 128) or history.dtype != jnp.uint32
@@ -393,7 +402,7 @@ def pallas_materialize_local_final(parents, generators, requests, count, frontie
             compact[lane][...] = full[lane][:, :, :width]
             writes[lane].start()
 
-        if parent_width in (128, 256, 512):
+        if supports_tiled_final_parent(parent_width):
             @pl.when(live[0])
             def materialize_batch():
                 def wait_row(lane):

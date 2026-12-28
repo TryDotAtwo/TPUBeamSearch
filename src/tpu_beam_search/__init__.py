@@ -41,6 +41,7 @@ from .beam_depth_driver import (
     run_sharded_search,
 )
 from .beam_adjacency import AdjacencyGraph
+from .beam_implicit_graph import ImplicitGraph
 from .beam_permutation_search import (
     prepare_graph_search,
     PermutationCapacityEstimate, PermutationSearchSession,
@@ -92,6 +93,7 @@ __all__ = (
     "plan_permutation_search_geometry",
     "prepare_sharded_search_session",
     "AdjacencyGraph",
+    "ImplicitGraph",
     "prepare_graph_search",
     "prepare_permutation_search",
     "prepare_artgor_exact_inference",

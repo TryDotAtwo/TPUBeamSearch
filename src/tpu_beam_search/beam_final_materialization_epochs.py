@@ -13,6 +13,7 @@ from .beam_final_materialization_round import (
 from .beam_final_materialize import (
     invalid_local_birth_history,
     pallas_materialize_history_local_final,
+    supports_tiled_final_parent,
 )
 from .beam_final_streaming_agreement import make_final_streaming_agreement
 
@@ -58,7 +59,7 @@ def make_final_materialization_epochs(mesh, *, state_len, move_count,
                                                    history_from_requests=history_from_requests)
                     and state.history.shape[1] == 1
                     and state.history.shape[0] * 128 == state.frontier.shape[0]
-                    and parents.shape[1] in (128, 256, 512)
+                    and supports_tiled_final_parent(parents.shape[1])
                     and 0 < state_len <= state.frontier.shape[1] <= parents.shape[1]
                     and state.frontier.shape[1] % 16 == 0)
         rounds, schedule_error = schedule(request_intervals, history_intervals,

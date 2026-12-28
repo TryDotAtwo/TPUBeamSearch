@@ -174,12 +174,52 @@ def test_eight_rank_stream3_accepts_donor_s3_capacity_per_peer():
     from test_beam_hash import oracle
     from tpu_beam_search.beam_remote_exchange import _collect_stream3_groups, make_stream3_collect_call
     from tpu_beam_search.beam_s4_ready import plan_s4_ready_claims
-    from tpu_beam_search.beam_stream3_capacity import uses_extent_table, uses_shard_directory
+    from tpu_beam_search.beam_stream3_capacity import (
+        plan_collector_cache, uses_extent_table, uses_shard_directory,
+    )
 
     assert callable(make_stream3_collect_call(SimpleNamespace(size=8),capacity=16384,
         receive_capacity=30720))
     with pytest.raises(ValueError,match='candidate capacity'):
         make_stream3_collect_call(SimpleNamespace(size=8),capacity=32768)
+
+    # Same scalar extent budget on both meshes, different TensorCore limits.
+    # At 16 sources a separate slot for each can still fit. At 8 even
+    # the tags alone can push a full scalar-prefetch tile over capacity.
+    tile = 8 * 128 * 4
+    extents = 16 * 32 * 4 * 4
+    roomy = dict(per_tensorcore=dict(vmem_capacity_bytes=18 * tile,
+                                     smem_capacity_bytes=extents + 16 * 4))
+    tight = dict(per_tensorcore=dict(vmem_capacity_bytes=2 * tile,
+                                     smem_capacity_bytes=extents + 4))
+    full = plan_collector_cache(32, 16, roomy)
+    assert full.coalesced and (full.cache_slots, full.bank_tiles) == (16, 2)
+    assert full.fits(roomy) and not full.fits(tight)
+    small = plan_collector_cache(64, 8, tight)
+    assert small.coalesced and (small.cache_slots, small.bank_tiles) == (1, 1)
+    assert small.fits(tight) and small == plan_collector_cache(64, 8)
+    assert plan_collector_cache(32, 16, tight) == small
+    assert plan_collector_cache(1, 16, roomy).cache_slots == 1
+    spill = plan_collector_cache(64, 8, dict(per_tensorcore=dict(smem_capacity_bytes=extents + 3)))
+    assert not spill.coalesced and spill.fits(roomy) and not spill.fits(tight)
+    assert not plan_collector_cache(65, 8, roomy).coalesced
+
+    from tpu_beam_search.beam_search_geometry import (
+        GeometryCapacityError, plan_permutation_search_geometry,
+    )
+    opts = dict(rank_count=8, move_count=4, state_width=16, shard_count=64,
+                parents_per_slot=1, hbm_budget_bytes=1 << 30)
+    legal = plan_permutation_search_geometry(**opts, beam_width=128, tensorcore_info=tight)
+    assert legal.collector_cache == small and legal.work.extent_words > 0
+    assert legal.work.scatter_plan_words == 0
+    scalar_short = dict(per_tensorcore=dict(smem_capacity_bytes=extents + 3))
+    split = plan_permutation_search_geometry(**opts, beam_width=128, tensorcore_info=scalar_short)
+    assert split.collector_cache == spill and split.work.extent_words == 0
+    assert split.work.scatter_plan_words > 0
+    for request in (128, 'max'):
+        with pytest.raises(GeometryCapacityError, match="S3 scatter"):
+            plan_permutation_search_geometry(**dict(opts, shard_count=65),
+                                             beam_width=request, tensorcore_info=tight)
 
     # One shard above the coalesced scatter limit. The local wire includes
     # remote padding. Two nonadjacent peers append in ascending source order.
@@ -305,6 +345,7 @@ def test_stream3_coalesced_scatter_crosses_source_and_destination_tiles(case):
     from jax.experimental.pallas import tpu as pltpu
     from test_beam_hash import oracle
     from tpu_beam_search.beam_remote_exchange import _collect_stream3_groups
+    from tpu_beam_search.beam_stream3_capacity import plan_collector_cache
 
     rng = np.random.default_rng(872)
     bank_a, bank_b = rng.integers(0, 2**32, (2, 2, 8, 512), dtype=np.uint32)
@@ -348,12 +389,22 @@ def test_stream3_coalesced_scatter_crosses_source_and_destination_tiles(case):
 
     def collect(source_words, source_counts, *, shard_directory=False):
         local = packed_local if shard_directory else source_words[0]
+        # Keep both delayed DMA modes exercised. The shard-directory
+        # equivalence case retains all source tiles with one write buffer.
+        info = None
+        if shard_directory:
+            slots = words.shape[0]
+            info = dict(per_tensorcore=dict(
+                vmem_capacity_bytes=(slots + (2 if extended else 1)) * 8 * 128 * 4,
+                smem_capacity_bytes=4 * slots * (control.shape[0] * 4 + 1)))
+        cache = plan_collector_cache(control.shape[0], words.shape[0], info)
+        assert cache.bank_tiles == (2 if extended else 1)
         return _collect_stream3_groups(
             *map(jnp.asarray, (bank_a, bank_b, control, local, source_counts[:1],
                               source_words[1:], source_counts[1:])),
             lambda status: status.at[0, 0].set(1) if case == 'common-refusal' else status,
             receive_capacity=receive_limit,
-            interpret=interpret, shard_directory=shard_directory)
+            interpret=interpret, shard_directory=shard_directory, cache_plan=cache)
 
     if case not in ('legacy', 'common-refusal'):
         counts[:, 1:3] = [[125, local_count - 125], [1, peer_one - 1], [0, 0], [1, peer_three - 1]]

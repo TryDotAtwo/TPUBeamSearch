@@ -274,7 +274,6 @@ def _run(args, events):
                           scorer_work=work)
     program = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                result.get("checkpoint"), timed=None, storage=None)
-    capacity = FullInputEvidence(root, program)
     target = None
     if args.trace_depth is None and args.history_dir is None:
         seeded = result.get("cache_seed", {}).get("status") in ("present", "installed")
@@ -282,7 +281,8 @@ def _run(args, events):
                                  measure_full_layer=args.measure_full_layer,
                                  release_seed=args.cache_seed[1] if seeded else None)
     evidence = DeliveryEvidence(
-        root, None if args.tune_paged_gather else target,
+        root, None if args.tune_paged_gather else target, tasks=tasks,
+        verify_frontier=args.verify_frontier,
         storage_eligible=lambda plan, graph: plan_history(
             plan, actions=len(names), depth=args.max_steps, cache_dir=root,
             history_directory=args.history_dir, structure=graph).mode == "ram")
@@ -300,6 +300,7 @@ def _run(args, events):
         hbm_budget_bytes=args.hbm_budget_bytes, s3_peer_batch_size=args.s3_peers, **options)
     program_seconds = perf_counter() - started_program
     program_events = events.counters - before_program
+    verification_events = Counter()
     result["delivery_selection"] = evidence.decision
     plan, structure = session.geometry, session.structure
     ring_capacity = plan.parents_per_slot * plan.rank_count
@@ -350,8 +351,14 @@ def _run(args, events):
                             cache_dir=root, history_directory=args.history_dir, structure=structure)
 
     result["history_budget"] = asdict(history_budget())
+    # An estimate has no prepared executable. Show historical widths,
+    # without borrowing an attempt from a particular reader or mover.
+    capacity = FullInputEvidence(root, program, packed_frontier_moves=(
+        None if evidence.implementation is None else evidence.implementation[2]))
     if args.plan:
-        result["observed_capacity"] = capacity.report(plan)
+        result["observed_capacity"] = capacity.report(
+            plan, history_mode=result["history_budget"]["mode"],
+            reader=None if estimate else session.frontier_reader)
         if not isinstance(moves, AdjacencyGraph):
             for _, start in tasks:
                 _validated_start(start, goal, structure)
@@ -406,7 +413,8 @@ def _run(args, events):
             # The request includes calibration. The next ready-layer interval
             # excludes calibration and all compilation events it generated.
             result["gather_choice"] = dict(data, task=name, task_index=index, events=dict(events.counters - last))
-            attempt["reader"] = data["selected"]
+            if data["selected"] != "configured":
+                attempt["reader"] = data["selected"]
             last = events.counters.copy()
             if target == len(layers) + 1:
                 start_trace()
@@ -432,6 +440,8 @@ def _run(args, events):
         else:
             directory = nullcontext(args.history_dir)
         baseline = result.get("gather_choice", {}).get("selected", session.frontier_reader)
+        if baseline == "configured":
+            baseline = session.frontier_reader
         def record_delivery_oom():
             if not used_prior:
                 evidence.device_oom(plan, tasks)
@@ -468,24 +478,26 @@ def _run(args, events):
                 replayed=len(paths), events=dict(events.counters - before)))
             if isinstance(moves, AdjacencyGraph):
                 result["searches"][-1]["vertices"] = [moves.vertex_path(start, path) for path in paths]
-            if args.measure_full_layer:
-                result["searches"][-1]["forecast"] = project_remaining(
-                    result["searches"][-1], beam=args.beam, horizon=args.max_steps,
-                    elapsed=perf_counter() - started, budget=args.forecast_budget_seconds)
             result["devices"] = _devices(mesh)
             program_seconds += elapsed
             program_events.update(events.counters - before)
             if args.verify_frontier and outcome.status not in ("error", "solved_overflow"):
                 attempt["stage"] = "verify_frontier"
+                before_check = events.counters.copy()
                 check_started = perf_counter()
                 verified = session.verify_frontier(start, outcome.published)
                 verified["seconds"] = perf_counter() - check_started
+                verification_events.update(events.counters - before_check)
                 result["searches"][-1]["verification"] = verified
+            if args.measure_full_layer:
+                result["searches"][-1]["forecast"] = project_remaining(
+                    result["searches"][-1], beam=args.beam, horizon=args.max_steps,
+                    elapsed=perf_counter() - started, budget=args.forecast_budget_seconds)
             # Never hold the previous arena during another independent start.
             attempt.update(stage="terminal", status=outcome.status, full_transition=transitions > 0,
                            verified="verification" in result["searches"][-1])
             del outcome, solutions
-            result["searches"][-1]["history_mode"] = budget.mode
+            result["searches"][-1].update(history_mode=budget.mode, reader=attempt["reader"])
         if result["searches"][-1]["status"] in ("error", "solved_overflow"):
             result.update(status="failed", seconds=perf_counter() - started)
             return result
@@ -499,7 +511,9 @@ def _run(args, events):
         readers.remember_work(index, start, search)
     result["capacity_observation_saved"] = capacity.observe(plan, result["searches"], result["devices"])
     result["delivery_observation_saved"] = not used_prior and evidence.observe(
-        plan, tasks, result["searches"], program_seconds, result["devices"], program_events)
+        plan, tasks, result["searches"], program_seconds, result["devices"], program_events,
+        verification_events=verification_events,
+        verification_devices=_devices(mesh) if args.verify_frontier else None)
     result.update(status="complete", seconds=perf_counter() - started)
     return result
 

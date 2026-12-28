@@ -122,6 +122,36 @@ def test_immediate_hash_preserves_identity_padding_beyond_byte_indices():
     np.testing.assert_array_equal(valid[0, :2], [1, 1])
 
 
+def test_immediate_hash_uses_wide_sources_and_destinations_across_move_groups():
+    # The last action crosses both the 128-action tile and byte-address limits.
+    # Positions 256 and 507 must not alias 0 and 251 or become identity rows.
+    logical, width = 508, 512
+    positions = np.arange(width, dtype=np.int32)
+    moves = np.tile(positions, (129, 1))
+    moves[:128, :128] = (positions[:128] + positions[:128, None]) % 128
+    moves[128, [1, 256, 507]] = (256, 507, 1)
+    rng = np.random.default_rng(73)
+    parents = np.zeros((2, width), np.uint8)
+    parents[:, :logical] = rng.integers(256, size=logical, dtype=np.uint8)
+    parents[:, [0, 1, 251, 256, 507]] = (61, 42, 2, 197, 255)
+    parents[1, 507] = 254  # Only the high destination 256 differs after action 128.
+    goal = parents[0, moves[128]]
+    table = rng.integers(0, 1 << 32, (4, width, 256), dtype=np.uint32)
+    table[:, logical:] = 0
+
+    hashes, goals, valid = pallas_hash_goal(
+        jnp.asarray(parents), jnp.asarray(moves), jnp.asarray(goal),
+        jnp.asarray(table.reshape(4, -1)), jnp.array([2], jnp.uint32), interpret=True)
+
+    children = parents[:, moves].reshape(-1, width)
+    expected = np.bitwise_xor.reduce(table[:, positions[:logical], children[:, :logical]], axis=2)
+    lanes = np.arange(hashes.shape[1])
+    np.testing.assert_array_equal(hashes[:, :len(children)], expected)
+    np.testing.assert_array_equal(goals[0], lanes == 128)
+    np.testing.assert_array_equal(valid[0], lanes < len(children))
+    assert not np.asarray(hashes[:, len(children):]).any()
+
+
 @pytest.mark.parametrize('classes', [17, 128, 150, 256, 257])
 def test_hash_uses_the_byte_class_bank_and_zeroes_unrepresented_keys(classes):
     rng = np.random.default_rng(731)
@@ -165,6 +195,33 @@ def test_immediate_hash_reads_parent_blocks_and_masks_last_group(tile_candidates
     assert not np.asarray(hashes[:, count:]).any()
     assert not np.asarray(goals[:, count:]).any()
     assert not np.asarray(valid[:, count:]).any()
+
+
+def test_wide_permutation_search_and_hamming_replay():
+    import jax
+    from tpu_beam_search import prepare_graph_search
+    from tpu_beam_search.beam_hamming import hamming_q, hamming_targets
+
+    # Two disjoint swaps, both using positions beyond a byte. Neither
+    # changes just the bytes at the low aliases of the two high positions.
+    goal = (np.arange(508) % 251).astype(np.uint8)
+    moves = np.tile(np.arange(goal.size, dtype=np.int32), (3, 1))
+    for action, (a, b) in zip(moves, ((1, 256), (17, 507), (3, 341)), strict=True):
+        action[a], action[b] = b, a
+    start = goal[moves[0]][moves[1]]
+    weights = hamming_targets(moves, goal)
+    assert weights.columns.dtype == np.uint16
+    assert weights.work(len(goal))["table_bytes"] == sum(x.nbytes for x in jax.tree.leaves(weights))
+    np.testing.assert_array_equal(hamming_q(jnp.asarray(start[None, :]), weights),
+                                  np.count_nonzero(start[moves] != goal, axis=-1)[None, :])
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    session = prepare_graph_search(moves, goal, mesh=mesh, beam_width=3,
+                                   max_steps=2, sparse_s2=False, interpret=True)
+    result, paths = session.search(start)
+    assert result.status == "stop" and result.published.counts == (3,)
+    assert paths and all(path.replay.reached_goal and sorted(path.path.moves) == [0, 1]
+                         for path in paths)
+    assert session.verify_frontier(start, result.published)["checked_links"] == 3
 
 
 def test_stream2_rejects_mismatched_tables():

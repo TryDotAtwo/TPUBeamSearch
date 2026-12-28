@@ -36,11 +36,11 @@ def _codes_to_rows(code):
 
 
 class GraphTransitions(NamedTuple):
-    """Replicated transition data. Offsets are absent for a dense table."""
-    targets: jax.Array
+    """Replicated transition data. An implicit graph supplies a program instead of rows."""
+    targets: object
     offsets: jax.Array | None
     ordinals: jax.Array | None
-    keys: jax.Array
+    keys: jax.Array | None
 
     @property
     def extended_edges(self):
@@ -78,6 +78,9 @@ class GraphTransitions(NamedTuple):
         valid = (codes > 0) & (codes <= self.vertex_count)
         return child, valid & (child <= self.vertex_count)
 
+    def _priority(self, codes):
+        return self.keys[codes.astype(jnp.int32)].astype(jnp.uint32)
+
     def materialize(self, parents, parent_indices, moves):
         index = jnp.minimum(parent_indices, parents.shape[0] - 1).astype(jnp.int32)
         child, ok = self._lookup(_device_codes(parents[index]), moves)
@@ -105,8 +108,8 @@ def transition_metadata(children, table, central, zobrist, safe_count):
     codes = children.reshape(1, -1)
     codes = jnp.pad(codes, ((0, 0), (0, -codes.size % 128)))
     active = jnp.arange(codes.size, dtype=jnp.uint32)[None, :] < safe_count[0] * table.move_count
-    legal = codes <= table.vertex_count
-    key = table.keys[jnp.where(legal, codes, 0).astype(jnp.int32)].astype(jnp.uint32)
+    legal = codes <= jnp.uint32(table.vertex_count)
+    key = table._priority(jnp.where(legal, codes, jnp.uint32(0)))
     scores = jnp.where(legal, key, jnp.uint32(0xffffffff))
     edge = active & legal & (codes != 0)
     found = (edge & (codes == _device_codes(central))).astype(jnp.uint32)
@@ -164,7 +167,7 @@ def _count(value, name):
 @dataclass(frozen=True)
 class AdjacencyStructure:
     vertex_count: int
-    edge_count: int
+    edge_count: int | None
     action_images: int
     max_layer_states: int
     layout: str
@@ -194,8 +197,10 @@ class AdjacencyStructure:
         return (2 * _ID_BYTES if self.extended_edges and self.layout == "csr" else 0)
 
     def max_edges(self, parents):
-        """Most edges from this many distinct vertices, counting parallel edges."""
+        """Bound edges from this many distinct vertices, counting parallel edges."""
         parents = _count(parents, "parents")
+        if self.edge_count is None:
+            return min(parents, self.vertex_count) * self.action_images
         runs = self._runs
         if runs is None:
             # Exact for regular rows. Legacy summary-only callers without
@@ -211,7 +216,7 @@ class AdjacencyStructure:
         edges = _count(edges, "edges")
         # Includes any trailing zero-degree vertices. Below this point
         # the selected run always has strictly positive slope.
-        if edges >= self.edge_count:
+        if self.edge_count is not None and edges >= self.edge_count:
             return self.vertex_count
         runs = self._runs
         if runs is None:
@@ -305,6 +310,11 @@ class AdjacencyGraph:
 
     def __len__(self):
         return self.shape[0]
+
+    @property
+    def priority_limit(self):
+        """Largest device key after monotone relabelling of explicit scores."""
+        return len(self.score_values) - 1
 
     def routed_target_bounds(self, zobrist, ranks, shard_options):
         """Maximum distinct reachable IDs routed to a single physical bucket.

@@ -36,6 +36,13 @@ on:
       - 'src/tpu_beam_search/beam_search_observations.py'
       - 'src/tpu_beam_search/beam_graph_structure.py'
       - 'src/tpu_beam_search/beam_adjacency.py'
+      - 'src/tpu_beam_search/beam_implicit_graph.py'
+      - 'src/tpu_beam_search/beam_stream2.py'
+      - 'src/tpu_beam_search/beam_final_materialize.py'
+      - 'src/tpu_beam_search/beam_final_materialization_epochs.py'
+      - 'tests/test_beam_final_materialize.py'
+      - 'tests/test_beam_implicit_graph.py'
+      - 'tests/test_beam_stream2.py'
       - 'src/tpu_beam_search/beam_edge_stream.py'
       - 'src/tpu_beam_search/beam_final_receive.py'
       - 'src/tpu_beam_search/beam_checked_history_export.py'
@@ -82,6 +89,12 @@ jobs:
           python -m pytest -q -x
           tests/test_beam_permutation_search.py::test_verified_delivery_rebuilds_only_compatible_layouts
           tests/test_beam_remote_exchange.py::test_eight_rank_stream3_accepts_donor_s3_capacity_per_peer
+          tests/test_beam_remote_exchange.py::test_stream3_coalesced_scatter_crosses_source_and_destination_tiles[shard-directory]
+          tests/test_beam_remote_exchange.py::test_stream3_coalesced_scatter_crosses_source_and_destination_tiles[delayed-writeback]
+          tests/test_beam_implicit_graph.py
+          tests/test_beam_stream2.py::test_immediate_hash_uses_wide_sources_and_destinations_across_move_groups
+          tests/test_beam_stream2.py::test_wide_permutation_search_and_hamming_replay
+          tests/test_beam_final_materialize.py::test_materialize_gather_bitwidth_and_all_byte_values
           tests/test_beam_adjacency.py
           tests/test_beam_permutation_search.py::test_structural_parent_breakpoints_preserve_exhaustive_choice
       - run: >-

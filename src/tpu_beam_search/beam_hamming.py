@@ -20,7 +20,7 @@ class _MixedRows:
 
 
 def _cost(n, width, corrected, stride):
-    """Logical comparisons (= uint8 table bytes) and state operands per parent."""
+    """Logical comparisons and state operands per parent."""
     direct = (n - corrected) * width + (width if corrected else 0)
     # One indexed state byte serves both comparisons in a correction.
     return direct + 2 * corrected * stride, direct + corrected * stride
@@ -37,16 +37,17 @@ class HammingTargets(NamedTuple):
         n = len(self.values)
         k, stride = self.columns.shape if self.columns is not None else (0, width)
         comparisons, reads = _cost(n, width, k, stride)
+        extra = k * stride * (self.columns.dtype.itemsize - 1) if k else 0
         method = "column_delta" if k else "dense"
         if isinstance(self.values, _MixedRows):
             method = "mixed"
         return dict(method=method, comparisons=comparisons, dense_comparisons=n * width,
                     targets=n, positions_per_target=stride, delta_targets=k, dense_targets=n - k,
                     state_operands=reads,
-                    table_bytes=comparisons + (0 if self.restore is None else self.restore.nbytes))
+                    table_bytes=comparisons + extra + (0 if self.restore is None else self.restore.nbytes))
 
 
-def _partition(support, width, restore):
+def _partition(support, width, restore, index_size):
     """Choose at most one correction shape and one direct shape for a fixed base.
 
     Keep the previous best single table unless fewer comparisons fit both
@@ -56,9 +57,16 @@ def _partition(support, width, restore):
     n = len(support)
     stride = int(support.max())
     uniform = _cost(n, width, n, stride)
-    budget, operands = uniform if uniform[0] < n * width else (n * width, n * width)
+    # One position and one label per correction. Their storage widths
+    # can differ although both comparisons are still between byte labels.
+    table = uniform[0] + n * stride * (index_size - 1)
+    dense = (n * width, n * width)
+    if uniform[0] < dense[0] and table <= dense[0]:
+        budget, operands = uniform
+    else:
+        (budget, operands), table = dense, dense[0]
     existing = 0 if restore is None else restore.nbytes
-    best = (budget, budget + existing)
+    best = (budget, table + existing)
     split = None
 
     def offer(k, t, *, dense_first=False, reorder=False):
@@ -69,18 +77,18 @@ def _partition(support, width, restore):
         # Reuse a duplicate-action map by composition. Only a newly
         # introduced gather needs another int32 per original action.
         index_bytes = n * np.dtype(np.int32).itemsize if reorder and restore is None else existing
-        stored = comparisons + index_bytes
-        if comparisons >= budget or reads > operands or stored > budget + existing:
+        stored = comparisons + k * t * (index_size - 1) + index_bytes
+        if comparisons >= budget or reads > operands or stored > table + existing:
             return
         if (comparisons, stored) < best:
             best = comparisons, stored
             split = k, t, dense_first, reorder
 
-    # At fixed t with 2*t < width, adding another eligible row reduces
+    # At fixed t with (1+index_size)*t < width, every added correction row reduces
     # comparisons, operands and bytes. Try all such rows together, plus
     # maximal contiguous end groups which need no new restore table.
     for t in map(int, np.unique(support)[:-1]):
-        if 2 * t >= width:
+        if (1 + index_size) * t >= width:
             break
         direct = support > t
         if restore is None:
@@ -93,8 +101,8 @@ def _partition(support, width, restore):
 def hamming_targets(moves, goal):
     """Factor score computation only. S2 still sees every original action.
 
-    For byte labels and at most 256 positions each stored position fits in
-    one byte. Per-column modes minimize the total number of changed entries
+    Keep labels as bytes and use the smallest unsigned position type.
+    Per-column modes minimize the total number of changed entries
     before padding. Price the actual rectangular groups after padding.
     """
     inverse = np.asarray(goal)[np.argsort(moves, axis=1)].astype(np.uint8)
@@ -104,7 +112,8 @@ def hamming_targets(moves, goal):
     else:
         restore = restore.reshape(-1).astype(np.int32)
     n, width = distinct.shape
-    if n <= 1 or width > np.iinfo(np.uint8).max + 1:
+    index = np.min_scalar_type(width - 1)
+    if n <= 1:
         return HammingTargets(distinct, restore)
     columns = np.arange(width)
     votes = np.zeros((width, np.iinfo(np.uint8).max + 1), np.int32)
@@ -113,10 +122,11 @@ def hamming_targets(moves, goal):
     base = distinct[best, columns]
     mismatch = distinct != base
     support = np.count_nonzero(mismatch, axis=1)
-    split = _partition(support, width, restore)
+    split = _partition(support, width, restore, index.itemsize)
     if split is None:
         stride = int(support.max())
-        if width + 2 * n * stride >= n * width:
+        if (width + 2 * n * stride >= n * width
+                or width + (index.itemsize + 1) * n * stride > n * width):
             return HammingTargets(distinct, restore)
     else:
         n, stride, dense_first, reorder = split
@@ -131,7 +141,7 @@ def hamming_targets(moves, goal):
                 small = small[::-1]
         dense = distinct[~small]
         distinct, mismatch = distinct[small], mismatch[small]
-    indices = np.zeros((n, stride), np.uint8)
+    indices = np.zeros((n, stride), index)
     values = np.full(indices.shape, base[0], np.uint8)
     row, col = np.nonzero(mismatch)
     offsets = np.cumsum(mismatch, axis=1)[row, col] - 1

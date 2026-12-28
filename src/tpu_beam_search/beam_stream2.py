@@ -1,8 +1,8 @@
 """Immediate-child Stream2 primitive (K1=K2=0), not the solved collector.
 
-The caller prepares valid permutations of at most 256 logical positions and
-a count <= parent capacity. Storage padding uses identity positions and zero
-Zobrist rows.
+The caller prepares valid source-index permutations and a count <= parent
+capacity. Storage padding uses identity positions and zero Zobrist rows.
+Labels are bytes. Source indices address the whole physical row.
 Only hashes and flags leave the kernel; no child-state array is materialized.
 """
 import jax
@@ -10,6 +10,16 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from .tpu_layout import pad_to_multiple
+
+
+# One minor-axis gather reads up to 128 packed uint32 words per parent.
+PARENT_TILE_BYTES = 128 * 4
+
+
+def generator_tile_bytes(width, moves):
+    """S2 source index operand after grouping by 128 actions."""
+    source_width = (width + 3) // 4 if width <= 1 << 8 else width
+    return 4 * source_width * ((moves + 127) // 128) * 128
 
 
 def _pack_zobrist_gather_tiles(zobrist_words, *, width):
@@ -86,12 +96,6 @@ def pallas_hash_goal(parents, generators, central, zobrist_words, count, *,
     move_padding = move_groups * 128 - moves
     padded_parents = jnp.pad(
         parents, ((0, parent_padding), (0, byte_padding)))
-    # Storage padding beyond position 255 has an implicit identity mapping.
-    # Pack only positions that can have an eight-bit generator source.
-    generator_width = min(width, 256)
-    padded_generators = jnp.pad(
-        generators[:, :generator_width],
-        ((0, move_padding), (0, packed_width * 4 - generator_width)))
 
     def pack_four_bytes(values):
         values = values.astype(jnp.uint32).reshape(
@@ -101,11 +105,20 @@ def pallas_hash_goal(parents, generators, central, zobrist_words, count, *,
                 | (values[..., 3] << jnp.uint32(24)))
 
     packed_parents = pack_four_bytes(padded_parents)
-    packed_generators = pack_four_bytes(padded_generators)
     parent_tiles = packed_parents.reshape(
         (parent_groups, 128, packed_width)).transpose((0, 2, 1))
-    generator_tiles = packed_generators.reshape(
-        (move_groups, 128, packed_width)).transpose((0, 2, 1))
+
+    # Only a permutation of <= 256 positions has byte-sized sources by
+    # construction. For wider rows keep int32 positions, including the
+    # supplied identity tail. The move gather still indexes 128 actions.
+    byte_sources = width <= 1 << 8
+    source_rows = jnp.pad(
+        generators, ((0, move_padding), (0, byte_padding if byte_sources else 0)))
+    if byte_sources:
+        source_rows = pack_four_bytes(source_rows)
+    source_width = source_rows.shape[1]
+    generator_tiles = source_rows.reshape(
+        (move_groups, 128, source_width)).transpose((0, 2, 1))
     central_tile = jnp.broadcast_to(central.astype(jnp.uint32)[:, None],
                                     (width, tile_candidates))
     zobrist_tiles = _pack_zobrist_gather_tiles(
@@ -144,29 +157,31 @@ def pallas_hash_goal(parents, generators, central, zobrist_words, count, *,
         parent_values = parent_by_candidate.T
 
         move_columns = jnp.broadcast_to(
-            (move % 128).T, (packed_width, tile_candidates))
+            (move % 128).T, (source_width, tile_candidates))
         if move_groups == 1:
             permutation_by_candidate = jnp.take_along_axis(
                 gr[0], move_columns, axis=1, mode='promise_in_bounds')
         else:
             move_group = move // 128
             permutation_by_candidate = jnp.zeros(
-                (packed_width, tile_candidates), jnp.uint32)
+                (source_width, tile_candidates), gr.dtype)
             for group in range(move_groups):
                 local_permutation = jnp.take_along_axis(
                     gr[group], move_columns, axis=1, mode='promise_in_bounds')
                 permutation_by_candidate = jnp.where(
                     move_group.T == group, local_permutation, permutation_by_candidate)
-        positions = jnp.arange(width, dtype=jnp.int32)
-        position_words = jnp.broadcast_to(positions[None, :] // 4,
-                                         (tile_candidates, width))
-        source_words = jnp.take_along_axis(
-            permutation_by_candidate.T, position_words, axis=1,
-            mode='promise_in_bounds')
-        source = ((source_words >> ((positions % 4) * 8).astype(jnp.uint32)[None, :])
-                  & jnp.uint32(0xff)).astype(jnp.int32)
-        if width > generator_width:
-            source = jnp.where(positions[None, :] < generator_width, source, positions[None, :])
+        if byte_sources:
+            positions = jnp.arange(width, dtype=jnp.int32)
+            position_words = jnp.broadcast_to(positions[None, :] // 4,
+                                              (tile_candidates, width))
+            source_words = jnp.take_along_axis(
+                permutation_by_candidate.T, position_words, axis=1,
+                mode='promise_in_bounds')
+            source = ((source_words >> ((positions % 4) * 8).astype(jnp.uint32)[None, :])
+                      & jnp.uint32(0xff)).astype(jnp.int32)
+        else:
+            source = permutation_by_candidate.T
+        # Four parent labels per word keep a 512-byte row in 128 gather lanes.
         child_words = jnp.take_along_axis(
             parent_values, source // 4, axis=1, mode='promise_in_bounds')
         child = (child_words >> ((source % 4) * 8).astype(jnp.uint32)) & jnp.uint32(0xff)

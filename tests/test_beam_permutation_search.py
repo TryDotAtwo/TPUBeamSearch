@@ -279,32 +279,66 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
         rank_count=1, beam_width=512, move_count=2, state_width=16)
     base = plan.final_chunk_width
     assert base >= 256
-    def add(width, start, seconds, *, links="ordered", hits=0, peak=123, target="host"):
-        cache = DeliveryEvidence(tmp_path, target)
+    def add(width, start, seconds, *, links="ordered", hits=0, peak=123, target="host", check=None):
+        cache = DeliveryEvidence(tmp_path, target, verify_frontier=check is not None)
         chosen = replace(plan, final_chunk_width=width)
         assert cache.select(chosen, 3, pinned=True) == width
         saved = dict(status="depth_limit", history_mode="ram", counts=[plan.beam_width], paths=[],
                      verification={"layers": [links]})
+        devices = [{"allocator": {"peak_bytes_in_use": peak}}] * plan.rank_count
+        if check is not None:
+            saved["verification"]["seconds"] = check
         return cache.observe(chosen, [("problem", start)], [saved], seconds,
-                             [{"allocator": {"peak_bytes_in_use": peak}}] * plan.rank_count,
-                             dict(cache_hits=hits, compile_requests_use_cache=1))
+                             devices, dict(cache_hits=hits, compile_requests_use_cache=1),
+                             verification_events={}, verification_devices=devices)
 
     assert add(base, [2, 1], 10.)
     assert add(base // 2, [2, 1], 4.)
     assert add(base // 2, [2, 1], 6.)  # a repeat is not a distinct input
     assert add(base // 4, [2, 1], 1., links="wrong")
     assert add(base, [1, 2], 1.)
-    def pick(geometry=plan, target="host"):
-        cache = DeliveryEvidence(tmp_path, target)
+    def pick(geometry=plan, target="host", *, start=None, verify=False):
+        tasks = None if start is None else [("problem", start)]
+        cache = DeliveryEvidence(tmp_path, target, tasks=tasks, verify_frontier=verify)
         width = cache.select(geometry, 3, pinned=False)
         return width, cache.decision
 
     assert pick()[0] == base  # missing a case
+    # A new, one-sided request does not erase a complete pair on a known
+    # start. The new request itself still has no applicable comparison.
+    assert pick(start=[2, 1])[0] == base // 2
+    assert pick(start=[1, 2])[0] == base
+    assert pick(start=[0, 1])[0] == base
+    # The same physical score tile can cover a different CSR interval.
+    compact = replace(plan, logical_parents_per_slot=plan.parents_per_slot + 1)
+    assert pick(compact, start=[2, 1])[0] == base
     assert add(base // 2, [1, 2], 2.)
     assert add(base // 4, [1, 2], .5)
     width, report = pick()
     assert width == base // 2
     assert report["estimates"]["no_hits"]["samples"] == 2
+    assert pick(start=[0, 1])[0] == base // 2  # unseen, complete general comparison
+    # On this input half loses. Quarter appears to win, but its other
+    # verified start has a different ordered history and must veto it.
+    assert pick(start=[1, 2])[0] == base
+    assert pick(replace(plan, device_memory_budget_bytes=122), start=[2, 1])[0] == base
+
+    # The same checked executions support different requested results.
+    for width, seconds, check in ((base, 10., 1.), (base // 2, 9., 5.), (base // 4, 9.5, .25)):
+        assert add(width, [2, 1], seconds, check=check, target="with-replay")
+    assert pick(target="with-replay", start=[2, 1])[0] == base // 2
+    checked, info = pick(target="with-replay", start=[2, 1], verify=True)
+    assert checked == base // 4
+    assert info["estimates"]["unknown_cache_pairing"]["expected_gain_seconds"] == 1.25
+    # A failed request only censors observations on the same ordered starts.
+    constrained = replace(plan, device_memory_budget_bytes=123)
+    failed = DeliveryEvidence(tmp_path, "with-replay")
+    trial = replace(constrained, final_chunk_width=checked)
+    failed.select(trial, 3, pinned=True)
+    failed.device_oom(trial, [("other", [1, 2])])
+    assert pick(constrained, "with-replay", start=[2, 1], verify=True)[0] == checked
+    failed.device_oom(trial, [("problem", [2, 1])])
+    assert pick(constrained, "with-replay", start=[2, 1], verify=True)[0] == base
     # Same program, horizon and monitoring. Short measurements must
     # not inherit savings earned by finishing all three layers.
     from tpu_beam_search.beam_delivery_evidence import delivery_target
@@ -337,6 +371,7 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     assert pick(target="other")[0] == base
     assert pick(replace(plan, device_memory_budget_bytes=122))[0] == base
     assert add(base, [2, 1], 3., hits=1)
+    assert pick(start=[2, 1])[0] == base  # unmatched cache regime
     assert add(base // 2, [2, 1], 4., hits=1)
     assert pick()[0] == base  # cannot transfer the win across a cache regime
 
@@ -509,7 +544,7 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
         rank_count=1, beam_width=512, move_count=2, state_width=16)
     devices = [dict(allocator=dict(peak_bytes_in_use=123))]
     evidence = FullInputEvidence(tmp_path, 'program')
-    row = dict(status='depth_limit', history_mode='ram', full_transition=False)
+    row = dict(status='depth_limit', history_mode='ram', reader='words', full_transition=False)
     assert not evidence.observe(plan, [row], devices)  # first fill only
     row.update(full_transition=True, verification={'final_rows': 512})
     step = dict(status='published', input_counts=[512], counts=[512],
@@ -552,11 +587,42 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     assert entry["latest_for_layout"]["failure"] == "host_memory_error"
     assert entry["latest_for_layout"]["stage"] == "sync_history"
     assert "private" not in str(entry)
-    with evidence.track(plan, history_mode="ram", reader="aligned") as run:
-        run.update(status="solved_overflow", stage="terminal")
-    latest = evidence.report(plan)["latest_for_layout"]
+    # The reader may switch when the first full input becomes available.
+    with evidence.track(plan, history_mode="ram", reader="words") as run:
+        run.update(status="solved_overflow", stage="terminal", reader="aligned")
+    latest = evidence.report(plan, reader="aligned")["latest_for_layout"]
     assert latest["status"] == "solved_overflow" and latest["reader"] == "aligned"
     assert "failure" not in latest
+    matched = evidence.report(plan, reader="words")
+    assert matched["latest_for_layout"]["failure"] == "host_memory_error"
+    assert matched["largest_replayed"]["matches_layout"]
+    for other, shape, reader in (
+        (evidence, plan, "aligned"),
+        (evidence, replace(plan, logical_parents_per_slot=plan.parents_per_slot + 1), "words"),
+        (evidence, replace(plan, work=replace(plan.work, sparse_s2=not plan.work.sparse_s2)), "words"),
+        (FullInputEvidence(tmp_path, "program", packed_frontier_moves=True), plan, "words"),
+    ):
+        historical = other.report(shape, reader=reader)
+        assert not historical["largest_replayed"]["matches_layout"]
+        assert historical["largest_replayed"]["ready_median_seconds"] == 2.
+        assert historical["latest_for_layout"] == (latest if reader == "aligned" else None)
+    # A second reader at the same K must not overwrite the first timing.
+    assert evidence.observe(plan, [dict(row, reader="aligned", layers=[dict(step, seconds=1.)])], devices)
+    assert evidence.report(plan, reader="words")["largest_replayed"]["ready_median_seconds"] == 2.
+    assert evidence.report(plan, reader="aligned")["largest_replayed"]["ready_median_seconds"] == 1.
+    # A previously installed schema lacks these dimensions. Its maxima
+    # survive, but cannot be associated with current executable attempts.
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(evidence.path)) as db, db:
+        db.execute("""CREATE TABLE committed_transfers (
+            program TEXT, beam INTEGER, replayed INTEGER, peak_bytes INTEGER)""")
+        db.execute("INSERT INTO committed_transfers VALUES ('program', 2048, 0, 73)")
+    historical = evidence.report(plan, reader="words")
+    assert historical["largest_committed"]["beam"] == 2048
+    assert not historical["largest_committed"]["matches_layout"]
+    assert historical["largest_committed"]["latest_for_layout"] is None
+    assert historical["largest_replayed"]["matches_layout"]
 
 
 def test_registered_tensorcore_planning_without_a_physical_allocation(capsys):

@@ -26,17 +26,24 @@ def test_materialize_routed_bounds_gate_whole_wire(route,bound,accepted):
     assert int(errors[1,0]) == (0xffffffff if accepted else 1)
 
 
-def test_materialize_gather_bitwidth_and_all_byte_values():
+@pytest.mark.parametrize('state_len,width', [(377, 384), (508, 512)])
+def test_materialize_gather_bitwidth_and_all_byte_values(state_len, width):
     import jax
     from tpu_beam_search.beam_final_materialize import pallas_materialize_final
-    parents = np.tile(np.arange(256,dtype=np.uint8),(7,2))
-    generators = np.arange(511,-1,-1,dtype=np.int32)[None,:]
+    # Include all byte values but distinguish every source from its low byte alias.
+    positions = np.arange(width, dtype=np.int32)
+    labels = (positions ^ (positions >> 8)).astype(np.uint8)
+    parents = np.tile(labels, (7, 1))
+    generators = positions[None, :].copy()
+    generators[0, :state_len] = positions[:state_len][::-1]
     requests = np.zeros((4,128),np.uint32)
     requests[0,0] = 6
+    target = 0x01020304
+    requests[2,0] = target
     args = tuple(map(jnp.asarray,(parents,generators,requests,
-                 np.array([1],np.uint32),np.array([1],np.uint32))))
+                 np.array([1],np.uint32),np.array([target + 1],np.uint32))))
     def run(*xs):
-        return pallas_materialize_final(*xs,state_len=508,interpret=True)
+        return pallas_materialize_final(*xs,state_len=state_len,interpret=True)
     gathers = []
     def visit(obj):
         if hasattr(obj,'jaxpr'):
@@ -61,8 +68,9 @@ def test_materialize_gather_bitwidth_and_all_byte_values():
                and eq.invars[0].aval.shape[-1] == 128 for eq in gathers)
     with jax.enable_x64(False):
         wire,errors = run(*args)
-    expected = np.zeros((128,512),np.uint8)
-    expected[0,:508] = parents[6,generators[0]][:508]
+    expected = np.zeros((128, width), np.uint8)
+    expected[0, :state_len] = parents[6, :state_len][::-1]
+    expected[0, state_len:state_len + 4] = list(target.to_bytes(4, 'little'))
     np.testing.assert_array_equal(wire,expected)
     expected_errors = np.zeros((2,128),np.uint32)
     expected_errors[1,0] = 0xffffffff

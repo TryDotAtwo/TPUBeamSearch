@@ -68,7 +68,10 @@ def installed_target(versions, mesh, generators, goal, scorer, checkpoint, *, ti
              k.startswith(("TPUBS_EXPERIMENTAL_", "JAX_", "XLA_")) or k == "LIBTPU_INIT_ARGS"}
     from .beam_adjacency import AdjacencyGraph
     if isinstance(generators, AdjacencyGraph):
-        actions, target = generators.identity(), int(goal)
+        actions = generators.identity()
+        if actions is None:
+            return None  # Unidentified callbacks cannot share timing or capacity records.
+        target = int(goal)
     else:
         actions, target = generators.tolist(), goal.tolist()
     return _key([code, versions, sys.version_info[:2], hardware, cpu, flags,
@@ -109,10 +112,11 @@ def capacity_failure_kind(exc):
     return type(exc).__name__
 
 
-def _layout(plan):
-    return (plan.beam_width, plan.shard_count, plan.bank_capacity, plan.parents_per_slot,
-            plan.rings_per_consume, plan.final_chunk_width, plan.frontier_arena_count,
-            plan.s3_peer_batch_size or 0)
+def _producer(plan):
+    # Equal physical score rows may consume different CSR parent intervals.
+    cache = getattr(plan, "collector_cache", None)
+    return dict(logical_parents_per_slot=plan.logical_parents_per_slot,
+                collector_cache=None if cache is None else asdict(cache))
 
 
 def ready_transition(layer, beam):
@@ -167,9 +171,23 @@ class FullInputEvidence:
     Only host counts and existing measurements are accessed here.
     """
 
-    def __init__(self, directory, program):
+    def __init__(self, directory, program, *, packed_frontier_moves=None):
         self.path = Path(directory).absolute() / "delivery.sqlite"
         self.program = program
+        self.packed_frontier_moves = packed_frontier_moves
+
+    def _layout(self, plan, history_mode, reader):
+        # Persist the actual executable shape, excluding the current free
+        # budget and cost predictions. Reader selection can change at K.
+        layout = dict(beam=plan.beam_width, ranks=plan.rank_count, shards=plan.shard_count,
+                      bank_capacity=plan.bank_capacity, parents_per_slot=plan.parents_per_slot,
+                      rings_per_consume=plan.rings_per_consume, final_chunk=plan.final_chunk_width,
+                      arenas=plan.frontier_arena_count, peer_override=plan.s3_peer_batch_size or 0,
+                      resident_reserve=plan.resident_reserve, deferred_response_rows=plan.deferred_response_rows,
+                      sparse_s2=plan.work.sparse_s2 if plan.work else None,
+                      packed_frontier_moves=self.packed_frontier_moves, reader=reader,
+                      history_mode=history_mode, **_producer(plan))
+        return json.dumps(layout, sort_keys=True, separators=(",", ":"))
 
     @contextmanager
     def track(self, plan, *, history_mode, reader, timed=False, trace=False, on_device_oom=None):
@@ -198,7 +216,8 @@ class FullInputEvidence:
                             program TEXT, layout TEXT, outcome TEXT,
                             PRIMARY KEY (program, layout))""")
                         db.execute("INSERT OR REPLACE INTO last_attempt VALUES (?,?,?)",
-                                   (self.program, _key(_layout(plan)), json.dumps(state)))
+                                   (self.program, self._layout(plan, history_mode, state["reader"]),
+                                    json.dumps(state)))
                 except (OSError, sqlite3.Error, TypeError, ValueError):
                     pass  # Evidence cannot mask the search result.
 
@@ -219,32 +238,29 @@ class FullInputEvidence:
             replay = search.get("verification", {}).get("final_rows") == k
             seconds = [layer["seconds"] for layer in search.get("layers", ())
                        if ready_transition(layer, k)]
-            observations.append((self.program, *_layout(plan),
-                                 search["history_mode"], int(replay), peak,
+            layout = self._layout(plan, search["history_mode"], search.get("reader"))
+            observations.append((self.program, layout, k, int(replay), peak,
                                  median(seconds) if seconds else None, len(seconds)))
         if not observations:
             return False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
-                db.execute("""CREATE TABLE IF NOT EXISTS committed_transfers (
-                    program TEXT, beam INTEGER, shards INTEGER, bank_capacity INTEGER,
-                    parents_per_slot INTEGER, rings_per_consume INTEGER, final_chunk INTEGER,
-                    arenas INTEGER, peer_override INTEGER, history_mode TEXT, replayed INTEGER, peak_bytes INTEGER,
+                db.execute("""CREATE TABLE IF NOT EXISTS committed_layouts (
+                    program TEXT, layout TEXT, beam INTEGER, replayed INTEGER, peak_bytes INTEGER,
                     ready_median_seconds REAL, ready_layers INTEGER,
-                    PRIMARY KEY (program, beam, shards, bank_capacity, parents_per_slot,
-                        rings_per_consume, final_chunk, arenas, peer_override, history_mode, replayed))""")
+                    PRIMARY KEY (program, layout, replayed))""")
                 # Preserve the entire timed observation, including its own peak.
                 # A newer untimed completion still updates last_attempt separately.
-                db.executemany("""INSERT INTO committed_transfers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                db.executemany("""INSERT INTO committed_layouts VALUES (?,?,?,?,?,?,?)
                     ON CONFLICT DO UPDATE SET peak_bytes=excluded.peak_bytes,
                     ready_median_seconds=excluded.ready_median_seconds, ready_layers=excluded.ready_layers
-                    WHERE excluded.ready_layers > 0 OR committed_transfers.ready_layers = 0""", observations)
+                    WHERE excluded.ready_layers > 0 OR committed_layouts.ready_layers = 0""", observations)
             return True
         except (OSError, sqlite3.Error):
             return False
 
-    def report(self, plan):
+    def report(self, plan, *, history_mode="ram", reader=None):
         """Historical maxima. Never choose a different K from this result."""
         result = dict(largest_committed=None, largest_replayed=None, latest_for_layout=None)
         if not self.program:
@@ -258,7 +274,7 @@ class FullInputEvidence:
                 def latest(layout):
                     try:
                         row = db.execute("SELECT outcome FROM last_attempt WHERE program=? AND layout=?",
-                                         (self.program, _key(layout))).fetchone()
+                                         (self.program, layout)).fetchone()
                         if row is not None:
                             data = json.loads(row[0])
                             return data if isinstance(data, dict) else None
@@ -266,28 +282,41 @@ class FullInputEvidence:
                         pass  # Older caches only have the committed table.
                     return None
 
-                result["latest_for_layout"] = latest(_layout(plan))
+                requested = self._layout(plan, history_mode, reader)
+                result["latest_for_layout"] = latest(requested)
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                # Keep older maxima visible. Their missing dimensions cannot be
+                # recovered from the current plan or from a later failure.
                 for field, require_replay in (("largest_committed", 0), ("largest_replayed", 1)):
-                    row = db.execute("""
-                        SELECT beam, shards, bank_capacity, parents_per_slot, rings_per_consume,
-                               final_chunk, arenas, peer_override, history_mode, replayed, peak_bytes,
-                               ready_median_seconds, ready_layers
-                        FROM committed_transfers WHERE program=? AND replayed>=?
-                        ORDER BY beam DESC, replayed DESC, rowid DESC LIMIT 1
-                    """, (self.program, require_replay)).fetchone()
-                    if row is not None:
-                        entry = dict(row)
-                        entry["latest_for_layout"] = latest(tuple(row[k] for k in (
-                            "beam", "shards", "bank_capacity", "parents_per_slot",
-                            "rings_per_consume", "final_chunk", "arenas", "peer_override")))
+                    candidates = []
+                    for table in ("committed_layouts", "committed_transfers"):
+                        if table not in tables:
+                            continue
+                        # At an equal strength and width prefer the requested
+                        # executable over a newer, unrelated success.
+                        match = "layout" if table == "committed_layouts" else "NULL"
+                        row = db.execute(f"""
+                            SELECT * FROM {table} WHERE program=? AND replayed>=?
+                            ORDER BY beam DESC, replayed DESC, ({match} = ?) DESC, rowid DESC LIMIT 1
+                        """, (self.program, require_replay, requested)).fetchone()
+                        if row is not None:
+                            candidates.append(dict(row))
+                    if candidates:
+                        entry = max(candidates, key=lambda r: (r["beam"], r["replayed"]))
+                        del entry["program"]
+                        layout = entry.pop("layout", None)
+                        if layout is not None:
+                            entry.update(json.loads(layout))
+                        entry["matches_layout"] = layout == requested
+                        entry["latest_for_layout"] = latest(layout) if layout is not None else None
                         budget = plan.device_memory_budget_bytes
                         entry["replayed"] = bool(entry["replayed"])
                         entry["observed_peak_within_budget"] = (
                             None if budget is None or entry["peak_bytes"] is None
                             else entry["peak_bytes"] <= budget)
                         result[field] = entry
-        except (OSError, TypeError, sqlite3.Error):
-            # Also covers existing delivery-only databases without this table.
+        except (OSError, TypeError, ValueError, sqlite3.Error):
+            # A stale private cache must not prevent planning.
             pass
         return result
 
@@ -296,7 +325,8 @@ def _valid_width(width, limit):
     return type(width) is int and 128 <= width <= limit and not (width & (width - 1))
 
 
-def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(), admit=None):
+def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(),
+            admit=None, problem=None):
     """Pair by pre-existing inputs and cache regime before any statistics.
 
     Give each observed request one vote, not one vote per invocation. Repeated
@@ -313,11 +343,16 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(
     by_plan = defaultdict(dict)
     control = (baseline, 0, *implementation)
     blocked = set()
+    # Condition only on the starts supplied before preparation. Even
+    # one-sided evidence precludes borrowing a different start's win.
+    known = problem is not None and any(row[2] == problem for row in rows)
+    outcomes = {}
     for width, peer, case, regime, lo, hi, cost, low_peak, peak, *variant in rows:
         mode = (width, peer, *variant)
         if not _valid_width(width, limit) or type(peer) is not int or not 0 <= peer < ranks:
             continue
         if (not lo or lo != hi or not isfinite(cost) or cost <= 0 or
+                (known and outcomes.setdefault((mode, case), lo) != lo) or
                 (budget is not None and (low_peak <= 0 or peak > budget))):
             blocked.add(mode)
             continue
@@ -325,6 +360,8 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(
     reference = by_plan.get(control)
     decision = dict(method="structural", baseline=baseline, selected=baseline,
                     comparable_alternatives=0, observed_reference_cases=len(reference or ()))
+    if problem is not None:
+        decision["conditioning"] = "ordered_starts" if known else "all_observed"
     if failed:
         decision["prior_hbm_failures"] = sorted(failed)
     if not reference or control in blocked:
@@ -338,15 +375,26 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(
         if mode == control or mode in blocked or mode in failed:
             continue
         trial = by_plan[mode]
-        if trial.keys() != reference.keys():
+        if known:
+            # Ignore unrelated one-sided starts. For all shared inputs
+            # preserve cache coverage and still check every outcome.
+            shared = {k[0] for k in reference} & {k[0] for k in trial}
+            unmatched = reference.keys() ^ trial.keys()
+            if problem not in shared or any(case in shared for case, _ in unmatched):
+                continue
+        elif trial.keys() != reference.keys():
             continue
         gains = defaultdict(list)
         outcome, cheapest, dearest = {}, {}, {}
         for key, (links, cost) in reference.items():
             case, regime = key
+            if key not in trial:
+                continue
             other_links, other_cost = trial[key]
             if links != other_links or outcome.setdefault(case, links) != links:
                 break
+            if known and case != problem:
+                continue
             cheapest[case] = min(cost, cheapest.get(case, cost))
             dearest[case] = max(other_cost, dearest.get(case, other_cost))
             gains[regime].append(cost - other_cost)
@@ -374,20 +422,31 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(
 class DeliveryEvidence:
     """A local cache on the execution host. A cache failure is not a search failure."""
 
-    def __init__(self, directory, target, *, storage_eligible=None):
+    def __init__(self, directory, target, *, storage_eligible=None, tasks=None, verify_frontier=False):
         self.path = Path(directory).absolute() / "delivery.sqlite"
         self.target = target
+        self.problem = None if tasks is None or target is None else self._problem(tasks)
+        self.verify_frontier = verify_frontier
         self.storage_eligible = storage_eligible
         self.scope = None
         self.implementation = None
         self.decision = dict(method="structural")
+
+    @staticmethod
+    def _problem(tasks):
+        return _key([np.asarray(start).tolist() for _, start in tasks])
+
+    @staticmethod
+    def _checked_scope(scope):
+        return _key(["verify_frontier", scope])
 
     def select(self, plan, max_steps, *, pinned, structure=None, scoring=None,
                implementation=None, alternatives=(), admit=None):
         baseline = plan.final_chunk_width
         self.scope = None
         # Direct callers without table identities stay in a separate scope.
-        self.implementation = implementation or (plan.frontier_arena_count, None, None)
+        self.implementation = implementation or (
+            plan.frontier_arena_count, plan.work.sparse_s2 if plan.work else None, None)
         if self.target is None:
             self.decision = dict(method="uncached_install", selected=baseline)
             return baseline
@@ -398,7 +457,7 @@ class DeliveryEvidence:
         def scope_for(variant):
             return _key([self.target, max_steps, plan.beam_width, plan.rank_count,
                          plan.shard_count, plan.bank_capacity, plan.parents_per_slot,
-                         plan.rings_per_consume, scoring, variant])
+                         plan.rings_per_consume, _producer(plan), scoring, variant])
 
         self.scope = scope_for(self.implementation)
         self.decision = dict(method="pinned" if pinned else "structural",
@@ -411,22 +470,27 @@ class DeliveryEvidence:
                 if admit is not None:
                     variants.update((scope_for(v), v) for v in alternatives)
                 marks = ",".join("?" for _ in variants)
-                rows = [(*row, *variants[scope]) for scope, *row in db.execute(f"""
+                costs = ({self._checked_scope(k): v for k, v in variants.items()}
+                         if self.verify_frontier else variants)
+                rows = [(*row, *costs[scope]) for scope, *row in db.execute(f"""
                     SELECT scope, width, peer_override, problem, regime, MIN(outcome), MAX(outcome),
                            AVG(seconds), MIN(peak), MAX(peak)
                     FROM transfer_trials WHERE scope IN ({marks})
                     GROUP BY scope, width, peer_override, problem, regime
-                """, tuple(variants))]
+                """, tuple(costs))]
+                # Search allocation failures constrain both purposes.
                 failed = set()
                 if plan.device_memory_budget_bytes is not None and self._has_failures(db):
                     failures = db.execute(f"""
                         SELECT scope, width, peer_override FROM transfer_oom
                         WHERE scope IN ({marks}) AND budget >= ?
-                    """, (*variants, plan.device_memory_budget_bytes))
+                          AND (? IS NULL OR problem = ?)
+                    """, (*variants, plan.device_memory_budget_bytes, self.problem, self.problem))
                     failed.update((width, peer, *variants[scope]) for scope, width, peer in failures)
             self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
                                     MAX_VARIABLE_CHUNK, plan.rank_count, failed=failed,
-                                    implementation=self.implementation, admit=admit)
+                                    implementation=self.implementation, admit=admit, problem=self.problem)
+            self.decision["includes_verification"] = self.verify_frontier
             # Charge successes and OOMs to the actual executable.
             self.implementation = self.decision.get("implementation", self.implementation)
             self.scope = scope_for(self.implementation)
@@ -440,8 +504,7 @@ class DeliveryEvidence:
         return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transfer_oom'").fetchone()
 
     def _attempt(self, plan, tasks):
-        return (self.scope, plan.final_chunk_width, plan.s3_peer_batch_size or 0,
-                _key([np.asarray(start).tolist() for _, start in tasks]))
+        return (self.scope, plan.final_chunk_width, plan.s3_peer_batch_size or 0, self._problem(tasks))
 
     def device_oom(self, plan, tasks):
         """Remember the most permissive budget that failed on this workload.
@@ -465,7 +528,8 @@ class DeliveryEvidence:
         except (OSError, ValueError, TypeError, sqlite3.Error):
             pass  # Preserve the original device error.
 
-    def observe(self, plan, tasks, searches, seconds, devices, events):
+    def observe(self, plan, tasks, searches, seconds, devices, events, *,
+                verification_devices=None, verification_events=None):
         def complete(search):
             if "verification" not in search or search["history_mode"] != "ram":
                 return False
@@ -479,24 +543,42 @@ class DeliveryEvidence:
         if (self.scope is None or not searches or len(tasks) != len(searches) or
                 not isfinite(seconds) or seconds <= 0 or not all(map(complete, searches))):
             return False
-        # Match ordered starts privately. A receipt is solely an equality
-        # check within a pair, never a feature used to predict throughput.
+        # Compare like requests without storing their inputs or links.
         identity = self._attempt(plan, tasks)
         outcome = _key([(s["status"], s["paths"], s["counts"], s["verification"]["layers"])
                         for s in searches])
-        hits = events.get("cache_hits", 0)
-        requests = events.get("compile_requests_use_cache", 0)
-        regime = "no_hits" if not hits else ("hits" if hits == requests else "mixed")
-        peaks = [d["allocator"].get("peak_bytes_in_use", 0) for d in devices]
-        peak = max(peaks) if len(peaks) == plan.rank_count and all(peaks) else 0
+
+        def regime(counters):
+            hits = counters.get("cache_hits", 0)
+            requests = counters.get("compile_requests_use_cache", 0)
+            return "no_hits" if not hits else ("hits" if hits == requests else "mixed")
+
+        def peak(snapshots):
+            peaks = [d["allocator"].get("peak_bytes_in_use", 0) for d in snapshots]
+            return max(peaks) if len(peaks) == plan.rank_count and all(peaks) else 0
+
+        # One verified execution reveals both the search prefix and the
+        # additional price of explicitly requested chunked readback/replay.
+        cache = regime(events)
+        search_peak = peak(devices)
+        rows = [(*identity, cache, outcome, seconds, search_peak)]
+        if self.verify_frontier:
+            checks = [s["verification"].get("seconds") for s in searches]
+            if (verification_devices is None or verification_events is None
+                    or any(t is None or not isfinite(t) or t < 0 for t in checks)):
+                return False
+            checked_peak = peak(verification_devices)
+            rows.append((self._checked_scope(self.scope), *identity[1:],
+                         cache + "/verify_" + regime(verification_events), outcome,
+                         seconds + sum(checks),
+                         max(search_peak, checked_peak) if search_peak and checked_peak else 0))
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
                 db.execute("""CREATE TABLE IF NOT EXISTS transfer_trials
                     (scope TEXT, width INTEGER, peer_override INTEGER, problem TEXT,
                      regime TEXT, outcome TEXT, seconds REAL, peak INTEGER)""")
-                db.execute("INSERT INTO transfer_trials VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (*identity, regime, outcome, seconds, peak))
+                db.executemany("INSERT INTO transfer_trials VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
                 # Only a complete, verified repeat on the original starts
                 # at no larger allowance resolves this allocation failure.
                 if plan.device_memory_budget_bytes is not None and self._has_failures(db):
@@ -532,7 +614,7 @@ class GatherEvidence:
             self.key = (target, baseline, horizon, plan.beam_width, plan.rank_count, plan.shard_count,
                         plan.bank_capacity, plan.parents_per_slot, plan.rings_per_consume,
                         plan.frontier_capacity, plan.final_chunk_width, plan.s3_peer_batch_size,
-                        implementation)
+                        _producer(plan), implementation)
 
     def available(self):
         try:

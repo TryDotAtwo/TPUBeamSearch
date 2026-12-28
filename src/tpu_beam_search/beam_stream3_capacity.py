@@ -30,6 +30,65 @@ def uses_shard_directory(shards, sources):
     return 1 < sources <= (1 << 8) and 1 <= shards <= MAX_LOGICAL_SHARDS
 
 
+@dataclass(frozen=True)
+class CollectorCachePlan:
+    """Explicit storage for one S3 scatter instance on one TensorCore.
+
+    These are lower bounds from the declared tiles and scalar arrays. They
+    exclude compiler padding, spills, pipeline copies and semaphore storage.
+    The caller must still compile for the target to establish actual fit.
+    """
+    coalesced: bool
+    cache_slots: int
+    bank_tiles: int
+    vmem_bytes: int
+    smem_bytes: int
+
+    def fits(self, tensorcore_info):
+        """Reject only a known capacity violation."""
+        vmem, smem = _collector_limits(tensorcore_info)
+        return ((vmem is None or self.vmem_bytes <= vmem) and
+                (smem is None or self.smem_bytes <= smem))
+
+
+def _collector_limits(tensorcore_info):
+    core = (tensorcore_info or {}).get("per_tensorcore") or {}
+    return core.get("vmem_capacity_bytes"), core.get("smem_capacity_bytes")
+
+
+def plan_collector_cache(shards, sources, tensorcore_info=None):
+    """Choose the multi-source scatter layout without changing the wire.
+
+    Source offsets advance monotonically across shards. One slot per
+    source therefore retains its last partial tile across shard boundaries.
+    Within one shard each source is a single contiguous interval, so a
+    shared slot suffices. Prioritize eliminating repeated source reads,
+    then let a second bank tile overlap consecutive writes if it fits.
+    """
+    if shards < 1 or sources < 1:
+        raise ValueError("positive collector dimensions required")
+    if sources == 1:
+        # The local-only path never constructs this multi-source scatter.
+        return CollectorCachePlan(False, 0, 0, 0, 0)
+    word = 4  # uint32 records and extents, int32 cache tags
+    tile = 8 * 128 * word
+    extents = shards * sources * EXTENT_WORDS * word
+    vmem, smem = _collector_limits(tensorcore_info)
+    if not uses_extent_table(shards, sources) or (smem is not None and smem < extents + word):
+        # One source and one bank tile, plus the [1,4,128] control block
+        # and the 128-aligned offset vector in pallas_apply_collector_partition.
+        controls = (4 + (shards + 127) // 128) * 128 * word
+        return CollectorCachePlan(False, 1, 1, 2 * tile + controls, 0)
+
+    slots = banks = 1
+    if vmem is not None and smem is not None:
+        if shards > 1 and extents + sources * word <= smem and (sources + 1) * tile <= vmem:
+            slots = sources
+        if (slots + 2) * tile <= vmem:
+            banks = 2
+    return CollectorCachePlan(True, slots, banks, (slots + banks) * tile, extents + slots * word)
+
+
 def native_directory_pack(implicit, interpret, ranks, capacity):
     # The gap sort and packed (owner, ordinal) each reserve a u32 sentinel.
     return (implicit and not interpret and ranks > 1

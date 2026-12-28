@@ -148,7 +148,7 @@ def make_final_materialization_round(mesh,*,state_len,move_count,
                 codes, targets = wire[0], wire[1:2]
                 provenance = wire[2:5]
                 live = jnp.arange(codes.size, dtype=jnp.uint32) < status[0, 0]
-                invalid = jnp.any(live & ((codes == 0) | (codes > vertex_limit)))
+                invalid = jnp.any(live & ((codes == 0) | (codes > jnp.uint32(vertex_limit))))
                 error = error.at[0, 0].set(error[0, 0] | invalid.astype(jnp.uint32))
                 wire = _codes_to_rows(codes)
             elif history_from_requests:

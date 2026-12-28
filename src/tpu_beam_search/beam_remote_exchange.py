@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from .beam_stream3_capacity import uses_shard_directory
+from .beam_stream3_capacity import plan_collector_cache, uses_shard_directory
 
 
 def _bounded_transfer_tiles(count, capacity):
@@ -451,7 +451,7 @@ def _advance_collector_lanes(controls, plan, failed):
 
 def _collect_packed_stream3_groups_lanes(
         a, b, controls, local, local_count, segments, peer_counts, agree_failure, *,
-        receive_capacity, s4_claim, source_active, interpret):
+        receive_capacity, s4_claim, source_active, interpret, cache_plan=None):
     """Plan the ordinary packed-directory path without copying intermediate control tiles."""
     from .beam_collector import _ReceivePlan, _apply_collector_round, _stream3_shard_spans
 
@@ -478,7 +478,7 @@ def _collect_packed_stream3_groups_lanes(
     # scatter needs full Pallas control tiles at its kernel boundary.
     received = _ReceivePlan(segments, peer_amounts, offsets[1:], peer_plan[:, :, None], directory_error)
     a, b = _apply_collector_round(a, b, local, local_plan[:, :, None], offsets[0],
-                                  received, admitted=admitted, interpret=interpret)
+                                  received, admitted=admitted, interpret=interpret, cache_plan=cache_plan)
     after_peer = _advance_collector_lanes(after_local, peer_plan, receive_failed)
     rejected = original.at[:, 7].set(jnp.uint32(1))
     next_controls = controls.at[:, :, 0].set(jnp.where(admitted, after_peer, rejected))
@@ -491,13 +491,13 @@ def _collect_packed_stream3_groups_lanes(
 def _collect_stream3_groups(a,b,controls,local,local_count,segments,peer_counts,
                             agree_failure,*,receive_capacity,shard_directory=False,
                             s4_claim=None,source_active=None,interpret=False,
-                            compact_control_plan=False):
+                            compact_control_plan=False, cache_plan=None):
     """Plan local and incoming writes, agree on errors, then commit both."""
     if compact_control_plan and shard_directory:
         return _collect_packed_stream3_groups_lanes(
             a, b, controls, local, local_count, segments, peer_counts, agree_failure,
             receive_capacity=receive_capacity, s4_claim=s4_claim, source_active=source_active,
-            interpret=interpret)
+            interpret=interpret, cache_plan=cache_plan)
     from .beam_collector import (
         _ReceivePlan,
         _apply_collector_round,
@@ -537,7 +537,8 @@ def _collect_stream3_groups(a,b,controls,local,local_count,segments,peer_counts,
     common_error = agree_failure(jnp.maximum(local_error,received.error))
     admitted = common_error[0, 0] == 0
     a, b = _apply_collector_round(
-        a,b,grouped,local_plan,offsets,received,admitted=admitted,interpret=interpret)
+        a,b,grouped,local_plan,offsets,received,admitted=admitted,interpret=interpret,
+        cache_plan=cache_plan)
     next_controls = pallas_advance_collector_controls(
         local_controls,received.group,received.error,interpret=interpret)
     failed_controls = controls.at[:, 7, 0].set(jnp.uint32(1))
@@ -610,7 +611,11 @@ def make_stream3_collect_call(mesh, *, capacity=128, receive_capacity=None,
                                            s3_peer_batch_size=s3_peer_batch_size)
     if receive_capacity is None:
         receive_capacity = 2 * capacity
+    from .beam_hardware import tensorcore_info
     from .beam_s5_request import make_s5_request_call
+    # Query the concrete mesh once at construction. A shape-only caller
+    # may supply only a rank count and use the minimum storage schedule.
+    hardware = tensorcore_info(mesh) if isinstance(mesh, jax.sharding.Mesh) else None
     agree_failure = make_s5_request_call(mesh, interpret=False)
 
     def local_program(a,b,controls,words,payload,count,threshold,neutral,
@@ -618,6 +623,11 @@ def make_stream3_collect_call(mesh, *, capacity=128, receive_capacity=None,
         if words.shape != (8,capacity) or neutral.shape != (8,capacity):
             raise ValueError('S3 words and neutral must match candidate capacity')
         shards = a.shape[0]
+        cache_plan = plan_collector_cache(shards, ranks, hardware)
+        if not cache_plan.fits(hardware):
+            raise ValueError(
+                f"S3 scatter requires at least {cache_plan.vmem_bytes} VMEM bytes "
+                f"and {cache_plan.smem_bytes} SMEM bytes per TensorCore")
         shard_directory = uses_shard_directory(shards, ranks)
         if shard_directory:
             wire,local_count,wire_counts,send_controls = pack_stream3_shard_directory(
@@ -633,5 +643,5 @@ def make_stream3_collect_call(mesh, *, capacity=128, receive_capacity=None,
             a,b,controls,local,local_count,segments,peer_counts,agree_failure,
             receive_capacity=receive_capacity,shard_directory=shard_directory,s4_claim=s4_claim,
             source_active=has_source_ring(count,valid_mask) if s4_claim is not None else None,
-            compact_control_plan=compact_control_plan)
+            compact_control_plan=compact_control_plan, cache_plan=cache_plan)
     return local_program
