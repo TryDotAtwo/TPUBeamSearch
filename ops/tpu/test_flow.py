@@ -278,7 +278,12 @@ class RecoveryTest(unittest.TestCase):
         late = lease.decide(rows, **limits)
         self.assertEqual(late["outcomes_by_wake"], {"completed": 3, "too_long": 1})
         self.assertEqual(late["expected_paid_seconds_saved"], 5.5)
-        for tight in (dict(idle_left=0), dict(idle_left=5), dict(time_left=6)):
+        # The earlier return can still finish after 2 s + 1 s lookup.
+        # Its 45 s request fits in 47 s, but would not fit in 44 s.
+        early = lease.decide(rows, **(limits | dict(idle_left=3)))
+        self.assertEqual((early["action"], early["idle_seconds"]), ("keep", 2.))
+        self.assertEqual(early["expected_paid_seconds_saved"], 30 / 4 - 3)
+        for tight in (dict(idle_left=0), dict(idle_left=2), dict(time_left=6)):
             self.assertEqual(lease.decide(rows, **(limits | tight))["action"], "release")
 
     def test_candidate_failure_keeps_control_private_fields_out(self):

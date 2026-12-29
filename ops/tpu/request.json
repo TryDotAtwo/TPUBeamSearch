@@ -3,6 +3,6 @@
   "scope": "controller",
   "project_number": "",
   "workload": "portable",
-  "case": {},
-  "max_idle_seconds": 0
+  "max_idle_seconds": 0,
+  "case": {}
 }
