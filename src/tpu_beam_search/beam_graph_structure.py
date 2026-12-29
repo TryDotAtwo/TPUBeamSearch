@@ -391,6 +391,7 @@ class GraphStructure:
     fold_aligned: bool = False
     commuting: bool = False
     action_images: int | None = None
+    projection_width: int | None = None
 
     @property
     def correction_classes(self):
@@ -446,6 +447,12 @@ class _PositionQuotient:
     # One entry per independent nonconstant factor: original positions,
     # induced permutations in orbit-local coordinates, goal label counts.
     factors: tuple
+
+    @property
+    def projection_width(self):
+        # Every independent nonconstant factor needs its coordinates.
+        # Even a one-state action needs one physical coordinate.
+        return max(1, sum(len(positions) for positions, _, _ in self.factors))
 
 
 def _position_quotient(generators, goal):
@@ -537,4 +544,5 @@ def analyse_permutations(generators, goal, *, state_width):
         size += state_width  # One byte of comparison mask per physical position.
     return GraphStructure(tuple(orbits), supports, effective, upper, deltas, size,
                           reorder, tuple(fixed), equal, fold_equal, reference, high_xor, permutation, layer,
-                          tuple(aligned), fold_aligned, commuting=commuting, action_images=images)
+                          tuple(aligned), fold_aligned, commuting=commuting, action_images=images,
+                          projection_width=quotient.projection_width)

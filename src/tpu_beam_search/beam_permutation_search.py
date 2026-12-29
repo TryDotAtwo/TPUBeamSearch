@@ -694,10 +694,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             raise GeometryCapacityError(f'{original}. Projected layout: {reduced}') from original
         return activate(compact)
 
-    # The existing analysis already identifies every reducible class.
-    # Avoid another orbit traversal when all coordinates are independent.
-    structure = full.structure
-    if not (structure.fixed_positions or structure.equal_positions or structure.aligned_orbits):
+    # Ask the same quotient that constructs the decoder. The S2
+    # correction lists omit positions fixed by every generator, even
+    # though their bytes can be removed from a stored frontier.
+    if full.structure.projection_width == state_len:
         return activate(full)
     reduction = build_projection(generators, goal)
     if reduction is None:

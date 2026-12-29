@@ -114,7 +114,7 @@ def build_projection(generators, goal):
     """
     quotient = _position_quotient(generators, goal)
     n = len(goal)
-    d = max(1, sum(len(positions) for positions, _, _ in quotient.factors))
+    d = quotient.projection_width
     if d == n:
         return None
 
