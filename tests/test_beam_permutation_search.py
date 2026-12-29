@@ -797,7 +797,7 @@ def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(t
     def prior(budget=124):
         return GatherEvidence(tmp_path, "adaptive", replace(base, device_memory_budget_bytes=budget), 26)
 
-    calibrated = dict(observed, tuning_seconds=8., build_seconds={"aligned": 1.})
+    calibrated = dict(observed, baseline="words", tuning_seconds=8., build_seconds={"aligned": 1.})
     terminal = dict(search, verification=dict(layers=[dict(count=513)] * 26))
     for vertex, sign in ((1, -1.), (2, 1.)):
         assert prior().observe(0, [vertex], terminal, dict(
