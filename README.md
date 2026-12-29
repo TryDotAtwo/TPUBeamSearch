@@ -40,10 +40,10 @@ On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 trans
   substantially more than the solve. It is optional.
 * For a general labelled permutation graph create a JSON file such as
   `{"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}`.
-  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/9213a3a5374a538cf425d511ea27b06d83495f6d) without Torch or Cube555 assets on a TPU host.
+  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/aa911ecda65020fdace72b4b18bcc2ea0d8ea539) without Torch or Cube555 assets on a TPU host.
 
   ```sh
-  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/9213a3a5374a538cf425d511ea27b06d83495f6d.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
+  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/aa911ecda65020fdace72b4b18bcc2ea0d8ea539.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
   ```
 
   For a small interpreted example install from the repository with
@@ -193,7 +193,7 @@ both forms fit, preparation compares them on the same logical ring and
 shard schedule before staging any parameters. With no matched timings
 it prefers a narrower row only if the modelled peak, scores, hash work
 and table size do not grow. A checked pair of whole requests can reverse
-that choice. User scorers keep the declared input shape.
+that choice. On blocked first-solution Hamming searches the [selector](docs/research/2026-12-27-selection-audit.md#exact-coordinate-projection-and-automatic-recovery) also compares complete layouts with different numbers of rings per call when the ordered history matches. User scorers keep the declared input shape.
 
 Use `--coordinates full` or `--coordinates projected` with `tpubeam solve`
 to pin a representation for comparison. The Python argument is
