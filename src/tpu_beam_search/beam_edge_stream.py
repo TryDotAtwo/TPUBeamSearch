@@ -1,4 +1,4 @@
-"""Stream ordered CSR edges into the normal sharded candidate rings.
+"""Stream ordered graph edges into the normal sharded candidate rings.
 
 Wide edge ordinals use a rank-wide edge stream. Narrow CSR can compact
 each logical ring separately, preserving parent boundaries even when
@@ -47,17 +47,20 @@ def _directory(frontier, counts, table):
     return directory, lax.pmax(directory.ends[0, -1], 'core')
 
 
-def _edges(view, counts, table, rank, first, width):
+def _edges(view, counts, table, rank, first, width, *, parent_base=0):
     """Find logical parent and original row offset for each physical lane."""
     positions = first + jnp.arange(width, dtype=jnp.uint32)
     if table.offsets is None:
-        # A regular graph needs neither a prefix nor a host count read.
-        degree = jnp.uint32(table.targets.size // table.vertex_count)
-        live = positions < counts[rank] * degree
-        parents, moves = jnp.divmod(jnp.where(live, positions, 0), degree)
+        # The scheduler supplies the row and the remainder separately.
+        # Only the bounded in-window displacement is added on device.
+        # Compare row numbers directly, even for streams over 2**32 edges.
+        row, moves = jnp.divmod(positions, jnp.uint32(table.row_stride))
+        parents = row + jnp.uint32(parent_base)
+        live = parents < counts[rank]
+        parents = jnp.where(live, parents, jnp.uint32(0))
+        moves = jnp.where(live, moves, jnp.uint32(0))
         codes = _device_codes(view[0, parents.astype(jnp.int32)])
-        valid = (codes > 0) & (codes <= table.vertex_count)
-        starts = jnp.where(valid, (codes - 1) * degree, 0).astype(jnp.int32)
+        child, valid = table._lookup(codes, moves)
     else:
         ends = view.ends[0]
         live = positions < ends[-1].astype(jnp.uint32)
@@ -71,10 +74,10 @@ def _edges(view, counts, table, rank, first, width):
         parents = p.astype(jnp.uint32)
         moves = jnp.where(live, edges - base, 0).astype(jnp.uint32)
         valid = starts >= 0
-    index = jnp.where(live & valid, starts + moves.astype(jnp.int32), 0)
-    # An entirely edgeless CSR has no safe row zero to gather.
-    child = (table.targets[index].astype(jnp.uint32) if table.targets.size
-             else jnp.zeros_like(positions))
+        index = jnp.where(live & valid, starts + moves.astype(jnp.int32), 0)
+        # An entirely edgeless CSR has no safe row zero to gather.
+        child = (table.targets[index].astype(jnp.uint32) if table.targets.size
+                 else jnp.zeros_like(positions))
     codes = jnp.where(live, jnp.where(valid, child, jnp.uint32(0xffffffff)), jnp.uint32(0))
     return codes, parents, moves, live
 
@@ -98,15 +101,22 @@ def make_edge_stream(mesh, example, ring_specs, assemble_ring, *, parents_per_sl
     if mesh.size > (1 << 8) or lanes > _MAX_INDEX:
         raise ValueError("edge stream exceeds route or local lane addressing")
     raw = P("core", None, None)
+    regular = not narrow and example.offsets is None
     if narrow:
         view_specs = raw
         prepare = None
-    elif example.offsets is None:
+    elif regular:
         view_specs = raw
+        # Even the final padded lane of a full window must fit. A regular
+        # row can have more entries than fit in the original edge tables.
+        if example.row_stride - 1 + rings_per_consume * lanes > 1 << 32:
+            raise ValueError("regular edge window displacement exceeds uint32")
 
         def prepare(frontier, counts, table):
-            stride = table.targets.size // table.vertex_count
-            return frontier, max(counts) * stride
+            slots = max(counts) * table.row_stride
+            if not ring_relative_payload and ((slots + lanes - 1) // lanes) * lanes > 1 << 32:
+                raise ValueError("absolute edge payload does not fit uint32, use ring-relative payloads")
+            return frontier, slots
     else:
         view_specs = EdgeDirectory(P("core", None), P("core", None))
         directory = jax.jit(jax.shard_map(
@@ -142,8 +152,14 @@ def make_edge_stream(mesh, example, ring_specs, assemble_ring, *, parents_per_sl
                 error = logical.error
             else:
                 start = index * jnp.uint32(lanes)
-                codes, parent, move, live = _edges(view, counts, table, rank, start, lanes)
+                base = first[0] if regular else jnp.uint32(0)
+                if regular:
+                    start = start + first[1]
+                codes, parent, move, live = _edges(
+                    view, counts, table, rank, start, lanes, parent_base=base)
                 payload = jnp.uint32(0) if ring_relative_payload else start
+                if regular and not ring_relative_payload:
+                    payload += base * jnp.uint32(table.row_stride)
                 error = jnp.zeros((2, 128), jnp.uint32).at[1, 0].set(jnp.uint32(0xffffffff))
             n = live.sum(dtype=jnp.uint32)
             occupied = (n + jnp.uint32(moves - 1)) // jnp.uint32(moves)
@@ -181,10 +197,13 @@ def make_edge_stream(mesh, example, ring_specs, assemble_ring, *, parents_per_sl
                 batch = batch._replace(solution_hashes=None, suffix_ids=None)
             return ring._replace(batch=batch)
 
+        # A regular window is relative to the host-supplied (row, move)
+        # origin. CSR still uses its rank-wide or logical ring ordinal.
+        initial = jnp.uint32(0) if regular else first[0]
         if not window:
-            return jax.tree.map(lambda x: x[None], emit(first[0]))
+            return jax.tree.map(lambda x: x[None], emit(initial))
         offsets = jnp.minimum(jnp.arange(rings_per_consume, dtype=jnp.uint32), take - 1)
-        rings = lax.map(emit, first[0] + offsets)
+        rings = lax.map(emit, initial + offsets)
         return jax.tree.map(lambda x: x[:, None], rings)
 
     def bind(window):

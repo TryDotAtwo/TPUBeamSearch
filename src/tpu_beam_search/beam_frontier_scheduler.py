@@ -697,10 +697,23 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
         consumer_block, prepare_edges)
 
 
+def _ring_origin(index, table, lanes):
+    """Encode the existing replicated launch offset, without a device read.
+
+    For regular wide rows, split the absolute position before narrowing to
+    u32. Python integers cover even a layer with over 2**32 logical rings.
+    CSR offsets already fit in a signed device index.
+    """
+    if (isinstance(table, GraphTransitions) and table.extended_edges
+            and table.row_stride is not None):
+        return divmod(index * lanes, table.row_stride)
+    return (index,)
+
+
 def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
                          weights, generators, central, zobrist, depth, beam,
                          force, neutral, k1_table, suffix_words, *, own_stream_buffers,
-                         capture_jobs, replicated=None):
+                         capture_jobs, replicated=None, ring_lanes=None):
     if block.width > pool.ring_count:
         raise ValueError('candidate ring pool must cover rings_per_consume')
     pool.wait_for_consumers()
@@ -739,15 +752,16 @@ def _run_consumer_blocks(block, pool, state, frontier, rank_counts, ring_epochs,
         if block.produce_window is None:
             for index in range(first, first + count):
                 rings.append(block.producer(
-                    frontier, rank_counts, jnp.asarray([index], jnp.uint32),
+                    frontier, rank_counts, jnp.asarray(_ring_origin(index, generators, ring_lanes), jnp.uint32),
                     weights, generators, central, zobrist, k1_table, suffix_words))
             # Reuse the last live ring to keep the same tail shape.
             rings.extend([rings[-1]] * (block.width - count))
             for ring in rings:
                 pool.validate_ring(ring)
         else:
-            offset = (jnp.asarray([first], jnp.uint32) if replicated is None else
-                      jax.device_put(np.asarray([first], np.uint32), replicated))
+            origin = _ring_origin(first, generators, ring_lanes)
+            offset = (jnp.asarray(origin, jnp.uint32) if replicated is None else
+                      jax.device_put(np.asarray(origin, np.uint32), replicated))
             rings.append(block.produce_window(
                 frontier, rank_counts, offset,
                 counts(count)[0], weights, generators, central, zobrist,
@@ -863,13 +877,13 @@ def run_sharded_frontier_depth(calls, pool, state, frontier,
         raise ValueError('suffix table presence must match the compiled sharded calls')
 
     parents_per_ring = calls.parents_per_slot * calls.slot_count
+    ring_lanes = parents_per_ring * calls.move_count
     prepare_edges = getattr(calls, 'prepare_edges', None)
     if prepare_edges is None:
         ring_epochs = (max(frontier_counts) + parents_per_ring - 1) // parents_per_ring
     else:
         frontier, edge_count = prepare_edges(frontier, frontier_counts, generators)
-        edges_per_ring = parents_per_ring * calls.move_count
-        ring_epochs = (edge_count + edges_per_ring - 1) // edges_per_ring
+        ring_epochs = (edge_count + ring_lanes - 1) // ring_lanes
     block = getattr(calls, 'consumer_block', None)
     # Benchmark capture and caller-provided executables replace these fields.
     # Honor the overridden calls through the existing per-ring scheduler.
@@ -884,7 +898,7 @@ def run_sharded_frontier_depth(calls, pool, state, frontier,
             block, pool, state, frontier, rank_counts, ring_epochs, weights,
             generators, central, zobrist, depth, beam, force, neutral,
             k1_table, suffix_words, own_stream_buffers=_own_stream_buffers,
-            capture_jobs=capture_jobs, replicated=replicated)
+            capture_jobs=capture_jobs, replicated=replicated, ring_lanes=ring_lanes)
     rank_counts = jnp.asarray(frontier_counts, jnp.uint32)
     job_batches = []
     pending_terminal_controls = []
@@ -904,7 +918,7 @@ def run_sharded_frontier_depth(calls, pool, state, frontier,
         ring = None
         try:
             ring = calls.producer(
-                frontier, rank_counts, jnp.asarray([ring_index], jnp.uint32),
+                frontier, rank_counts, jnp.asarray(_ring_origin(ring_index, generators, ring_lanes), jnp.uint32),
                 weights, generators, central, zobrist, k1_table, suffix_words)
             pool.publish_ready(epoch=epoch, ring=ring)
         except BaseException as failure:

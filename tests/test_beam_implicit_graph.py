@@ -44,6 +44,63 @@ def test_implicit_search_keeps_high_ids_and_original_parallel_move():
     assert session.verify_frontier(start, result.published)["vertex_range"] == [preferred, preferred]
 
 
+def test_implicit_wide_moves_cross_windows_and_replay_high_vertices():
+    n = 2**32 - 2
+    start, middle, goal = n - 3, n - 1, n - 2
+
+    def transition(xp, vertex, move):
+        root = vertex == xp.uint32(start)
+        # The first two rings have no edges. The next ring contains a
+        # single winner, followed by a hole. The goal also needs a high bit.
+        active = ((root & (move == 512)) |
+                  ((vertex == xp.uint32(middle)) & (move == 257)))
+        dest = xp.where(root, xp.uint32(middle), xp.uint32(goal))
+        return xp.where(active, dest, xp.uint32(0xffffffff)), active
+
+    graph = ImplicitGraph(n, 514, transition)
+    table = jax.device_put(graph.transition_table())
+    assert table.row_stride == 514 and table.move_count == 256
+    assert table.ordinals is None and not jax.tree.leaves(table)
+    codes, ok = table._lookup(jnp.full((3,), jnp.uint32(start + 1), jnp.uint32),
+                              jnp.array([511, 512, 513], jnp.uint32))
+    assert codes.tolist() == [0, n, 0] and ok.all()
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    session = prepare_graph_search(graph, goal, mesh=mesh, beam_width=1, max_steps=2,
+                                   parents_per_slot=1, rings_per_consume=2,
+                                   shard_count=1, interpret=True)
+    layers = []
+    result, solutions = session.search(start, on_depth=layers.append)
+    assert layers[0]["consumed_rings"] == 3
+    assert result.status == "stop" and result.published.depth == 1
+    solution, = solutions
+    assert solution.path.moves == (512, 257) and solution.replay.reached_goal
+    assert graph.vertex_path(start, solution.path.moves) == [start, middle, goal]
+    verified = session.verify_frontier(start, result.published)
+    assert verified["vertex_range"] == [middle, middle] and verified["checked_links"] == 1
+
+
+def test_wide_regular_window_does_not_wrap_at_a_word_of_slots_or_rings():
+    from tpu_beam_search.beam_edge_stream import _edges
+    from tpu_beam_search.beam_frontier_scheduler import _ring_origin
+
+    # One route tile at a time, even though the callback's degree uses
+    # every allowed group bit. Materialize only the parents, never the edges.
+    stride = (1 << 31) - 1
+    lanes = 256
+    graph = ImplicitGraph(513, stride, lambda xp, v, m: v)
+    table = jax.device_put(graph.transition_table())
+    rows = jnp.asarray(np.stack([graph.encode(i) for i in range(513)]))[None]
+    counts = jnp.asarray([513], jnp.uint32)
+    for index in ((1 << 32) // lanes - 1, 1 << 32):
+        parent, move = _ring_origin(index, table, lanes)
+        codes, parents, moves, live = _edges(
+            rows, counts, table, 0, jnp.uint32(move), lanes, parent_base=jnp.uint32(parent))
+        expected = [divmod(index * lanes + i, stride) for i in range(lanes)]
+        assert live.all() and list(zip(parents.tolist(), moves.tolist())) == expected
+        assert codes.tolist() == [p + 1 for p, _ in expected]
+
+
 def test_implicit_invalid_live_edges_close_both_s2_outputs():
     def transition(xp, vertex, move):
         # One masked invalid destination, one live invalid destination,

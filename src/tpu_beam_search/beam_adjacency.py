@@ -19,8 +19,11 @@ _ID_BYTES = np.dtype(np.uint32).itemsize
 _ROW_BYTES = 16  # ordinary frontier row alignment, including response metadata
 _MAX_MOVES = 1 << 8  # low byte of route_packed
 _MAX_INDEX = np.iinfo(np.int32).max
-# The low route byte already carries the residue. All larger edge groups
-# fit the remaining signed int32 CSR index; the other bits repeat source.
+# The history decoder admits a signed int32 degree. Split the ordinal
+# across the route byte and 23 low parent bits. The next 8 bits repeat
+# the source, leaving bit 31 clear even on rank 255 (no sentinel alias).
+# Unsigned comparison of (parent_hi, parent_lo, route) thus orders by
+# real parent, then source, then full ordinal for a fixed hash owner.
 EDGE_GROUP_BITS = int(_MAX_INDEX).bit_length() - (_MAX_MOVES - 1).bit_length()
 
 
@@ -49,12 +52,18 @@ class GraphTransitions(NamedTuple):
         return self.ordinals is None
 
     @property
+    def row_stride(self):
+        """Columns in each regular row, or None for variable CSR intervals."""
+        return self.targets.shape[0] // self.vertex_count if self.offsets is None else None
+
+    @property
     def move_count(self):
+        """Physical lanes per S2 producer row, bounded by the route byte."""
         return _MAX_MOVES if self.extended_edges else self.ordinals.shape[0]
 
     @property
     def shape(self):
-        # Logical action count and physical state width seen by the driver.
+        # Physical S2 row dimensions seen by the driver.
         return (self.move_count, _ROW_BYTES)
 
     @property
@@ -66,7 +75,7 @@ class GraphTransitions(NamedTuple):
         row = jnp.clip(codes, 1, self.vertex_count).astype(jnp.int32) - 1
         moves = moves.astype(jnp.int32)
         if self.offsets is None:
-            length = self.targets.shape[0] // self.vertex_count
+            length = self.row_stride
             start = row * length
         else:
             start = self.offsets[row]
@@ -228,9 +237,8 @@ class AdjacencyStructure:
         """Bound rank work independently from the storage of the frontier."""
         if not self.extended_edges:
             return parents
-        # The beam contains distinct vertex IDs after exact S4/S5. Even
-        # when all high-degree vertices meet on one rank, their rows are
-        # disjoint intervals of the original edge array.
+        # Deduplicated parents own disjoint CSR intervals or regular rows.
+        # For implicit rows the bound includes every potentially masked slot.
         edges = self.max_edges(parents)
         return (edges + _MAX_MOVES - 1) // _MAX_MOVES
 

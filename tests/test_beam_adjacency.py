@@ -150,6 +150,32 @@ def test_routed_capacity_covers_every_target_when_ties_make_the_cut_ineffective(
     assert plan.max_live_candidates == 256 and plan.bank_capacity == 1024
 
 
+def test_implicit_tied_layer_admits_uniform_reserve_or_keeps_dynamic_fallback():
+    from tpu_beam_search import ImplicitGraph
+
+    # From 0 the first 32 children are 1..32. Their children are the
+    # 1024 distinct IDs 33..1056. The goal is absent and every priority
+    # is zero, so even an exact request 2 cannot discard any of them.
+    def transition(xp, vertex, move):
+        return (vertex * xp.uint32(32) + move + xp.uint32(1)) % xp.uint32(1057)
+
+    graph = ImplicitGraph(1058, 32, transition)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    options = dict(mesh=mesh, beam_width=32, max_steps=2, parents_per_slot=1,
+                   rings_per_consume=1, interpret=True)
+    plan = prepare_graph_search(graph, 1057, **options).geometry
+    assert plan.reserve_certified and plan.clean_bucket_bound == plan.resident_reserve == 1024
+    assert plan.max_live_candidates == 32 and plan.bank_capacity == 2048
+
+    # With the same shard count and one byte below that plan's peak,
+    # allow the ordinary checked request-2 path without certifying it.
+    limited = prepare_graph_search(
+        graph, 1057, **options, shard_count=plan.shard_count,
+        hbm_budget_bytes=plan.estimated_device_peak_bytes_per_rank - 1).geometry
+    assert limited.beam_width == 32 and limited.clean_bucket_bound == 1024
+    assert not limited.reserve_certified and limited.bank_capacity < plan.bank_capacity
+
+
 def test_first_graph_hit_keeps_the_earliest_ordinal_and_counts_every_attempt():
     # A single physical ring spans edge groups. Goal arcs all have the
     # same priority and solution hash. Ordinal 256 is the actual winner.

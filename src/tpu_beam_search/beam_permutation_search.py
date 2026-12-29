@@ -28,9 +28,12 @@ from .beam_search_geometry import (
     GeometryCapacityError,
     PermutationSearchGeometry,
     _full_layer_limit,
+    _record_bank_limit,
+    next_power_of_two,
     plan_permutation_search_geometry,
 )
 from .beam_stream2 import PARENT_TILE_BYTES
+from .beam_stream3_capacity import MAX_LOGICAL_SHARDS
 from .beam_s4_histogram import score_histogram_width
 from .beam_s4_ready import clean_ready_threshold
 from .stream1_reference import apply_all_moves
@@ -713,17 +716,36 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     reuse_pin, sparse_pin = reuse_frontier, sparse_s2
     routed_bounds = {}
 
+    def shard_choices(pinned):
+        return (pinned,) if pinned is not None else range(1, MAX_LOGICAL_SHARDS + 1)
+
     def certify(plan):
         # Even with all ties, a cleaned sibling has at most one copy of
         # each destination. First use the cheap start-independent bound.
         uniform = min(graph.max_layer_states, graph.max_edges(plan.beam_width))
         room = plan.bank_capacity - mesh.size * plan.max_live_candidates
         if uniform > room and plan.shard_count not in routed_bounds:
-            from .beam_stream3_capacity import MAX_LOGICAL_SHARDS
-            choices = (shard_count,) if shard_count is not None else range(1, MAX_LOGICAL_SHARDS + 1)
-            routed_bounds.update(generators.routed_target_bounds(hash_rows, mesh.size, choices))
+            routed_bounds.update(generators.routed_target_bounds(
+                hash_rows, mesh.size, shard_choices(shard_count)))
         upper = min(uniform, routed_bounds.get(plan.shard_count, uniform))
         return replace(plan, clean_bucket_bound=upper, reserve_certified=upper <= room)
+
+    def reserve_floors(plan, options):
+        if plan.reserve_certified:
+            return None
+        # Missing per-shard bounds still leave the complete layer bound
+        # on distinct destinations, including for implicit transitions.
+        uniform = min(graph.max_layer_states, graph.max_edges(plan.beam_width))
+        floors = {s: min(uniform, routed_bounds.get(s, uniform))
+                  for s in shard_choices(options["shard_count"])}
+        # Each rank needs at least one physical move group per ring.
+        # A pin can only increase that lower bound. Skip impossible retries
+        # before searching the geometry and sizing the arrays again.
+        required = mesh.size * move_count * (options["parents_per_slot"] or 1)
+        if any(next_power_of_two(bound + required) <= _record_bank_limit(mesh.size, s)
+               for s, bound in floors.items()):
+            return floors
+        return None
 
     def layout(reuse_frontier, sparse_s2=sparse_s2, *,
                packed_frontier_moves=packed_frontier_moves, delivery=None):
@@ -791,12 +813,11 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                                                 _hash_tables=tuple(tables))
         if explicit:
             plan = certify(plan)
-            if not plan.reserve_certified and routed_bounds:
+            floors = reserve_floors(plan, options)
+            if floors is not None:
                 # The balanced K/R/S estimate can leave both A and B
                 # occupied after request 2. Reconsider P, S and B jointly
                 # at the same K before relying on dynamic admission.
-                uniform = min(graph.max_layer_states, graph.max_edges(plan.beam_width))
-                floors = {s: min(bound, uniform) for s, bound in routed_bounds.items()}
                 protected = dict(options, beam_width=plan.beam_width, _resident_bounds=floors)
                 try:
                     plan = plan_permutation_search_geometry(**protected, weights_bytes=fixed,
