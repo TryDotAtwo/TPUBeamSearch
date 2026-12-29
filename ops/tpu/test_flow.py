@@ -218,6 +218,20 @@ class RecoveryTest(unittest.TestCase):
             return next(doc for k, doc in items.items() if k in url)
         with patch.object(controller, "get", side_effect=remote):
             self.assertEqual(lease.return_samples(controller.lease_history(scope), 600, 20), rows)
+            # A late failure at a 2 s return costs 3 s. It neither
+            # erases the earlier work nor vetoes the two 5 s returns.
+            name = "tpubs-gh-5-1" + controller.SUFFIX
+            record = launch(450, 490)
+            record["empty"][0]["delay"] = 2.
+            items[name] = dict(sha=controller.SHA, launch=name, ok=False,
+                               case_index=1, elapsed_seconds=3., lease=dict(record, scope=scope))
+            mixed = lease.return_samples(controller.lease_history(scope), 600, 20)
+        priced = lease.decide(mixed, spent=0, **limits)
+        self.assertEqual(priced["action"], "keep")
+        self.assertEqual(priced["outcomes_by_wake"], {"completed": 2, "failed": 1})
+        self.assertEqual(priced["idle_seconds"], 5.)
+        self.assertEqual(priced["expected_paid_seconds_saved"], (2 * 30 - 3) / 4 - 6)
+        self.assertEqual(priced["expected_wall_seconds_saved"], (2 * 39 - 3 - 4) / 4)
 
         session = lease.Session(dict(idle=6, samples=rows), born=0, setup=30)
         clock = [0.]
@@ -242,6 +256,30 @@ class RecoveryTest(unittest.TestCase):
             session.completed(40)
             self.assertEqual(session.following(lambda _: (None, "empty"), 100, 1), (None, "empty"))
             self.assertEqual(clock[0], 6)
+
+    def test_missing_work_has_bounds_and_actual_deadline_stays_hard(self):
+        # Idle and lookup use 6 s. An unknown duration risks at most the
+        # remaining 44 s and can avoid at most the common 30 s of setup.
+        gaps = [dict(at=10, delay=2, setup=30, queue=10)]
+        gaps.extend(dict(at=at, delay=5, setup=30, queue=10, work=40)
+                    for at in (30, 50, 70))
+        rows = lease.return_samples([dict(submitted=0, empty=gaps)], now=100, horizon=20)
+        limits = dict(spent=0, idle_left=6, time_left=50, lookup=1, current_setup=30)
+        uncertain = lease.decide(rows[:-1], **limits)
+        self.assertEqual(uncertain["reason"], "uncertain_payback")
+        self.assertEqual(uncertain["expected_paid_seconds_bounds"], ((60 - 44) / 3 - 6, 24))
+        priced = lease.decide(rows, **limits)
+        self.assertEqual(priced["action"], "keep")
+        self.assertEqual(priced["expected_paid_seconds_bounds"], (5.5, 24))
+        self.assertIsNone(priced["expected_paid_seconds_saved"])
+        self.assertEqual(priced["outcomes_by_wake"], {"completed": 3, "unmeasured": 1})
+        gaps[0]["work"] = 45
+        rows = lease.return_samples([dict(submitted=0, empty=gaps)], now=100, horizon=20)
+        late = lease.decide(rows, **limits)
+        self.assertEqual(late["outcomes_by_wake"], {"completed": 3, "too_long": 1})
+        self.assertEqual(late["expected_paid_seconds_saved"], 5.5)
+        for tight in (dict(idle_left=0), dict(idle_left=5), dict(time_left=6)):
+            self.assertEqual(lease.decide(rows, **(limits | tight))["action"], "release")
 
     def test_candidate_failure_keeps_control_private_fields_out(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -813,7 +813,9 @@ def portable_series(request, final, destination):
             if lease:
                 fields = ("action stop_available idle_seconds reason samples no_return "
                           "probability_by_wake expected_paid_seconds_saved expected_wall_seconds_saved "
-                          "conditional_return_seconds break_even_idle_if_certain")
+                          "conditional_return_seconds break_even_idle_if_certain "
+                          "evaluated_idle_seconds outcomes_by_wake "
+                          "expected_paid_seconds_bounds expected_wall_seconds_bounds")
                 primary["lease"] = dict(idle_seconds=lease["idle_seconds"],
                                         submission_to_worker_seconds=lease["queue"],
                                         reusable_setup_seconds=lease["setup"],

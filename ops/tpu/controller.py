@@ -80,12 +80,24 @@ def lease_history(scope):
             continue
         launch = key.split("/")[1]
         result = fetch("result", launch=launch, revision=header["sha"])
-        if not result or not result.get("ok") or result.get("launch") != launch:
-            # An observed preemption, unavailable worker or failed rollout
-            # precludes a same-price availability assumption in this window.
-            return []
-        if result.get("lease", {}).get("scope") == scope:
-            records.append(result["lease"])
+        if result and result.get("launch") != launch:
+            raise ValueError("Lease belongs to a different launch")
+        # A worker can terminate before writing its result or before
+        # provisioning the environment. Its submission is still demand.
+        record = (result or {}).get("lease") or {}
+        if record and record.get("scope") != scope:
+            raise ValueError("Lease and worker environments disagree")
+        if not record:
+            record = {"submitted": header.get("submitted")}
+        if result and result.get("ok") is False:
+            # Preserve useful earlier tasks. Only a failed first task
+            # or a failed return to an empty queue informs a gap price.
+            gaps = record.get("empty", ())
+            if not result.get("case_index") and "work" not in record:
+                record.update(failed=True, elapsed_seconds=result.get("elapsed_seconds"))
+            elif gaps and "delay" in gaps[-1] and "work" not in gaps[-1]:
+                gaps[-1].update(failed=True, elapsed_seconds=result.get("elapsed_seconds"))
+        records.append(record)
     return records
 
 

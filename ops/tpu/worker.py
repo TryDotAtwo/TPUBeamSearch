@@ -392,7 +392,8 @@ def run(sha, bucket, launch, *, policy=None):
                      for path in ("ops/tpu/runtime.sh", "pyproject.toml", "setup.py", "setup.cfg"))
 
     try:
-        send(bucket, launch, "started", {"sha": sha, "lease_scope": policy.get("scope")})
+        send(bucket, launch, "started", {"sha": sha, "lease_scope": policy.get("scope"),
+                                         "submitted": policy.get("submitted")})
         git = shutil.which("git") if policy else None
         checkout(sha)
         original = contract()
