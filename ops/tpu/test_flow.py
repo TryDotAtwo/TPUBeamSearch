@@ -13,6 +13,7 @@ with patch.dict(os.environ, {
     import controller
     import metrics
     import worker
+    import lease
 
 
 class RecoveryTest(unittest.TestCase):
@@ -35,16 +36,37 @@ class RecoveryTest(unittest.TestCase):
             for command in (queue, vm):
                 self.assertEqual(command[command.index("delete") + 1], controller.NAME)
 
-    def test_one_install_and_cache_then_late_failure_keeps_verified_prefix(self):
+    def test_reuse_then_resync_and_late_failure_keeps_verified_prefix(self):
         first = dict(star_positions=4, beam=7, depth=3, verify_frontier=True)
         request = dict(workload="portable", case=first, followups=[dict(first, star_copies=2)])
-        extra = dict(launch=controller.NAME, source=controller.SHA, index=2,
+        extra = dict(launch=controller.NAME, source=controller.SHA, index=2, sync=True,
                      case=dict(beam=1000, depth=6, row=40, scramble=20, seed=0))
+        new = "b" * 40
+        replies = [extra, [dict(sha=new)], extra, dict(status="ahead")]
         writes, commands = {}, []
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dest = root / "public"
             dest.mkdir()
+            # Real sparse Git fetches on an isolated local origin. The
+            # package version stays fixed across the two source commits.
+            origin = root / "origin"
+            origin.mkdir()
+            execute = worker.subprocess.run
+            def git(*args):
+                return execute(["git", *args], cwd=origin, check=True, text=True,
+                               capture_output=True).stdout.strip()
+            git("init", "-q")
+            git("config", "uploadpack.allowfilter", "true")
+            (origin / "ops/tpu").mkdir(parents=True)
+            (origin / "ops/tpu/request.json").write_text(json.dumps(request))
+            (origin / "src").mkdir()
+            refs = {}
+            for pin in (controller.SHA, new):
+                (origin / "src/code.py").write_text(f'REVISION = "{pin}"')
+                git("add", ".")
+                git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "change")
+                refs[pin] = git("rev-parse", "HEAD")
 
             def send(bucket, launch, name, data):
                 self.assertEqual(launch, controller.NAME)
@@ -53,10 +75,14 @@ class RecoveryTest(unittest.TestCase):
 
             def run(cmd, **options):
                 commands.append(cmd)
-                if cmd[0] == "tar":
-                    path = options["cwd"] / "ops/tpu/request.json"
-                    path.parent.mkdir(parents=True)
-                    path.write_text(json.dumps(request))
+                if cmd[0] == worker.shutil.which("git"):
+                    local = [refs.get(a, a) for a in cmd]
+                    if cmd[1] == "remote":
+                        local[-1] = origin.as_uri()
+                    return execute(local, **options)
+                if cmd[1:3] == ["pip", "install"]:
+                    pin = new if "--reinstall" in cmd else controller.SHA
+                    self.assertEqual((options["cwd"] / "src/code.py").read_text(), f'REVISION = "{pin}"')
                 if "--output" not in cmd:
                     return
                 if "cube555" in cmd:
@@ -78,16 +104,21 @@ class RecoveryTest(unittest.TestCase):
             with (patch.object(worker.tempfile, "mkdtemp", return_value=tmp),
                   patch.object(worker.subprocess, "run", side_effect=run),
                   patch.object(worker, "send", side_effect=send),
-                  patch.object(worker, "urlopen", return_value=io.BytesIO(json.dumps(extra).encode())) as read):
-                worker.run(controller.SHA, "no-bucket", controller.NAME)
+                  patch.object(worker, "urlopen", side_effect=[
+                      io.BytesIO(json.dumps(response).encode()) for response in replies]) as read):
+                worker.run(controller.SHA, "no-bucket", controller.NAME, policy={"idle": 0})
             self.assertEqual(list(writes), ["started", "case-0", "case-1", "result"])
             self.assertEqual(writes["result"]["error"], "CalledProcessError")
             self.assertEqual(writes["result"]["case_index"], 2)
-            self.assertEqual(read.call_count, 1)
-            self.assertIn("/" + controller.NAME + "/2.json?", read.call_args.args[0].full_url)
+            self.assertEqual(writes["result"]["case_source"], new)
+            self.assertIn("/" + controller.NAME + "/2.json?", read.call_args_list[0].args[0].full_url)
+            self.assertIn("/compare/" + controller.SHA + "..." + new, read.call_args.args[0].full_url)
             self.assertEqual([c[-1] for c in commands if c[0] == "bash"],
                              ["--without-torch", "--torch-only"])
-            self.assertEqual(sum(c[1:3] == ["pip", "install"] for c in commands), 1)
+            installs = [c for c in commands if c[1:3] == ["pip", "install"]]
+            self.assertEqual(len(installs), 2)
+            self.assertIn("--reinstall", installs[1])
+            self.assertEqual(installs[0][0], installs[1][0])
             calls = [c for c in commands if "--cache-dir" in c]
             self.assertEqual(len(calls), 3)
             self.assertEqual(len({c[c.index("--cache-dir") + 1] for c in calls}), 1)
@@ -114,6 +145,44 @@ class RecoveryTest(unittest.TestCase):
             with patch.object(worker, "urlopen", return_value=io.BytesIO(json.dumps(invalid).encode())):
                 self.assertEqual(worker.next_case(controller.NAME, controller.SHA, 1, 60),
                                  (None, "rejected"))
+
+    def test_empty_queue_uses_mature_windows_and_one_shared_allowance(self):
+        def launch(start, end):
+            return dict(submitted=start, setup=30., queue=10., work=40., empty=[dict(at=end)])
+
+        # Two arrivals after 5 s, one absent, one window still open.
+        records = [launch(0, 100), launch(105, 200), launch(205, 300), launch(500, 595)]
+        rows = lease.return_samples(records, now=600, horizon=20)
+        self.assertEqual([x[0] for x in rows], [5, 5, None])
+        limits = dict(idle_left=20, time_left=100, lookup=1, current_setup=30)
+        action = lease.decide(rows, spent=0, **limits)
+        self.assertEqual(action["action"], "keep")
+        self.assertEqual(action["probability_by_wake"], 2/3)
+        self.assertEqual(action["expected_paid_seconds_saved"], 14)
+        # 2/3 * 9 == 6. A return-only estimate would buy this idle.
+        for changes in (dict(current_setup=9), dict(time_left=45), dict(idle_left=5)):
+            self.assertEqual(lease.decide(rows, spent=0, **(limits | changes))["action"], "release")
+        self.assertEqual(lease.decide(rows, spent=5, **limits)["action"], "release")
+        self.assertEqual(lease.decide([], spent=0, **limits)["action"], "release")
+
+        session = lease.Session(dict(idle=6, samples=rows), born=0, setup=30)
+        clock = [0.]
+        def advance(dt):
+            clock[0] += dt
+
+        def read(remaining):
+            if not clock[0]:
+                return None, "empty"
+            advance(1.)
+            return "ready", "queued"
+
+        with (patch.object(lease.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(lease.time, "sleep", side_effect=advance)):
+            self.assertEqual(session.following(read, 100, 1), ("ready", "queued"))
+            self.assertEqual(session.left, 0)
+            session.completed(40)
+            self.assertEqual(session.following(lambda _: (None, "empty"), 100, 1), (None, "empty"))
+            self.assertEqual(clock[0], 6)
 
     def test_candidate_failure_keeps_control_private_fields_out(self):
         with tempfile.TemporaryDirectory() as temp:

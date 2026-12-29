@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,8 +55,9 @@ def send(bucket, run, name, data):
 
 # One deadline for the whole Cloud TPU allocation. Queue wait is separate.
 ACTIVE_SECONDS = 56 * 60
-_QUEUE = ("https://api.github.com/repos/TryDotAtwo/TPUBeamSearch/contents/"
-          "ops/tpu/queue/{launch}/{index}.json?ref=codex%2Ftpu-remote-20261226")
+_API = "https://api.github.com/repos/TryDotAtwo/TPUBeamSearch"
+_BRANCH = "codex/tpu-remote-20261226"
+_LOOKUP = 8  # Existing GET timeout, included in each additional idle decision.
 
 
 def graph_case(spec):
@@ -114,24 +117,43 @@ def planned_cases(request):
 
 
 def next_case(launch, sha, index, remaining):
-    """One read at the boundary. A missing case ends the allocation immediately."""
-    url = _QUEUE.format(launch=launch, index=index)
+    """Read data only. A sync can select only a commit on the trusted branch."""
+    path = f"ops/tpu/queue/{launch}/{index}.json"
+    deadline = time.monotonic() + min(_LOOKUP, remaining)
+
+    def read(url, raw=False):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("No time for another queue read")
+        headers = {"Accept": "application/vnd.github.raw+json"} if raw else {}
+        with urlopen(Request(_API + url, headers=headers), timeout=left) as stream:
+            return json.load(stream)
+
+    item = None
     try:
-        # The controller owns the lease. No provider credentials are
-        # forwarded to GitHub and this endpoint never supplies executable code.
-        with urlopen(Request(url, headers={"Accept": "application/vnd.github.raw+json"}),
-                     timeout=min(8, remaining)) as stream:
-            item = json.load(stream)
-        if (not isinstance(item, dict) or set(item) != {"launch", "source", "index", "case"}
+        item = read(f"/contents/{path}?" + urlencode({"ref": _BRANCH}), raw=True)
+        if (not isinstance(item, dict) or set(item) - {"launch", "source", "index", "case", "sync"}
+                or type(item.get("sync", False)) is not bool
                 or item["launch"] != launch or item["source"] != sha
                 or type(item["index"]) is not int or item["index"] != index):
             raise ValueError("Continuation belongs to a different job")
-        return continuation(item["case"]), "queued"
+        spec = continuation(item["case"])
+        revision = None
+        if item.get("sync"):
+            # Never accept code, an arbitrary ref, or a URL from this file.
+            # Bind the job to its own change, not an unrelated later HEAD.
+            commits = read("/commits?" + urlencode({"sha": _BRANCH, "path": path, "per_page": 1}))
+            revision = commits[0]["sha"]
+            if (not re.fullmatch("[0-9a-f]{40}", revision)
+                    or read(f"/contents/{path}?ref={revision}", raw=True) != item
+                    or read(f"/compare/{sha}...{revision}?per_page=1")["status"] != "ahead"):
+                raise ValueError("Queue change is outside the trusted launch history")
+        return (spec, revision), "queued"
     except HTTPError as err:
-        return None, "empty" if err.code == 404 else "unavailable"
+        return None, "empty" if err.code == 404 and item is None else "unavailable"
     except (OSError, URLError):
         return None, "unavailable"
-    except (ValueError, TypeError, RecursionError):
+    except (ValueError, TypeError, RecursionError, IndexError, KeyError):
         return None, "rejected"
 
 
@@ -316,7 +338,10 @@ def portable_case(spec, *, root, runtime, repo, work, python, sha, bucket, launc
     receipt.update(ok=True, stage="complete")
 
 
-def run(sha, bucket, launch):
+def run(sha, bucket, launch, *, policy=None):
+    policy = policy or {}
+    born = time.time()
+    session = None
     root = Path(tempfile.mkdtemp(prefix="tpubs-"))
     repo = root / "repo"
     work = root / "cube"
@@ -326,7 +351,7 @@ def run(sha, bucket, launch):
     deadline = session_start + ACTIVE_SECONDS
     receipt = {"sha": sha, "launch": launch, "ok": False, "arms": {}}
 
-    def step(name, cmd, seconds, **kw):
+    def step(name, cmd, seconds=120, **kw):
         receipt["stage"] = name
         with (root / (name + ".log")).open("wb") as out:
             remaining = deadline - time.monotonic()
@@ -335,21 +360,50 @@ def run(sha, bucket, launch):
             subprocess.run(cmd, check=True, cwd=kw.pop("cwd", repo), timeout=min(seconds, remaining),
                            stdout=out, stderr=subprocess.STDOUT, **kw)
 
-    try:
-        send(bucket, launch, "started", {"sha": sha})
+    def checkout(revision):
+        # Keep the object database in this private allocation. A code
+        # update fetches missing objects and checks out a clean worktree.
+        if git:
+            if not (repo / ".git").exists():
+                step("init", [git, "init", "--quiet"])
+                step("origin", [git, "remote", "add", "origin",
+                                 "https://github.com/TryDotAtwo/TPUBeamSearch.git"])
+                step("filter", [git, "config", "remote.origin.promisor", "true"])
+                step("sparse_init", [git, "sparse-checkout", "init", "--cone"])
+                step("sparse", [git, "sparse-checkout", "set", "src", "ops/tpu", "examples"])
+            step("fetch", [git, "fetch", "--no-tags", "--filter=blob:none",
+                           "--depth=1", "origin", revision], 240)
+            step("checkout", [git, "checkout", "--detach", "--force", revision], 240)
+            step("clean_build", [git, "clean", "-fdx", "--", "build", "src"], 120)
+            return
         step("source", ["curl", "--proto", "=https", "--proto-redir", "=https",
                         "-fsSL", "--retry", "2", "--max-time", "100",
-                        f"https://codeload.github.com/TryDotAtwo/TPUBeamSearch/tar.gz/{sha}",
+                        f"https://codeload.github.com/TryDotAtwo/TPUBeamSearch/tar.gz/{revision}",
                         "-o", str(root / "source.tgz")], 240)
         step("unpack", ["tar", "-xzf", str(root / "source.tgz"),
                         "--no-same-owner", "--strip-components=1"], 120)
+
+    def contract():
+        return tuple((repo / path).read_bytes() if (repo / path).is_file() else None
+                     for path in ("ops/tpu/runtime.sh", "pyproject.toml", "setup.py", "setup.cfg"))
+
+    try:
+        send(bucket, launch, "started", {"sha": sha, "lease_scope": policy.get("scope")})
+        git = shutil.which("git") if policy else None
+        checkout(sha)
+        original = contract()
         request = json.loads((repo / "ops/tpu/request.json").read_text())
         cases = planned_cases(request) if request.get("workload") == "portable" else []
         have_torch = not cases or not graph_case(cases[0])
         environment = ["bash", "ops/tpu/runtime.sh", str(root)]
+        before_environment = time.monotonic()
         step("environment", environment if have_torch else environment + ["--without-torch"], 420)
+        env_seconds = time.monotonic() - before_environment
         command = [str(root / "venv/bin/python"), "-B", "ops/tpu/paired.py"]
         if request.get("workload") == "portable":
+            sys.path.insert(0, str(repo / "ops/tpu"))
+            from lease import Session
+            session = Session(policy, born=born, setup=env_seconds)
             uv = str(root / "tools/bin/uv")
             python = str(root / "venv/bin/python")
             step("wheel", [uv, "pip", "install", "--python", python, "--no-deps", "."],
@@ -357,12 +411,24 @@ def run(sha, bucket, launch):
             runtime = root
             index = 0
             spec = cases[0]
+            installed = revision = sha
             while True:
                 receipt.update(case_index=index, case=spec,
                                session_offset_seconds=started - session_start)
                 if index:
                     root = runtime / f"case-{index}"
                     root.mkdir()
+                    if revision and revision != installed:
+                        if not git:
+                            repo = root / "repo"
+                            repo.mkdir()
+                        checkout(revision)
+                        if contract() != original:
+                            raise RuntimeError("Incompatible TPU runtime or wheel contract")
+                        step("rewheel", [uv, "pip", "install", "--python", python,
+                                         "--reinstall", "--no-deps", "."], 180,
+                             env=dict(os.environ, UV_CACHE_DIR=str(runtime / "uv-cache")))
+                        installed = revision
                     if spec.get("profile"):
                         for directory in ("tools", "uv-cache"):
                             (root / directory).symlink_to(runtime / directory, target_is_directory=True)
@@ -370,22 +436,26 @@ def run(sha, bucket, launch):
                         step("model_environment", ["bash", "ops/tpu/runtime.sh", str(runtime),
                                                    "--torch-only"], 420)
                         have_torch = True
+                receipt["case_source"] = installed
                 portable_case(spec, root=root, runtime=runtime, repo=repo, work=work, python=python,
                               sha=sha, bucket=bucket, launch=launch, started=started,
                               receipt=receipt, step=step)
                 if not receipt["ok"] or request.get("provisioning") == "observe-spot" or spec.get("score_only"):
                     return
+                session.completed(time.monotonic() - started)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     receipt["queue_end"] = "deadline"
                     return
                 if index + 1 < len(cases):
-                    following = cases[index + 1]
+                    following, revision = cases[index + 1], None
                 else:
-                    following, reason = next_case(launch, sha, index + 1, remaining)
-                    if following is None:
+                    queued, reason = session.following(
+                        lambda left: next_case(launch, sha, index + 1, left), deadline, _LOOKUP)
+                    if queued is None:
                         receipt["queue_end"] = reason
                         return
+                    following, revision = queued
                 # A durable prefix survives a later failure or preemption.
                 # Only the terminal object releases the controller.
                 receipt["elapsed_seconds"] = time.monotonic() - started
@@ -426,8 +496,10 @@ def run(sha, bucket, launch):
             receipt["exit"] = exc.returncode
     finally:
         receipt["elapsed_seconds"] = time.monotonic() - started
+        if session is not None:
+            receipt["lease"] = session.log
         send(bucket, launch, "result", receipt)
 
 
 if __name__ == "__main__":
-    run(*sys.argv[1:])
+    run(*sys.argv[1:], policy=globals().get("LEASE_POLICY"))

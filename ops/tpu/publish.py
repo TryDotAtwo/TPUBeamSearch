@@ -1,6 +1,7 @@
 """Publish only the validated reports selected for this Actions run, without a key file."""
 import hashlib
 import os
+import re
 from pathlib import Path
 from urllib.request import urlopen
 import json
@@ -35,6 +36,12 @@ def publish():
                 or (archive and doc.get("comparison") != "unpaired_control_candidate_incomplete")
                 or doc["run"] != "tpubs-gh-" + run_id + "-1" + suffix):
             raise ValueError("Artifact and Actions run differ")
+        for index, job in enumerate(doc.get("followups", ()), start=1):
+            if (not portable or job.get("case_index") != index or job.get("run") != doc["run"]
+                    or job.get("status") != "passed" or job.get("variant") != "search"
+                    or not re.fullmatch("[0-9a-f]{40}", job.get("source", ""))
+                    or (index <= len(request.get("followups", ())) and job["source"] != revision)):
+                raise ValueError("Unexpected follow-up result or installed source")
 
     if portable and request.get("case", {}).get("export_cache") and doc.get("cache_archive"):
         info = doc["cache_archive"]

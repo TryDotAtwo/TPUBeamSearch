@@ -10,6 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from lease import return_samples, seconds
 from worker import ACTIVE_SECONDS, planned_cases
 
 PROJECT = "tpubeamsearch"
@@ -60,10 +61,67 @@ STARTUP = WORK / "startup.sh"
 FLAGS = ["--project=" + PROJECT, "--zone=" + ZONE, "--quiet", "--async"]
 
 
-def render():
+def lease_history(scope):
+    """Use the existing short-lived private outbox. No new state or IAM."""
+    listing = OUTBOX + "?prefix=actions%2Ftpubs-gh-&fields=nextPageToken,items(name)"
+    page = listing
+    names = set()
+    while page:
+        data = get(page)
+        names.update(item["name"] for item in data.get("items", ()))
+        token = data.get("nextPageToken")
+        page = listing + "&pageToken=" + quote(token, safe="") if token else None
+    records = []
+    for key in sorted(names):
+        if not re.fullmatch(r"actions/tpubs-gh-\d+-1" + re.escape(SUFFIX) + r"/started\.json", key):
+            continue
+        header = get(OUTBOX + "/" + quote(key, safe="") + "?alt=media", optional=True)
+        if not header or header.get("lease_scope") != scope:
+            continue
+        launch = key.split("/")[1]
+        result = fetch("result", launch=launch, revision=header["sha"])
+        if not result or not result.get("ok") or result.get("launch") != launch:
+            # An observed preemption, unavailable worker or failed rollout
+            # precludes a same-price availability assumption in this window.
+            return []
+        if result.get("lease", {}).get("scope") == scope:
+            records.append(result["lease"])
+    return records
+
+
+def lease_policy(request, *, online):
+    """Provisioning authority and limits come only from the launch commit."""
+    idle = request.get("max_idle_seconds", 0)
+    if not seconds(idle) or idle > ACTIVE_SECONDS:
+        raise ValueError("idle allowance must fit within the original active deadline")
+    if (request.get("workload") != "portable" or request.get("case", {}).get("score_only")
+            or request.get("provisioning") == "observe-spot" or RUNTIME is None):
+        if idle:
+            raise ValueError("this worker cannot retain the allocation")
+        return {}
+    model = request.get("provisioning", "flex-start")
+    # Changing search code is allowed. Changing the image, dependency
+    # installation or packaging contract creates a different population.
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD:ops/tpu/runtime.sh",
+                                    "HEAD:pyproject.toml"], text=True).splitlines()
+    scope = [ZONE, TYPE, RUNTIME, model, *tree]
+    samples = []
+    # On Spot the next price and the probability of retaining this host
+    # are unobserved. Reuse ready tasks but buy no speculative idle time.
+    if online and idle and model == "flex-start":
+        try:
+            records = lease_history(scope)
+            samples = return_samples(records, time.time(), idle)
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError, subprocess.SubprocessError):
+            print("Incomplete lease history. No speculative idle.", flush=True)
+    return dict(scope=scope, samples=samples, idle=idle, submitted=time.time())
+
+
+def render(*, online=False):
     request = json.loads((BASE / "request.json").read_text())
     if request.get("followups"):
         planned_cases(request)  # Reject invalid work before provisioning.
+    policy = lease_policy(request, online=online)
     source = (BASE / "worker.py").read_text()
     compile(source, "worker.py", "exec")
     script = f"""#!/bin/bash
@@ -73,6 +131,7 @@ exec 9>/run/tpubs.lock
 flock -n 9 || exit 0
 mkdir /run/tpubs-once || exit 0
 python3 - {SHA} {BUCKET} {NAME} <<'TPUBS_PY'
+LEASE_POLICY = {policy!r}
 {source}
 TPUBS_PY
 """
@@ -535,7 +594,7 @@ def start():
     queue_minutes = request.get("queue_minutes", 10)
     if type(queue_minutes) is not int or not 1 <= queue_minutes <= 30:
         raise ValueError("Queue duration must fit the bounded workflow timeout")
-    render()
+    render(online=True)
     with MARKER.open("x") as marker:
         marker.write(SHA)
     subprocess.run([*create, "create", NAME, *FLAGS, "--node-id=" + NAME,

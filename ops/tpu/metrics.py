@@ -780,6 +780,11 @@ def portable_series(request, final, destination):
                 # envelope. Check its concrete request and actual result.
                 spec = continuation(receipt["case"])
             report = portable_result(receipt, destination, dict(request, case=spec))
+            revision = receipt.get("case_source", SHA)
+            if (not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision)
+                    or (index < len(planned) and revision != SHA)):
+                raise ValueError("Unexpected installed revision")
+            report["source"] = revision
             report["case_index"] = index
             report["environment_reused"] = index > 0
             report["session_offset_seconds"] = receipt.get("session_offset_seconds", 0)
@@ -804,6 +809,16 @@ def portable_series(request, final, destination):
             complete = (last is not None and len(accepted) == last + 1
                         and len(accepted) >= len(planned) and final.get("queue_end") != "rejected")
             primary["session_complete"] = complete
+            lease = final.get("lease", {}) if final else {}
+            if lease:
+                fields = ("action stop_available idle_seconds reason samples no_return "
+                          "probability_by_wake expected_paid_seconds_saved expected_wall_seconds_saved "
+                          "conditional_return_seconds break_even_idle_if_certain")
+                primary["lease"] = dict(idle_seconds=lease["idle_seconds"],
+                                        submission_to_worker_seconds=lease["queue"],
+                                        reusable_setup_seconds=lease["setup"],
+                                        decisions=[select(d, fields) for gap in lease["empty"]
+                                                   for d in gap["decisions"]])
             if complete:
                 primary["session_seconds"] = (accepted[-1]["session_offset_seconds"] +
                                               accepted[-1]["elapsed_seconds"])

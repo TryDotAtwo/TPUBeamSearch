@@ -2,6 +2,7 @@
   "mode": "prepare",
   "project_number": "",
   "workload": "portable",
+  "max_idle_seconds": 0,
   "case": {
     "star_positions": 256,
     "star_copies": 2,
