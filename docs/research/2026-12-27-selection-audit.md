@@ -1,5 +1,17 @@
 # How TPUBeamSearch makes a decision on an unfamiliar target
 
+## Working objective
+
+Make the ordinary TPUBeamSearch session choose an exact execution plan for the requested search. Minimize the time until the caller gets a usable result, including graph analysis, plan selection, compilation, probes, data movement, search, committed history, recovery and requested output. Public callers should be able to supply a graph and a search task without tuning for a particular TPU.
+
+* Preserve the MultiGPUBeamSearch contract from S1 through S5. On fixed keys and the same rank layout, compare ordered winners, tie provenance, parent links and replay. Keep exact A/B deduplication, request 2, pre-write reservation for local and incoming candidates, surplus-only balancing, stop and rollback. Report numerical scorer differences separately.
+* Discover useful structure from the graph and allowed operations. Prove when symmetries, bases, encodings, sparse expansion or compact provenance preserve the first consumer and every externally visible result. Retain an exact fallback. Audit candidate generation, rejection, ranking, cache scope and execution for hidden selection by benchmark or device identity.
+* Choose the algorithm and layout jointly from the available resources. Follow a logical operation through scalar, vector and matrix work, tile layouts, live buffers, DMA, topology and the slowest participating rank. Distinguish compiler evidence about registers and memory from source estimates. Recheck resource feasibility on the current hardware.
+* Make decisions under uncertainty throughout the search for a plan. Update applicable evidence as ordinary work completes. Compare the expected saving over the remaining work with the full cost of learning, including compilation, recovery and rental. Use bounds when the data cannot justify a probability model. Derive every exclusion, cutoff, weight, prior and stopping rule from the contract, mathematics, resources or applicable observations.
+* Report time to result, warmed layer time and capacity separately. Reuse applicable checks. Select a new measurement only to resolve a material uncertainty. Maintain the project target of at least twice the ready-layer throughput of the paired participant implementation under comparable conditions. Keep useful throughput relative to hardware peak distinct from numerical agreement and solution quality. Preserve a simple public launcher and a working eight-chip Cube555 notebook with verified cache reuse and a cold fallback. Distinguish Google Cloud evidence from actual Kaggle execution.
+
+## Scope of the original audit
+
 27 December 2026. Scope is the ordinary single-host permutation API, including its Cube555 launcher, one rank per addressable JAX device. Historical gates and the experimental switches are evidence for their stated domains. A kernel name containing a graph or device name is not evidence that the planner recognizes that example.
 
 ## What changes a decision
