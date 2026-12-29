@@ -112,6 +112,16 @@ def capacity_failure_kind(exc):
     return type(exc).__name__
 
 
+def _terminal_signature(searches):
+    """Comparable outcomes, including committed work but no timings or paths on disk."""
+    rows = [(s["status"], s["paths"], s["counts"], s.get("depth"),
+             s.get("replayed"), s.get("attempted_by_rank"),
+             s.get("first_full_depth"), s.get("full_transitions"),
+             [(layer.get("status"), layer.get("counts"), layer.get("consumed_rings"))
+              for layer in s.get("layers", ())]) for s in searches]
+    return _key(rows)
+
+
 def _producer(plan):
     # Equal physical score rows may consume different CSR parent intervals.
     cache = getattr(plan, "collector_cache", None)
@@ -602,11 +612,7 @@ class DeliveryEvidence:
         identity = self._attempt(plan, tasks)
         # On a stop the accepted history can be empty. Include the actual
         # rank counts of hits and, when timed, the completed logical rings.
-        signature = _key([(s["status"], s["paths"], s["counts"], s.get("depth"),
-                           s.get("replayed"), s.get("attempted_by_rank"),
-                           s.get("first_full_depth"), s.get("full_transitions"),
-                           [(layer.get("status"), layer.get("counts"), layer.get("consumed_rings"))
-                            for layer in s.get("layers", ())]) for s in searches])
+        signature = _terminal_signature(searches)
         if checked:
             links = _key([s["verification"]["layers"] for s in searches])
             outcome = f"{signature}:{links}"
@@ -675,11 +681,11 @@ class GatherEvidence:
         self.baseline = baseline
         self.alternative = "words" if baseline == "aligned" else "aligned"
         self.decision = dict(method="configured", selected=baseline)
-        self._forecast = None
+        self._forecast = self._measured = None
         self.sample = isinstance(target, str) and target.startswith(_FIRST_READY)
         if (target and baseline in ("aligned", "words") and plan.frontier_arena_count == 1
                 and plan.rings_per_consume > 1):
-            self.key = (target, baseline, horizon, plan.beam_width, plan.rank_count, plan.shard_count,
+            self.key = (target, baseline, plan.beam_width, plan.rank_count, plan.shard_count,
                         plan.bank_capacity, plan.parents_per_slot, plan.rings_per_consume,
                         plan.frontier_capacity, plan.final_chunk_width, plan.s3_peer_batch_size,
                         _producer(plan), implementation)
@@ -691,6 +697,12 @@ class GatherEvidence:
             return False
 
     def _scope(self, task, depth):
+        # The horizon affects termination and peak history, never the read kernel.
+        # Keep the original full-request identity for older caches.
+        request = (*self.key[:2], self.horizon, *self.key[2:])
+        return _key([request, task, depth])
+
+    def _kernel(self, task, depth):
         return _key([self.key, task, depth])
 
     def remember_work(self, task, start, search):
@@ -707,37 +719,49 @@ class GatherEvidence:
                 or type(full) is not int or not 0 <= full <= self.horizon - depth):
             return False
         problem = _key(np.asarray(start).tolist())
+        signature = (_terminal_signature([search])
+                     if search.get("paths") is not None and "counts" in search
+                     and search.get("replayed") == len(search["paths"]) else "")
         try:
             self.work_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.work_path, timeout=0)) as db, db:
                 db.execute("""CREATE TABLE IF NOT EXISTS full_work (
                     scope TEXT, problem TEXT, calls INTEGER, transitions INTEGER,
                     PRIMARY KEY (scope, problem))""")
-                db.execute("""INSERT INTO full_work VALUES (?,?,1,?)
+                if not any(c[1] == "signature" for c in db.execute("PRAGMA table_info(full_work)")):
+                    db.execute("ALTER TABLE full_work ADD COLUMN signature TEXT")
+                db.execute("""INSERT INTO full_work(scope, problem, calls, transitions, signature)
+                              VALUES (?,?,1,?,?)
                               ON CONFLICT(scope,problem) DO UPDATE SET
-                              calls=calls+1, transitions=transitions+excluded.transitions""",
-                           (self._scope(task, depth), problem, full))
+                              calls=calls+1, transitions=transitions+excluded.transitions,
+                              signature=CASE WHEN signature=excluded.signature THEN signature ELSE '' END""",
+                           (self._scope(task, depth), problem, full, signature))
             return True
         except (OSError, sqlite3.Error):
             return False
 
-    def _exposures(self, scope, depth):
+    def _exposures(self, scope, depth, requested):
         if not self.work_path.is_file():
-            return {}
+            return {}, None
         with closing(sqlite3.connect(self.work_path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='full_work'").fetchone():
-                return {}
-            rows = db.execute("SELECT problem, calls, transitions FROM full_work WHERE scope=?",
+            fields = {c[1] for c in db.execute("PRAGMA table_info(full_work)")}
+            if not fields:
+                return {}, None
+            sig = "signature" if "signature" in fields else "NULL"
+            rows = db.execute(f"SELECT problem, calls, transitions, {sig} FROM full_work WHERE scope=?",
                               (scope,)).fetchall()
         plan = self.plan
         windows = plan.beam_width // (plan.rank_count * plan.parents_per_slot * plan.rings_per_consume)
         by_start = {}
-        for problem, calls, transitions in rows:
+        previous = None
+        for problem, calls, transitions, signature in rows:
+            if problem == requested:
+                previous = signature
             if (type(calls) is not int or calls < 1 or type(transitions) is not int
                     or not 0 <= transitions <= calls * (self.horizon - depth)):
                 raise ValueError("invalid terminal work history")
             by_start[problem] = windows * transitions / calls
-        return by_start
+        return by_start, previous
 
     def _record_limit(self, task, depth, kind, problem="", budget=0):
         if not self.key:
@@ -750,7 +774,8 @@ class GatherEvidence:
                     PRIMARY KEY(scope,kind,problem))""")
                 db.execute("""INSERT INTO reader_limits VALUES (?,?,?,?)
                     ON CONFLICT DO UPDATE SET budget=MAX(budget,excluded.budget)""",
-                    (self._scope(task, depth), kind, problem, budget))
+                    (self._kernel(task, depth) if kind == "measured" else self._scope(task, depth),
+                     kind, problem, budget))
         except (OSError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
 
@@ -769,7 +794,7 @@ class GatherEvidence:
         the available window timings on that start's recorded work, using
         the cross-start projection only when that work is unknown.
         """
-        self._forecast = None
+        self._forecast = self._measured = None
         if not self.key:
             return False
         budget = self.plan.device_memory_budget_bytes
@@ -779,6 +804,7 @@ class GatherEvidence:
                 return False
             requested = None if start is None else _key(np.asarray(start).tolist())
             scope = self._scope(task, depth)
+            work, terminal = self._exposures(scope, depth, requested)
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
                 veto = set()
                 if db.execute("PRAGMA table_info(reader_limits)").fetchone():
@@ -786,6 +812,12 @@ class GatherEvidence:
                         """SELECT kind FROM reader_limits WHERE scope=? AND
                         (problem='' OR problem=?) AND (budget=0 OR budget>=?)""",
                         (scope, requested, budget or 0)))
+                    # A change in the caller's depth cap is not a new input
+                    # to the same measurement on the first complete window.
+                    if requested is not None and db.execute(
+                            "SELECT 1 FROM reader_limits WHERE scope=? AND kind='measured' AND problem=?",
+                            (self._kernel(task, depth), requested)).fetchone():
+                        veto.add("measured")
                 if "switch_oom" in veto or "disagreement" in veto:
                     self.decision["method"] = "reader_rejected"
                     return False
@@ -794,12 +826,28 @@ class GatherEvidence:
                 fields = {r[1] for r in db.execute("PRAGMA table_info(priced_windows)")}
                 paid = ("CASE WHEN COUNT(paid)=COUNT(*) THEN AVG(paid) END"
                         if "paid" in fields else "NULL")
-                rows = db.execute(f"""
-                    SELECT regime, problem, AVG(net), AVG(gain), AVG(build), MIN(peak), MAX(peak), {paid}
-                    FROM priced_windows WHERE scope = ? GROUP BY regime, problem
-                """, (scope,)).fetchall()
-            work = self._exposures(scope, depth)
-            matched = [row for row in rows if row[1] == requested]
+                query = f"""SELECT regime, problem, AVG(net), AVG(gain), AVG(build),
+                                  MIN(peak), MAX(peak), {paid} FROM priced_windows WHERE """
+                group = " GROUP BY regime, problem"
+                condition, params = "scope=?", (scope,)
+                # Pool per-window costs across horizons only when we can
+                # replace their net gains with this request's terminal work.
+                # Repeated cases still have one vote per cache regime.
+                if "kernel" in fields and requested in work and budget is not None and not self.sample:
+                    condition += " OR kernel=?"
+                    params += (self._kernel(task, depth),)
+                rows = db.execute(query + condition + group, params).fetchall()
+                matched = [row for row in rows if row[1] == requested]
+                if rows and not matched and terminal and "measured" in veto:
+                    # A device-checked window can update its own start after
+                    # an identical ordinary completion. It never trains a
+                    # different input or supplies the first calibration.
+                    private = _key([scope, requested, terminal])
+                    extra = db.execute(query + "scope=? AND problem=?" + group,
+                                       (private, requested)).fetchall()
+                    if extra:
+                        self.decision["same_input_window"] = True
+                        rows.extend(extra)
             if matched:
                 self.decision["conditioned_on_start"] = True
                 if {r[0] for r in matched} != {r[0] for r in rows}:
@@ -861,7 +909,7 @@ class GatherEvidence:
                 forecast = next_paired_probe(comparisons, work[requested])
                 self.decision["probe_forecast"] = {k: asdict(v) for k, v in forecast.items()}
                 if all(x.net_value > 0 for x in forecast.values()):
-                    self._forecast = (task, depth, requested, forecast)
+                    self._forecast = (task, depth, requested, forecast, terminal)
             return adopt
         except (OSError, ValueError, TypeError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
@@ -876,7 +924,7 @@ class GatherEvidence:
         from .beam_decision import ReaderMismatch
         if self._forecast is None:
             raise ValueError("no priced reader comparison")
-        task, depth, requested, forecast = self._forecast
+        task, depth, requested, forecast, terminal = self._forecast
         self._forecast = None
         try:
             result = compare()
@@ -899,9 +947,11 @@ class GatherEvidence:
         adopt = all(value > 0 for value in updated.values())
         self.decision.update(method="one_step_probe", selected=self.alternative if adopt else self.baseline,
                              updated_gain_per_window=updated, paid_seconds=result["tuning_seconds"])
-        # A window check alone may prevent repeat spending. Only a completed
-        # verified request can supply a transferable performance observation.
+        # Do not pay twice. Only an audited request can train another
+        # input. A local update also needs a prior matching terminal.
         self._record_limit(task, depth, "measured", requested)
+        if terminal:
+            self._measured = (task, depth, requested, terminal)
         return adopt, dict(result, input_depth=depth, selected=self.decision["selected"])
 
     def observe(self, task, start, search, choice, devices):
@@ -910,13 +960,29 @@ class GatherEvidence:
         if (not self.key or choice.get("selected") not in ("aligned", "words")
                 or choice.get("checked_rows") != rows or rows > plan.beam_width
                 or search.get("status") not in ("depth_limit", "stop", "exhausted")
-                or search.get("history_mode") != "ram" or "verification" not in search):
+                or search.get("history_mode") != "ram"):
             return False
         depth = choice["input_depth"]
-        sizes = [1] + [layer["count"] for layer in search["verification"]["layers"]]
-        if not 0 <= depth < len(sizes) or sizes[depth] != plan.beam_width:
-            return False
-        full = sum(a == b == plan.beam_width for a, b in zip(sizes[depth:], sizes[depth+1:]))
+        problem = _key(np.asarray(start).tolist())
+        scope = self._scope(task, depth)
+        verified = "verification" in search
+        if verified:
+            self._measured = None
+            sizes = [1] + [layer["count"] for layer in search["verification"]["layers"]]
+            if not 0 <= depth < len(sizes) or sizes[depth] != plan.beam_width:
+                return False
+            full = sum(a == b == plan.beam_width for a, b in zip(sizes[depth:], sizes[depth+1:]))
+        else:
+            pending, self._measured = self._measured, None
+            if (pending is None or pending[:3] != (task, depth, problem)
+                    or search.get("first_full_depth") != depth or "counts" not in search
+                    or "paths" not in search or search.get("replayed") != len(search["paths"])):
+                return False
+            if _terminal_signature([search]) != pending[3]:
+                self._record_limit(task, depth, "disagreement", problem)
+                return False
+            full = search["full_transitions"]
+            scope = _key([scope, problem, pending[3]])
         windows = full * (plan.beam_width // rows)
         if choice.get("baseline", "words") != self.baseline:
             return False
@@ -933,22 +999,24 @@ class GatherEvidence:
         hits = events.get("cache_hits", 0)
         regime = "cold" if not hits else (
             "hits" if hits == events.get("compile_requests_use_cache") else "mixed")
-        problem = _key(np.asarray(start).tolist())
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
                 db.execute("""CREATE TABLE IF NOT EXISTS priced_windows
                     (scope TEXT, problem TEXT, regime TEXT, net REAL, gain REAL, build REAL, peak INTEGER)""")
-                if not any(c[1] == "paid" for c in db.execute("PRAGMA table_info(priced_windows)")):
+                fields = {c[1] for c in db.execute("PRAGMA table_info(priced_windows)")}
+                if "paid" not in fields:
                     db.execute("ALTER TABLE priced_windows ADD COLUMN paid REAL")
+                if "kernel" not in fields:
+                    db.execute("ALTER TABLE priced_windows ADD COLUMN kernel TEXT")
                 paid = choice.get("tuning_seconds")
                 if paid is not None and (not isfinite(paid) or paid <= 0 or paid < build):
                     return False
-                scope = self._scope(task, depth)
+                kernel = self._kernel(task, depth) if verified and not self.sample else None
                 db.execute("""INSERT INTO priced_windows
-                    (scope, problem, regime, net, gain, build, peak, paid) VALUES (?,?,?,?,?,?,?,?)""",
-                    (scope, problem, regime, net, gain, build, max(peaks), paid))
-                if (plan.device_memory_budget_bytes is not None and
+                    (scope, problem, regime, net, gain, build, peak, paid, kernel) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (scope, problem, regime, net, gain, build, max(peaks), paid, kernel))
+                if (verified and plan.device_memory_budget_bytes is not None and
                         db.execute("PRAGMA table_info(reader_limits)").fetchone()):
                     if choice["selected"] == self.alternative:
                         db.execute("""DELETE FROM reader_limits WHERE scope=? AND

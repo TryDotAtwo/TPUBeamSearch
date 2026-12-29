@@ -836,8 +836,8 @@ def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(t
     # per unit. One more draw moves the mean to -1/3 or +1/3. Only the
     # latter would switch. At 48 units the expected saving (8 s) is
     # exactly the price of compiling, checking and timing the pair.
-    def prior(budget=124):
-        return GatherEvidence(tmp_path, "adaptive", replace(base, device_memory_budget_bytes=budget), 26)
+    def prior(budget=124, *, horizon=26):
+        return GatherEvidence(tmp_path, "adaptive", replace(base, device_memory_budget_bytes=budget), horizon)
 
     calibrated = dict(observed, baseline="words", tuning_seconds=8., build_seconds={"aligned": 1.})
     terminal = dict(search, verification=dict(layers=[dict(count=513)] * 26))
@@ -850,6 +850,28 @@ def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(t
         choice = prior()
         choice.select(0, 1, start=[vertex])
         assert not choice.probe_due  # measured, break-even, early stop or unknown exposure
+    # A longer depth cap reuses prices for the same read program only.
+    # It needs its own terminal work and cannot inherit 50 windows.
+    longer = prior(horizon=27)
+    assert not longer.select(0, 1, start=[4]) and not longer.probe_due
+    for vertex, full in ((6, 24), (7, 25), (8, 25)):
+        finished = dict(work, full_transitions=full, paths=[], replayed=0, counts=[513], depth=1+full)
+        assert longer.remember_work(0, [vertex], finished)
+    assert not longer.select(0, 1, start=[6]) and not longer.probe_due
+    assert not longer.select(0, 1, start=[7]) and longer.probe_due
+    _, observed_window = longer.measure(lambda: calibrated)
+    assert longer.observe(0, [7], finished, observed_window, devices)
+    repeated = prior(horizon=27)
+    assert repeated.select(0, 1, start=[7]) and not repeated.probe_due
+    assert repeated.decision["same_input_window"]
+    assert repeated.decision["estimates"]["cold"]["expected_gain_seconds"] == pytest.approx(50/3-1)
+    # No new case is licensed for another input. A different terminal
+    # result also prevents reuse on the original start.
+    assert not repeated.select(0, 1, start=[8]) and repeated.probe_due
+    _, measured = repeated.measure(lambda: calibrated)
+    assert not repeated.observe(0, [8], dict(finished, counts=[512]), measured, devices)
+    assert not repeated.select(0, 1, start=[8]) and not repeated.probe_due
+    assert repeated.decision["method"] == "reader_rejected"
     choice = prior()
     assert not choice.select(0, 1, start=[4]) and choice.probe_due
     assert choice.decision["probe_forecast"]["cold"]["net_value"] == pytest.approx(50 / 6 - 8)

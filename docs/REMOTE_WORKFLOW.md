@@ -106,8 +106,16 @@ comparison time consumes the same allocation as useful work.
 
 The selector estimates time on the reader. End-to-end delivery remains
 the performance criterion. Only a completed, verified request can teach
-another request its paired reader timing. A measurement without that
-audit can suppress another charge on the same input.
+another request its paired reader timing. A checked window from an automatic
+comparison can update the same start after its previous terminal result is
+reproduced, even without a full audit. A different terminal result rejects
+this observation. Other inputs never see these local timings.
+
+Changing only the depth horizon leaves the same read program. Once the
+current horizon has its own accepted workload and a known device budget,
+the selector can reuse verified per-window costs from other horizons at
+the same first full depth. It recomputes activation and remaining benefit
+for the current run. Previous terminal work never crosses this boundary.
 
 ### Hosted checks
 
