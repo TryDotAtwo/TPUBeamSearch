@@ -1,8 +1,8 @@
 # TPUBeamSearch remote work
 
-Use [GitHub](https://github.com/TryDotAtwo/TPUBeamSearch/tree/codex/tpu-remote-20261226) for code, tests, notebooks and documentation. Run builds, tests and measurements in remote environments. Publish shareable measurement data from those environments directly to [Hugging Face](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results). Do not use a personal computer to store, process or relay project files. Keep credentials, personal data, restricted inputs and raw administration logs private.
+Use [GitHub](https://github.com/TryDotAtwo/TPUBeamSearch/tree/codex/tpu-remote-20261226) for code, tests, notebooks and documentation. Run builds, tests and measurements in remote environments. Publish shareable measurement data from those environments directly to [Hugging Face](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results). Use a personal computer as a CLI or SSH control terminal only. Pre-existing, shareable files can be migrated directly to the project repositories. Do not use the computer as a transfer route or staging area for new work. Keep credentials, personal data, restricted inputs and raw administration logs private.
 
-The [historical measurements](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/0c6996e1b016081b87a69785be024576a984967f/historical) include public metrics from 304 earlier reports. The [previous archive](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/992b647cc8ba0c8072df69742ec0291fe5419397) contains profiles and numerical captures. The records include interrupted runs and repeated inputs.
+The [historical measurements](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/0c6996e1b016081b87a69785be024576a984967f/historical) include public metrics from 304 earlier reports. The [previous archive](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/992b647cc8ba0c8072df69742ec0291fe5419397) contains profiles and numerical captures. The records include interrupted runs and repeated inputs. Eight [historical producer profiles](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/6935f6677a7659ac9111897b26aa9c3465a6ef80/historical/r8-dec26/analysis) preserve per-rank module, leaf and HLO operation records from the December 26 working directory. The exact execution has not been established. Keep those profiles separate from timed comparisons.
 
 ## 26 December 2026 migration
 
@@ -53,10 +53,18 @@ order of devices, search limits, history storage and all upstream dimensions.
 An unidentifiable install, profiler, incompatible storage or missing evidence
 leaves the structural proposal in place. A cache failure never blocks a solve.
 
-A verified solve with `--verify-frontier` supplies an observation. A
-controlled alternative can pin `--final-chunk` and `--s3-peers`. The next
-unpinned call compares complete choices on identical ordered starts and
-links. It prices preparation through delivered history including compilation
+A solve with `--verify-frontier` establishes the ordered outcome for an
+executable and its exact starts. Later ordinary runs on that same plan
+can update its cost when the status, paths, replay, depth, counts and
+available ring statistics agree. This never certifies a new plan, clears
+an allocation failure or adds an audit timing. A changed terminal summary
+disqualifies the old comparison. A
+controlled alternative can pin `--final-chunk` and `--s3-peers`.
+The built-in Hamming and ordered adjacency paths can also compare
+`--rings-per-consume` for the same logical ring and scoring contract.
+An opaque model can depend on batching, so its window stays fixed.
+The next unpinned call compares complete choices on identical ordered
+starts and links. It prices preparation through delivered history including compilation
 or loading. Model acquisition before planning and the offline frontier audit
 are separate.
 
@@ -68,15 +76,38 @@ A singleton has no dispersion estimate. If the device failed to allocate
 the control at an equal or larger budget, an already verified alternative
 can rescue the request even when its earlier time was slower. A host error
 does not censor the control. A verified retry at the same or smaller budget
-on the same ordered inputs clears the failure. There is no startup benchmark
-or speculative compilation. No matching evidence leaves the structural
-plan in place.
+on the same ordered inputs clears the failure. At startup the structural plan stands unless compatible data justify
+a different choice. The search does not run a sweep of alternatives.
 
 ### Reader calibration
 
 Use `choice = session.tune_paged_gather(result.published)` on a live full result from the same session before its next search. For an ordinary scale run, add `--tune-paged-gather` to the [comparison command](TPU_R8_COMPLETION.md#reproduce-the-ordinary-comparison). Leave `TPUBS_EXPERIMENTAL_R8_GATHER` unset to allow calibration. Setting it to `0` fixes word gathers. Setting it to `1` requests aligned reads for supported pages.
 
 The first complete window uses the same physical locator and parent rows for both readers. Calibration checks every decoded label and ring control on device. The two readers run in AB and BA order after compilation and warmup. Pair latencies within each round. A positive expected saving chooses the aligned reader for the session. A tie retains the word reader. The report separates build times and the total price already paid. Its gross payback counts windows at the observed mean saving including both builds and the correctness check. Validate end-to-end effects on synchronized full layers.
+
+The ordinary CLI can choose one comparison at the first full input.
+It requires terminal counts of useful complete windows for this start,
+measured gains from distinct verified starts, room for the measured peak,
+and prices for both activation and full calibration. An early stop can
+reduce the remaining useful work to zero. The single-layer timer excludes
+this comparison. A disagreement or relevant allocation failure vetoes reuse.
+
+The [one-step decision](../src/tpu_beam_search/beam_decision.py) uses
+the empirical predictive distribution of gains under a Bayesian bootstrap.
+For each applicable cache regime the best immediate gain is
+`max(0, windows * mean(gain) - activation)`. Recompute the posterior
+mean after each possible observed gain and activate the other reader only
+when all regimes favour it. The comparison covers both builds, warmup,
+label and control checks and timed runs. Charge that whole cost once.
+Buy only when the expected net saving strictly exceeds the direct choice
+in every regime. No prior price or no cold support means no buy.
+The device count and rate are fixed during this decision. All elapsed
+comparison time consumes the same allocation as useful work.
+
+The selector estimates time on the reader. End-to-end delivery remains
+the performance criterion. Only a completed, verified request can teach
+another request its paired reader timing. A measurement without that
+audit can suppress another charge on the same input.
 
 ### Hosted checks
 

@@ -13,19 +13,19 @@ The [selection audit](docs/research/2026-12-27-selection-audit.md) follows decis
 **Linux TPU host.** With [uv](https://docs.astral.sh/uv/), run the same release in a fresh environment. This installs the package and fetches the graph and model automatically.
 
 ```sh
-uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/834c36a3fea72fedf831a83c626a67d07c647ee2/tpubeam.py \
+uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/7e0cd99a6d2052d9fce8078f61e036b80c62584a/tpubeam.py \
   cube555 --row 40 --beam 1048576 --max-steps 111 --cache-stats --timings \
   --cache-seed \
-  https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/resolve/7d4fdc2a3537272b845424a85e032cba2f982aa8/cube555/portable/52131434065/v5e8/tpubeamsearch-xla-cache.zip \
-  e86716f70b9cde2160594e49e92ded9a1d29f5fbcb7e5be4433731a69ff04d1f \
-  59566cb9470589c0e9a687dbf20038b059910d3b60cdf18afd1990230d0204e2
+  https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/resolve/cd07af0f3282fe3d77712fbbfc64148eb709fbed/cube555/portable/52428063179/v5e8/tpubeamsearch-xla-cache.zip \
+  94e2c92077ffeb594efe4148fd8c79c041dfc459d604277c04df5f005c826a8d \
+  aae45be6a898850345788cc65db854d65bcf154d6f641b78c675581c1c77a000
 ```
 
 The seed is executable code. Use a trusted release. Omit the entire `--cache-seed` option and its three arguments to compile locally. The installer skips a different target and verifies the archive digest before installing entries. Keep the writable cache for later invocations. JAX compiles any missing programs.
 
-**[Google Cloud verification](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/7d4fdc2a3537272b845424a85e032cba2f982aa8/cube555/portable/52131434065/v5e8).** The eight-chip v5e process found all 73 required keys in the 90-entry archive with zero misses. Row 40 replayed `f1,-f3,f0,d0` to the goal. Search took 72.96 s and the fresh process took 112.89 s with the archive on disk. Allow for the 866 MB download on a new host. This version has not been timed in Kaggle.
+**[Google Cloud verification](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/cd07af0f3282fe3d77712fbbfc64148eb709fbed/cube555/portable/52428063179/v5e8).** The eight-chip v5e process found all 73 required keys in the 90-entry archive with zero misses. Row 40 replayed `f1,-f3,f0,d0` to the goal. Search took 84.36 s and the fresh process took 120.97 s with the archive on disk. Allow for the 866 MB download on a new host. This version has not been timed in Kaggle.
 
-On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 transition took **395.307 ms**. This is a single sample including history. The subsequent check walked 2,544,321 accepted links and replayed every final state. The short solve alone never filled the beam.
+On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 transition took **393.241 ms**. This is a single sample including history. The subsequent check walked 2,544,321 accepted links and replayed every final state. The short solve alone never filled the beam.
 
 * Repeat `--row` to reuse the same session. `--output result.json` saves
   geometry, devices, paths and independent solution replay results.
@@ -40,10 +40,10 @@ On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 trans
   substantially more than the solve. It is optional.
 * For a general labelled permutation graph create a JSON file such as
   `{"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}`.
-  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/ed2f19112ebfd582d3fc23778d4f02a10b38c63d) without Torch or Cube555 assets on a TPU host.
+  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/a6d66fc59ec31b3ef6ca316e95b408c1104add19) without Torch or Cube555 assets on a TPU host.
 
   ```sh
-  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/ed2f19112ebfd582d3fc23778d4f02a10b38c63d.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
+  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/a6d66fc59ec31b3ef6ca316e95b408c1104add19.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
   ```
 
   For a small interpreted example install from the repository with
@@ -51,6 +51,11 @@ On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 trans
   `tpubeam solve graph.json --beam 4 --max-steps 2 --cpu`.
   Generator order defines action IDs. The general CLI scorer is Hamming Q.
   The [Python API](#ordinary-rank-sharded-search-api) accepts a custom scorer.
+* The same `solve` command reads ordered directed graphs. For example, use
+  `{"start":0,"goal":2,"adjacency":[[1,1],[2],[]],"scores":[2,1,0]}`.
+  An action index is local to its source row. Two parallel edges keep both
+  indices. Lower scores win. For sparse inputs use JSON or NPZ with
+  `indptr`, `targets`, scalar `start` and `goal`, and optional `scores`.
 
 ## Verified scope
 
@@ -58,6 +63,7 @@ On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 trans
 | --- | --- |
 | Ordinary Cube555 search | Single-host Pallas/JAX search on eight v5e ranks, one paged 96-byte frontier, surplus-only balancing and completed history. Accepted runs retain their own source pins. |
 | General graph | A [single Google Cloud v6e](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/3bb87188e7858d54eb1a320e3721ab2f66034f23/permutations/portable/52131440631/v6e1eu) used the automatic Hamming scorer with 256 positions and 255 generators. Both complete layers, all 65,026 accepted links, every 256-byte final state and the three-move solution passed replay checks. |
+| Directed graph without a table | [Four v5e ranks](https://huggingface.co/datasets/TryDotAtwo/TPUBeamSearch-results/tree/c7fa32687360069ce4ff9cccc858be36242266fc/directed/portable/52424393607/v5e4) streamed 288 ordered slots per parent. The search used move indices through 287, audited 2,130,976 links, replayed all 1,048,576 final vertices and returned a verified six-move solution. |
 | Exact distributed selection | Matched two-rank fixed-key native CUDA/TPU fixtures accepted all 4,097 ordered states, keys, parent/route entries and transition replays. Trained numerical equality is a separate question. |
 | Trained short searches | Two T4 and two TPU ranks each solved all 12 inputs on the [fixed quality panel](benchmarks/beam_cube555_trained_quality_panel.py). All 24 paths replayed, 12 lengths matched and 8 move sequences matched. Three inputs are original rows and nine use fixed prefixes. |
 | Participant speed comparison | The [ordinary selector](docs/research/2026-12-26-portable-selector.md) on eight v5e chips produced a **385.872 ms** ready median at K=1,048,576, **2.225×** relative to the archived 858.408 ms. The two measurements use the same model and scramble on different dates. The participant uses a different selection and history scheme. |
@@ -94,6 +100,30 @@ result, solutions = session.search([1, 0, 3, 2])
 for solution in solutions:
     print(solution.path.moves, solution.replay.reached_goal)
 ```
+
+For a large directed graph you can generate arcs on demand. In this
+example a binary tree has seven vertices. The second array returned by
+`arcs` masks out moves from leaves.
+
+```python
+from tpu_beam_search import ImplicitGraph, prepare_graph_search
+
+def arcs(xp, vertex, move):
+    child = vertex * xp.uint32(2) + xp.uint32(1) + move
+    return child, child < xp.uint32(7)
+
+graph = ImplicitGraph(7, 2, arcs)
+session = prepare_graph_search(graph, 6, beam_width=2, max_steps=2)
+result, solutions = session.search(0)
+for solution in solutions:
+    print(graph.vertex_path(0, solution.path.moves), solution.replay.reached_goal)
+```
+
+Keep callbacks pure, elementwise and identical for JAX and NumPy.
+The graph can have up to 2³²−2 vertices and up to 2³¹−1 ordered move
+slots per vertex. These are encoding limits. Every slot still takes
+work, even if represented by a masked arc. See the
+[graph implementation](src/tpu_beam_search/beam_implicit_graph.py).
 
 For an unfamiliar graph, compare the [structure and selection rules](docs/research/2026-12-27-selection-audit.md)
 with `session.structure` and `session.geometry`. The scorer shares equal
@@ -154,8 +184,12 @@ the parent-by-move tile before the ordinary quantizer and S2. The default
 Set `touch_bfs_radius=0` for direct goal checks. Positive radius uses the
 prepared K1 neighborhood and supports up to 32 moves. Its full inverse
 move tree must fit `touch_bfs_max_entries`. Direct checks also support
-`sparse_s2=True`. State width is at most 256 bytes, and the requested
-beam/window must fit the existing A/B plan.
+`sparse_s2=True`. Direct permutation delivery fits 508 logical bytes
+in the response tile after the destination index. The packed page codec
+accepts up to 150 positions. When built-in Hamming inputs exceed the
+physical width, preparation can eliminate fixed and provably redundant
+positions and weight the remaining ones. User scorers retain their
+original input shape. The requested beam and window must fit the A/B plan.
 
 ### History storage
 
@@ -184,17 +218,15 @@ depth survives a later failed write. The caller owns retained files.
 The recorded S64/K470M diagnostic layer spent 24.253 s in synchronous
 publication including checks, transfer, packing and writes.
 
-[The host-memory revision](https://github.com/TryDotAtwo/TPUBeamSearch/commit/ed2f19112ebfd582d3fc23778d4f02a10b38c63d) is newer than the
-pinned precompiled notebook. It has a separate cache identity. For the
-current capacity calculation on a TPU host, run
+The pinned notebook includes the [host-memory policy](https://github.com/TryDotAtwo/TPUBeamSearch/commit/ed2f19112ebfd582d3fc23778d4f02a10b38c63d). To estimate capacity on a TPU host, run
 
 ```sh
-uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/6e3efb1bbf3e191a67c3576c0fa1b3ca637c674a/tpubeam.py \
+uv run https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/7e0cd99a6d2052d9fce8078f61e036b80c62584a/tpubeam.py \
   cube555 --row 40 --beam max --max-steps 111 --plan
 ```
 
-The [clean Linux check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52135281351/job/161211300743)
-installed this URL outside the checkout, verified the Cube555 inputs, ran a
+An earlier [clean Linux check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52135281351/job/161211300743)
+installed the previous launcher outside the checkout, verified the Cube555 inputs, ran a
 small CPU search through replay and read its observations in a fresh process.
 The [measured sizing inputs](docs/research/2026-12-27-selection-audit.md#host-history-under-memory-pressure)
 show how the host and device limits differ.
