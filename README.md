@@ -40,10 +40,10 @@ On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 trans
   substantially more than the solve. It is optional.
 * For a general labelled permutation graph create a JSON file such as
   `{"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}`.
-  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/374aaeeae0b37d5c75109f572e216ea11f6ddef9) without Torch or Cube555 assets on a TPU host.
+  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/9213a3a5374a538cf425d511ea27b06d83495f6d) without Torch or Cube555 assets on a TPU host.
 
   ```sh
-  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/374aaeeae0b37d5c75109f572e216ea11f6ddef9.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
+  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/9213a3a5374a538cf425d511ea27b06d83495f6d.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
   ```
 
   For a small interpreted example install from the repository with
@@ -202,6 +202,16 @@ to pin a representation for comparison. The Python argument is
 rows. The requested beam and window must fit the A/B plan.
 
 ### Width under a time budget
+
+For a trained Cube555 search from a TPU host, use the [installed CLI launcher](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52439259466/job/162217953727) with the pinned model loader. The first invocation below measures one full layer and verifies the history. The second reads compatible observations without running another search.
+
+```sh
+launcher=https://raw.githubusercontent.com/TryDotAtwo/TPUBeamSearch/00e8601c6f512afd749b96dd6bc2c65fac734941/tpubeam.py
+uv run "$launcher" cube555 --scramble 20 --seed 20261122 --beam 1048576 --max-steps 111 --measure-full-layer --verify-frontier --forecast-budget-seconds 41400 --cache-dir ./cache
+uv run "$launcher" cube555 --scramble 20 --seed 20261122 --beam max --max-steps 111 --plan --forecast-budget-seconds 41400 --cache-dir ./cache
+```
+
+The launcher uses its own revision. Allow for a cold compile when no compatible executable is cached. The [Kaggle notebook](notebooks/cube555_portable.ipynb) retains the source paired with its tested precompiled archive.
 
 On a TPU host with the general package, keep the same private cache and
 ordered inputs between a measurement and a planning query. For example,

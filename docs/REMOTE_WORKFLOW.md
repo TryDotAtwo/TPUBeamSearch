@@ -271,6 +271,27 @@ For `compare`, set `reference` and `measurement` to `<dataset commit>:cube555/r8
 
 The [controller](../ops/tpu/controller.py) uses the selected targets. Each TPU API target has a name of the form `tpubs-gh-<run_id>-1-<target>`. Omit the target suffix for a legacy default run. The request window defaults to 10 minutes and can be set to 1–30 minutes with `queue_minutes`. The active controller deadline is 56 minutes. [Flex-start](https://docs.cloud.google.com/tpu/docs/request-using-flex-start) also sets a one-hour provider limit. The Spot request uses `--spot` and relies on the controller and cleanup. These are time bounds. Grant coverage must be considered separately. The workflow checks the queue and node for each submitted target at Google. After an interruption, inspect both resources for the exact run before another allocation. A completed search, uploaded report or a completed cleanup request alone does not establish that the provider has released the device.
 
+#### Keeping related searches on one allocation
+
+For a managed `portable` search, put the first workload in `case` and additional parameter dictionaries in the ordered `followups` array of the same request. Each selected target runs the series independently. The [worker](../ops/tpu/worker.py) installs the pinned wheel once and shares the model inputs, compatible JAX executables and observation database. Each search uses a separate CLI process and output directory. Graph-only series skip Torch. A later model task installs that dependency once. The controller's original 56-minute active limit covers the entire series.
+
+To add a task during a running search, commit only `ops/tpu/queue/<launch>/<index>.json` on the trusted branch before the current task finishes. The first case is 0 and the index continues after all predeclared cases. For example, the first addition to a single-case run looks like this.
+
+```json
+{
+  "launch": "tpubs-gh-<run_id>-1-<target>",
+  "source": "<original launch commit, 40 lowercase hexadecimal digits>",
+  "index": 1,
+  "case": {"star_positions": 256, "star_copies": 2, "beam": 64771, "depth": 3, "verify_frontier": true}
+}
+```
+
+A queue file cannot trigger provisioning. It names the original allocation and source and supplies [validated parameters](../ops/tpu/worker.py) only. The worker reads the next index once at each unplanned boundary. No task, a read failure, an invalid envelope, a failed search or expiration ends the series. Check `queue_end` for the reason when available. Avoid scheduling work that cannot fit the remaining deadline. A code change needs a separate deployment. The legacy pair, score-only diagnostics and externally managed observers keep their existing lifetimes.
+
+Before the next search, the completed result goes into the private outbox. One terminal result releases the controller. The verifier checks every case independently and keeps the verified prefix on interruption. Public output uses the first workload's existing path, with `followups`, `case_index`, `environment_reused`, per-case elapsed time, session offsets and `session_complete`. Cache hits are reported separately. [Hosted verification](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52441021626/job/162223825596) exercised a real model-free package install and plan. The mixed-workload failure case simulated cloud calls and CLI results. Actual multi-case TPU startup savings remain unmeasured.
+
+#### Existing paired comparisons
+
 [The two commands](../ops/tpu/paired.py) share one VM and persistent JAX cache. The original history comparison uses word reads and a wide-history control. Set `comparison` to `history` for a fixed-reader pair that changes only the final history writer. The `combined` experiment also enables the bounded rank histogram, block retirement and reader calibration. Each keeps the [same eight-chip workload](TPU_R8_COMPLETION.md#reproduce-the-ordinary-comparison). The driver compares ordered inputs and sampled cross-rank replay. The paired run additionally compares a canonical digest over every accepted parent and route for every published depth. The digest uses depth and rank counts as little-endian u64, then per rank the live u64 parents followed by the live u32 routes. It runs after the ready-layer clock stops. Timing uses three ordinary, compilation-free saturated layers. The fourth layer carries phase diagnostics. Reported history bytes are logical payload, and the allocator high-water mark is reported separately for each device.
 
 To compare page retirement, use `comparison: retirement` with `verify_root: false` on a search. Both arms keep compact history, word gathers and the default per-shard union. Only the second uses absolute parent slots and block retirement. The report reads the actual static block length from the writer and rejects a fallback to the ordinary layout in the second arm. Both arms check the same four full inputs and all ordered links. Depth 9 records the control's 16 candidate windows in a native trace and the candidate's host phase boundaries. Neither belongs to the three-layer median.
