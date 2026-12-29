@@ -56,7 +56,7 @@ if n=$(jq -er '.case.star_positions' "$GITHUB_WORKSPACE/ops/tpu/request.json"); 
     exit 0
 fi
 if jq -e '.case.export_cache' "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null; then
-    "$root/venv/bin/python" "$GITHUB_WORKSPACE/ops/tpu/run_release_notebook.py" --check
+    "$root/venv/bin/python" "$GITHUB_WORKSPACE/ops/tpu/run_release_notebook.py" --check --revision "$GITHUB_SHA"
     if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
         "$root/venv/bin/python" "$GITHUB_WORKSPACE/ops/tpu/cache_paths.py"
     fi

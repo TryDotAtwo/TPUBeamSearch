@@ -208,7 +208,7 @@ def run(sha, bucket, launch):
                                         PATH=str(root / "tools/bin") + os.pathsep + os.environ["PATH"])
                     before = time.monotonic()
                     step("notebook", [python, "-B", str(repo / "ops/tpu/run_release_notebook.py"),
-                         str(archive), info["sha256"], target], 1200, env=notebook_env, cwd=root)
+                         "--revision", sha, str(archive), info["sha256"], target], 1200, env=notebook_env, cwd=root)
                     warm = json.loads((root / "cube555-result.json").read_text())
                     receipt["cache_replay"] = dict(process_seconds=time.monotonic() - before,
                         entries=info["entries"], seed_bytes=info["seed_bytes"], result=warm)
