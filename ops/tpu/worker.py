@@ -51,18 +51,288 @@ def send(bucket, run, name, data):
     raise RuntimeError("Could not deliver result")
 
 
+# One deadline for the whole Cloud TPU allocation. Queue wait is separate.
+ACTIVE_SECONDS = 56 * 60
+_QUEUE = ("https://api.github.com/repos/TryDotAtwo/TPUBeamSearch/contents/"
+          "ops/tpu/queue/{launch}/{index}.json?ref=codex%2Ftpu-remote-20261226")
+
+
+def graph_case(spec):
+    return "prefix_tree" in spec or "star_positions" in spec
+
+
+def continuation(spec):
+    """Accept data for the installed CLI only. No program, URL, path or shell options."""
+    if not isinstance(spec, dict):
+        raise ValueError("Expected a search case")
+    ints = {"beam", "depth"}
+    flags = {"verify_frontier"}
+    if graph_case(spec):
+        if spec.get("verify_frontier") is not True:
+            raise ValueError("Graph follow-ups require ordered replay")
+        if "prefix_tree" in spec:
+            ints.update(("parallel_prefix", "root_prefix", "first"))
+            flags.update(("implicit", "check_compact_csr"))
+        else:
+            ints.update(("star_positions", "star_copies"))
+    else:
+        ints.update(("row", "scramble", "seed", "budget_seconds"))
+        flags.update(("measure_full_layer", "estimate_capacity", "tune_gather", "profile"))
+    if (spec.keys() - ints - flags - {"prefix_tree"} or
+            any(type(spec[k]) is not bool for k in flags & spec.keys()) or
+            any(type(spec[k]) is not int or spec[k] < 0 for k in ints & spec.keys()) or
+            not 0 < spec.get("beam", 0) < 1 << 31 or not spec.get("depth")):
+        raise ValueError("Unexpected continuation parameters")
+    if "prefix_tree" in spec:
+        pair = spec["prefix_tree"]
+        if not isinstance(pair, list) or len(pair) != 2 or any(type(x) is not int for x in pair):
+            raise ValueError("Expected a branching factor and prefix depth")
+        b, d = pair
+        if (not 4 <= b <= 256 or b % 2 or not 0 < d < spec["beam"].bit_length()
+                or b ** d != spec["beam"] or d + 2 != spec["depth"]):
+            raise ValueError("Inconsistent layered graph request")
+    elif "star_positions" in spec:
+        n = spec["star_positions"]
+        if (not 4 <= n <= 256 or not spec.get("star_copies", 1)
+                or spec["beam"] != (n - 1) * (n - 2) + 1 or spec["depth"] != 3):
+            raise ValueError("Inconsistent transposition request")
+    elif (not {"row", "scramble", "seed"} <= spec.keys() or not spec["scramble"] or
+          (spec.get("measure_full_layer") and (spec.get("tune_gather") or spec.get("profile"))) or
+          ("budget_seconds" in spec and (not spec["budget_seconds"] or not spec.get("measure_full_layer")))):
+        raise ValueError("Inconsistent model request")
+    return spec
+
+
+def planned_cases(request):
+    items = request.get("followups", [])
+    if not isinstance(items, list):
+        raise ValueError("Expected an ordered list of follow-ups")
+    if items and (request.get("workload") != "portable" or request["case"].get("score_only") or
+                  request.get("provisioning") == "observe-spot" or "tpu7x4" in request.get("targets", [])):
+        raise ValueError("Only managed portable TPU jobs can reuse the worker")
+    return [request["case"], *(continuation(item) for item in items)]
+
+
+def next_case(launch, sha, index, remaining):
+    """One read at the boundary. A missing case ends the allocation immediately."""
+    url = _QUEUE.format(launch=launch, index=index)
+    try:
+        # The controller owns the lease. No provider credentials are
+        # forwarded to GitHub and this endpoint never supplies executable code.
+        with urlopen(Request(url, headers={"Accept": "application/vnd.github.raw+json"}),
+                     timeout=min(8, remaining)) as stream:
+            item = json.load(stream)
+        if (not isinstance(item, dict) or set(item) != {"launch", "source", "index", "case"}
+                or item["launch"] != launch or item["source"] != sha
+                or type(item["index"]) is not int or item["index"] != index):
+            raise ValueError("Continuation belongs to a different job")
+        return continuation(item["case"]), "queued"
+    except HTTPError as err:
+        return None, "empty" if err.code == 404 else "unavailable"
+    except (OSError, URLError):
+        return None, "unavailable"
+    except (ValueError, TypeError, RecursionError):
+        return None, "rejected"
+
+
+def portable_case(spec, *, root, runtime, repo, work, python, sha, bucket, launch, started, receipt, step):
+    receipt["prepare_seconds"] = time.monotonic() - started
+    output = root / "search.json"
+    env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
+               JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none")
+    env.pop("PYTHONPATH", None)
+
+    def boundary():
+        path = root / "score_boundary.json"
+        try:
+            step("score_boundary", [python, "-B", str(repo / "ops/tpu/score_boundary.py"),
+                 str(work), str(path)], 240, cwd=root,
+                 env=dict(env, JAX_COMPILATION_CACHE_DIR=str(root / "score-xla")))
+            receipt["score_boundary"] = json.loads(path.read_text())
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            receipt["score_boundary"] = {"reason": type(exc).__name__}
+            trace = root / "score_boundary.log"
+            if trace.exists():
+                receipt["score_diagnosis"] = trace.read_text(errors="replace")[-4096:]
+
+    if spec.get("score_only"):
+        boundary()
+        receipt.update(ok="keys" in receipt["score_boundary"], stage="score_only")
+        return
+
+    command_prefix = [str(runtime / "venv/bin/tpubeam")]
+    if spec.get("implicit"):
+        b, depth = spec["prefix_tree"]
+        command_prefix = [python, "-B", str(repo / "examples/layered_graph.py")]
+        task = [str(b), str(depth), "--implicit", "--first", str(spec.get("first", 0)),
+                "--parallel-prefix", str(spec.get("parallel_prefix", 0)),
+                "--root-prefix", str(spec.get("root_prefix", 0)), "--"]
+    elif "prefix_tree" in spec:
+        b, depth = spec["prefix_tree"]
+        graph = root / "layered.npz"
+        step("graph", [python, "examples/layered_graph.py", str(b), str(depth), str(graph),
+                       "--parallel-prefix", str(spec.get("parallel_prefix", 0)),
+                       "--root-prefix", str(spec.get("root_prefix", 0))], 120)
+        task = ["solve", str(graph)]
+    elif "star_positions" in spec:
+        # An ordinary graph JSON. No case logic is imported by the solver.
+        step("graph", [python, "examples/star_transpositions.py", str(spec["star_positions"]),
+                       "--copies", str(spec.get("star_copies", 1))], 60)
+        task = ["solve", str(root / "graph.log")]
+    else:
+        task = ["cube555", "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
+                "--seed", str(spec["seed"])]
+    args = [*command_prefix, *task,
+            "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
+            "--cache-dir", str(work), "--timings", "--output", str(output)]
+    if receipt["case_index"]:
+        args.append("--cache-stats")
+    if spec.get("measure_full_layer"):
+        args.append("--measure-full-layer")
+        if "budget_seconds" in spec:
+            args.extend(["--forecast-budget-seconds", str(spec["budget_seconds"])])
+    if spec.get("verify_frontier"):
+        args.append("--verify-frontier")
+    if spec.get("tune_gather"):
+        args.append("--tune-paged-gather")
+    if spec.get("export_cache"):
+        # Nested Mosaic bytecode can retain installation paths
+        # even if JAX strips the outer computation's debug info.
+        env.update(JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS="1",
+                   JAX_TRACEBACK_IN_LOCATIONS_LIMIT="0")
+    if spec.get("cache_replay"):
+        env.update(JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
+                   JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="-1",
+                   JAX_COMPILATION_CACHE_MAX_SIZE="-1",
+                   JAX_COMPILATION_CACHE_DIR=str(work / "xla"))
+    if spec.get("profile"):
+        import mmap
+        for lib in (runtime / "venv/lib").glob("python*/site-packages/libtpu/libtpu.so"):
+            with lib.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as image:
+                if image.find(b"xla_xprof_register_llo_debug_info") != -1:
+                    env["LIBTPU_INIT_ARGS"] = (env.get("LIBTPU_INIT_ARGS", "") +
+                                              " --xla_xprof_register_llo_debug_info=true").strip()
+                    receipt["llo_flag"] = True
+        args.extend(["--trace-dir", str(root / "trace"), "--trace-depth", str(spec["depth"])])
+    try:
+        step("installed", args, 2400, env=env, cwd=root)
+        receipt["worker_through_search_seconds"] = (receipt["session_offset_seconds"] +
+                                                    (time.monotonic() - started))
+    finally:
+        if output.is_file():
+            receipt["search"] = json.loads(output.read_text())
+        else:
+            # Private diagnostics only. The publisher has no path to this log.
+            with (root / "installed.log").open("rb") as log:
+                log.seek(max(0, os.fstat(log.fileno()).st_size - 16384))
+                receipt["diagnosis"] = log.read().decode(errors="replace")
+    if receipt["search"]["status"] != "complete":
+        raise RuntimeError("Portable search incomplete")
+    if spec.get("profile"):
+        try:
+            step("profile", [python, "ops/tpu/xprof_report.py", str(root)], 480)
+            receipt["profile"] = json.loads((root / "profile.json").read_text())
+        except Exception as exc:
+            if (root / "profile.json").is_file():
+                receipt["profile"] = json.loads((root / "profile.json").read_text())
+            else:
+                receipt["profile"] = {"status": "unavailable", "reason": type(exc).__name__}
+    if spec.get("estimate_capacity"):
+        # The model is already cached. Size a fresh process only after
+        # recording the measured search, without another search or trace.
+        capacity = root / "capacity.json"
+        try:
+            query = [*command_prefix, *task, "--cache-dir", str(work), "--plan", "--beam", "max",
+                     "--max-steps", str(spec["depth"]), "--output", str(capacity)]
+            if spec.get("measure_full_layer") and "budget_seconds" in spec:
+                query.extend(["--forecast-budget-seconds", str(spec["budget_seconds"])])
+            step("capacity", query, 180, env=env, cwd=root)
+            receipt["capacity"] = json.loads(capacity.read_text())
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            receipt["capacity"] = {"status": "unavailable", "reason": type(exc).__name__}
+    if spec.get("export_cache"):
+        # The notebook gets a clean writable cache and its own copy
+        # of the pinned inputs, as on a new Kaggle session.
+        archive = root / "tpubeamsearch-xla-cache.zip"
+        try:
+            step("pack_cache", [python, "-B", "-m", "tpu_beam_search.beam_cache_seed",
+                 str(work / "xla"), str(archive)], 240, cwd=root)
+            info = json.loads((root / "pack_cache.log").read_text().splitlines()[-1])
+            target = receipt["search"]["cache_target"]
+            if not target:
+                raise ValueError("Unidentified wheel or topology")
+            notebook_env = dict(env, JAX_COMPILATION_CACHE_DIR=str(root / "notebook-xla"),
+                                XDG_CACHE_HOME=str(root / "notebook-home"),
+                                UV_CACHE_DIR=str(root / "uv-cache"),
+                                PATH=str(root / "tools/bin") + os.pathsep + os.environ["PATH"])
+            before = time.monotonic()
+            step("notebook", [python, "-B", str(repo / "ops/tpu/run_release_notebook.py"),
+                 "--revision", sha, str(archive), info["sha256"], target], 1200, env=notebook_env, cwd=root)
+            warm = json.loads((root / "cube555-result.json").read_text())
+            receipt["cache_replay"] = dict(process_seconds=time.monotonic() - before,
+                entries=info["entries"], seed_bytes=info["seed_bytes"], result=warm)
+            stats = warm["cache_stats"]
+            if (warm.get("cache_seed", {}).get("status") == "installed"
+                    and warm["cache_target"] == target
+                    and stats["used_keys"] == stats["hit_keys"] > 0
+                    and not stats["missed_keys"]):
+                send(bucket, launch, "cache", archive)
+                receipt["cache_archive"] = dict(info, target=target)
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+            receipt.setdefault("cache_replay", {"reason": type(exc).__name__})
+            log = root / (receipt["stage"] + ".log")
+            if log.is_file():
+                receipt["cache_diagnosis"] = log.read_text(errors="replace")[-4096:]
+    elif spec.get("cache_replay"):
+        # A new process sees a clean cache populated only with the
+        # compiler entries from this search. Keep model inputs in place.
+        import shutil
+        import re
+        replica = root / "replay-xla"
+        fresh = root / "fresh.json"
+        try:
+            replica.mkdir(mode=0o700)
+            count = size = 0
+            for path in (work / "xla").glob("*-cache"):
+                if (not re.fullmatch(r"[A-Za-z0-9_.$-]+-[0-9a-f]{64}-cache", path.name)
+                        or path.is_symlink() or not path.is_file()):
+                    continue
+                shutil.copyfile(path, replica / path.name)
+                count += 1
+                size += path.stat().st_size
+            if not count:
+                raise ValueError("No prewarmed entries")
+            before = time.monotonic()
+            step("cache_replay", [args[0], "cube555", "--row", str(spec["row"]),
+                 "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
+                 "--cache-dir", str(work), "--cache-stats", "--timings", "--output", str(fresh)],
+                 720, env=dict(env, JAX_COMPILATION_CACHE_DIR=str(replica)), cwd=root)
+            receipt["cache_replay"] = dict(process_seconds=time.monotonic() - before,
+                entries=count, seed_bytes=size, result=json.loads(fresh.read_text()))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            receipt["cache_replay"] = {"reason": type(exc).__name__}
+    if spec.get("score_boundary"):
+        boundary()
+    receipt.update(ok=True, stage="complete")
+
+
 def run(sha, bucket, launch):
     root = Path(tempfile.mkdtemp(prefix="tpubs-"))
     repo = root / "repo"
     work = root / "cube"
     repo.mkdir()
     started = time.monotonic()
+    session_start = started
+    deadline = session_start + ACTIVE_SECONDS
     receipt = {"sha": sha, "launch": launch, "ok": False, "arms": {}}
 
     def step(name, cmd, seconds, **kw):
         receipt["stage"] = name
         with (root / (name + ".log")).open("wb") as out:
-            subprocess.run(cmd, check=True, cwd=kw.pop("cwd", repo), timeout=seconds,
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Shared active deadline reached")
+            subprocess.run(cmd, check=True, cwd=kw.pop("cwd", repo), timeout=min(seconds, remaining),
                            stdout=out, stderr=subprocess.STDOUT, **kw)
 
     try:
@@ -73,190 +343,57 @@ def run(sha, bucket, launch):
                         "-o", str(root / "source.tgz")], 240)
         step("unpack", ["tar", "-xzf", str(root / "source.tgz"),
                         "--no-same-owner", "--strip-components=1"], 120)
-        step("environment", ["bash", "ops/tpu/runtime.sh", str(root)], 420)
-        command = [str(root / "venv/bin/python"), "-B", "ops/tpu/paired.py"]
         request = json.loads((repo / "ops/tpu/request.json").read_text())
+        cases = planned_cases(request) if request.get("workload") == "portable" else []
+        have_torch = not cases or not graph_case(cases[0])
+        environment = ["bash", "ops/tpu/runtime.sh", str(root)]
+        step("environment", environment if have_torch else environment + ["--without-torch"], 420)
+        command = [str(root / "venv/bin/python"), "-B", "ops/tpu/paired.py"]
         if request.get("workload") == "portable":
-            import mmap
             uv = str(root / "tools/bin/uv")
             python = str(root / "venv/bin/python")
             step("wheel", [uv, "pip", "install", "--python", python, "--no-deps", "."],
                  180, env=dict(os.environ, UV_CACHE_DIR=str(root / "uv-cache")))
-            receipt["prepare_seconds"] = time.monotonic() - started
-            output = root / "search.json"
-            spec = request["case"]
-            env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
-                       JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="none")
-            env.pop("PYTHONPATH", None)
-
-            def boundary():
-                path = root / "score_boundary.json"
-                try:
-                    step("score_boundary", [python, "-B", str(repo / "ops/tpu/score_boundary.py"),
-                         str(work), str(path)], 240, cwd=root,
-                         env=dict(env, JAX_COMPILATION_CACHE_DIR=str(root / "score-xla")))
-                    receipt["score_boundary"] = json.loads(path.read_text())
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    receipt["score_boundary"] = {"reason": type(exc).__name__}
-                    trace = root / "score_boundary.log"
-                    if trace.exists():
-                        receipt["score_diagnosis"] = trace.read_text(errors="replace")[-4096:]
-
-            if spec.get("score_only"):
-                boundary()
-                receipt.update(ok="keys" in receipt["score_boundary"], stage="score_only")
-                return
-
-            command_prefix = [str(root / "venv/bin/tpubeam")]
-            if spec.get("implicit"):
-                b, depth = spec["prefix_tree"]
-                command_prefix = [python, "-B", str(repo / "examples/layered_graph.py")]
-                task = [str(b), str(depth), "--implicit", "--first", str(spec.get("first", 0)),
-                        "--parallel-prefix", str(spec.get("parallel_prefix", 0)),
-                        "--root-prefix", str(spec.get("root_prefix", 0)), "--"]
-            elif "prefix_tree" in spec:
-                b, depth = spec["prefix_tree"]
-                graph = root / "layered.npz"
-                step("graph", [python, "examples/layered_graph.py", str(b), str(depth), str(graph),
-                               "--parallel-prefix", str(spec.get("parallel_prefix", 0)),
-                               "--root-prefix", str(spec.get("root_prefix", 0))], 120)
-                task = ["solve", str(graph)]
-            elif "star_positions" in spec:
-                # An ordinary graph JSON. No case logic is imported by the solver.
-                step("graph", [python, "examples/star_transpositions.py", str(spec["star_positions"]),
-                               "--copies", str(spec.get("star_copies", 1))], 60)
-                task = ["solve", str(root / "graph.log")]
-            else:
-                task = ["cube555", "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),
-                        "--seed", str(spec["seed"])]
-            args = [*command_prefix, *task,
-                    "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
-                    "--cache-dir", str(work), "--timings", "--output", str(output)]
-            if spec.get("measure_full_layer"):
-                args.append("--measure-full-layer")
-                if "budget_seconds" in spec:
-                    args.extend(["--forecast-budget-seconds", str(spec["budget_seconds"])])
-            if spec.get("verify_frontier"):
-                args.append("--verify-frontier")
-            if spec.get("tune_gather"):
-                args.append("--tune-paged-gather")
-            if spec.get("export_cache"):
-                # Nested Mosaic bytecode can retain installation paths
-                # even if JAX strips the outer computation's debug info.
-                env.update(JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS="1",
-                           JAX_TRACEBACK_IN_LOCATIONS_LIMIT="0")
-            if spec.get("cache_replay"):
-                env.update(JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
-                           JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="-1",
-                           JAX_COMPILATION_CACHE_MAX_SIZE="-1",
-                           JAX_COMPILATION_CACHE_DIR=str(work / "xla"))
-            if spec.get("profile"):
-                for lib in (root / "venv/lib").glob("python*/site-packages/libtpu/libtpu.so"):
-                    with lib.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as image:
-                        if image.find(b"xla_xprof_register_llo_debug_info") != -1:
-                            env["LIBTPU_INIT_ARGS"] = (env.get("LIBTPU_INIT_ARGS", "") +
-                                                      " --xla_xprof_register_llo_debug_info=true").strip()
-                            receipt["llo_flag"] = True
-                args.extend(["--trace-dir", str(root / "trace"), "--trace-depth", str(spec["depth"])])
-            try:
-                step("installed", args, 2400, env=env, cwd=root)
-                receipt["worker_through_search_seconds"] = time.monotonic() - started
-            finally:
-                if output.is_file():
-                    receipt["search"] = json.loads(output.read_text())
+            runtime = root
+            index = 0
+            spec = cases[0]
+            while True:
+                receipt.update(case_index=index, case=spec,
+                               session_offset_seconds=started - session_start)
+                if index:
+                    root = runtime / f"case-{index}"
+                    root.mkdir()
+                    if spec.get("profile"):
+                        for directory in ("tools", "uv-cache"):
+                            (root / directory).symlink_to(runtime / directory, target_is_directory=True)
+                    if not have_torch and not graph_case(spec):
+                        step("model_environment", ["bash", "ops/tpu/runtime.sh", str(runtime),
+                                                   "--torch-only"], 420)
+                        have_torch = True
+                portable_case(spec, root=root, runtime=runtime, repo=repo, work=work, python=python,
+                              sha=sha, bucket=bucket, launch=launch, started=started,
+                              receipt=receipt, step=step)
+                if not receipt["ok"] or request.get("provisioning") == "observe-spot" or spec.get("score_only"):
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    receipt["queue_end"] = "deadline"
+                    return
+                if index + 1 < len(cases):
+                    following = cases[index + 1]
                 else:
-                    # Private diagnostics only. The publisher has no path to this log.
-                    with (root / "installed.log").open("rb") as log:
-                        log.seek(max(0, os.fstat(log.fileno()).st_size - 16384))
-                        receipt["diagnosis"] = log.read().decode(errors="replace")
-            if receipt["search"]["status"] != "complete":
-                raise RuntimeError("Portable search incomplete")
-            if spec.get("profile"):
-                try:
-                    step("profile", [python, "ops/tpu/xprof_report.py", str(root)], 480)
-                    receipt["profile"] = json.loads((root / "profile.json").read_text())
-                except Exception as exc:
-                    if (root / "profile.json").is_file():
-                        receipt["profile"] = json.loads((root / "profile.json").read_text())
-                    else:
-                        receipt["profile"] = {"status": "unavailable", "reason": type(exc).__name__}
-            if spec.get("estimate_capacity"):
-                # The model is already cached. Size a fresh process only after
-                # recording the measured search, without another search or trace.
-                capacity = root / "capacity.json"
-                try:
-                    step("capacity", [args[0], "cube555", "--row", str(spec["row"]),
-                                      "--cache-dir", str(work), "--plan", "--beam", "max",
-                                      "--max-steps", str(spec["depth"]), "--output", str(capacity)],
-                         180, env=env, cwd=root)
-                    receipt["capacity"] = json.loads(capacity.read_text())
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    receipt["capacity"] = {"status": "unavailable", "reason": type(exc).__name__}
-            if spec.get("export_cache"):
-                # The notebook gets a clean writable cache and its own copy
-                # of the pinned inputs, as on a new Kaggle session.
-                archive = root / "tpubeamsearch-xla-cache.zip"
-                try:
-                    step("pack_cache", [python, "-B", "-m", "tpu_beam_search.beam_cache_seed",
-                         str(work / "xla"), str(archive)], 240, cwd=root)
-                    info = json.loads((root / "pack_cache.log").read_text().splitlines()[-1])
-                    target = receipt["search"]["cache_target"]
-                    if not target:
-                        raise ValueError("Unidentified wheel or topology")
-                    notebook_env = dict(env, JAX_COMPILATION_CACHE_DIR=str(root / "notebook-xla"),
-                                        XDG_CACHE_HOME=str(root / "notebook-home"),
-                                        UV_CACHE_DIR=str(root / "uv-cache"),
-                                        PATH=str(root / "tools/bin") + os.pathsep + os.environ["PATH"])
-                    before = time.monotonic()
-                    step("notebook", [python, "-B", str(repo / "ops/tpu/run_release_notebook.py"),
-                         "--revision", sha, str(archive), info["sha256"], target], 1200, env=notebook_env, cwd=root)
-                    warm = json.loads((root / "cube555-result.json").read_text())
-                    receipt["cache_replay"] = dict(process_seconds=time.monotonic() - before,
-                        entries=info["entries"], seed_bytes=info["seed_bytes"], result=warm)
-                    stats = warm["cache_stats"]
-                    if (warm.get("cache_seed", {}).get("status") == "installed"
-                            and warm["cache_target"] == target
-                            and stats["used_keys"] == stats["hit_keys"] > 0
-                            and not stats["missed_keys"]):
-                        send(bucket, launch, "cache", archive)
-                        receipt["cache_archive"] = dict(info, target=target)
-                except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
-                    receipt.setdefault("cache_replay", {"reason": type(exc).__name__})
-                    log = root / (receipt["stage"] + ".log")
-                    if log.is_file():
-                        receipt["cache_diagnosis"] = log.read_text(errors="replace")[-4096:]
-            elif spec.get("cache_replay"):
-                # A new process sees a clean cache populated only with the
-                # compiler entries from this search. Keep model inputs in place.
-                import shutil
-                import re
-                replica = root / "replay-xla"
-                fresh = root / "fresh.json"
-                try:
-                    replica.mkdir(mode=0o700)
-                    count = size = 0
-                    for path in (work / "xla").glob("*-cache"):
-                        if (not re.fullmatch(r"[A-Za-z0-9_.$-]+-[0-9a-f]{64}-cache", path.name)
-                                or path.is_symlink() or not path.is_file()):
-                            continue
-                        shutil.copyfile(path, replica / path.name)
-                        count += 1
-                        size += path.stat().st_size
-                    if not count:
-                        raise ValueError("No prewarmed entries")
-                    before = time.monotonic()
-                    step("cache_replay", [args[0], "cube555", "--row", str(spec["row"]),
-                         "--beam", str(spec["beam"]), "--max-steps", str(spec["depth"]),
-                         "--cache-dir", str(work), "--cache-stats", "--timings", "--output", str(fresh)],
-                         720, env=dict(env, JAX_COMPILATION_CACHE_DIR=str(replica)), cwd=root)
-                    receipt["cache_replay"] = dict(process_seconds=time.monotonic() - before,
-                        entries=count, seed_bytes=size, result=json.loads(fresh.read_text()))
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    receipt["cache_replay"] = {"reason": type(exc).__name__}
-            if spec.get("score_boundary"):
-                boundary()
-            receipt.update(ok=True, stage="complete")
-            return
+                    following, reason = next_case(launch, sha, index + 1, remaining)
+                    if following is None:
+                        receipt["queue_end"] = reason
+                        return
+                # A durable prefix survives a later failure or preemption.
+                # Only the terminal object releases the controller.
+                receipt["elapsed_seconds"] = time.monotonic() - started
+                send(bucket, launch, f"case-{index}", receipt)
+                index += 1
+                started = time.monotonic()
+                spec = following
+                receipt = {"sha": sha, "launch": launch, "ok": False, "arms": {}}
         step("inputs", [*command, "prepare", str(work)], 240)
         receipt["prepare_seconds"] = time.monotonic() - started
         if request.get("verify_root") is True:

@@ -73,7 +73,7 @@ jobs:
       - name: Verify the owner setup entry without logging in
         if: steps.settings.outputs.mode == 'prepare' && steps.settings.outputs.workload != 'portable'
         run: python3 ops/tpu/connect.py --check
-      - name: Check recovery on lost creation response and incomplete pair
+      - name: Check cleanup, mixed searches on one VM and interrupted delivery
         if: steps.settings.outputs.mode == 'prepare'
         run: python3 -B ops/tpu/test_flow.py
       - name: Verify requested entry on hosted Linux
@@ -82,7 +82,11 @@ jobs:
           JAX_PLATFORMS: cpu
           PYTHONPATH: src:.
         run: |
-          bash ops/tpu/runtime.sh "$RUNNER_TEMP/runtime"
+          flags=()
+          if jq -e '.workload == "portable" and (.case.prefix_tree or .case.star_positions)' ops/tpu/request.json >/dev/null; then
+            flags+=(--without-torch)
+          fi
+          bash ops/tpu/runtime.sh "$RUNNER_TEMP/runtime" "${flags[@]}"
           python="$RUNNER_TEMP/runtime/venv/bin/python"
           if [[ $(jq -r .workload ops/tpu/request.json) == portable ]]; then
             if [[ $(jq -r .mode ops/tpu/request.json) == prepare ]]; then

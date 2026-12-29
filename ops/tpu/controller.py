@@ -10,6 +10,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from worker import ACTIVE_SECONDS, planned_cases
+
 PROJECT = "tpubeamsearch"
 # Provisioning identities only. Search geometry comes from JAX's actual
 # devices, graph and allocations inside the installed command.
@@ -59,6 +61,9 @@ FLAGS = ["--project=" + PROJECT, "--zone=" + ZONE, "--quiet", "--async"]
 
 
 def render():
+    request = json.loads((BASE / "request.json").read_text())
+    if request.get("followups"):
+        planned_cases(request)  # Reject invalid work before provisioning.
     source = (BASE / "worker.py").read_text()
     compile(source, "worker.py", "exec")
     script = f"""#!/bin/bash
@@ -554,7 +559,7 @@ def start():
             last_state = status
         if status == "ACTIVE" and started is None:
             started = time.monotonic()
-            deadline = started + 56 * 60
+            deadline = started + ACTIVE_SECONDS
         if started is not None:
             result = fetch("result")
             if result is not None:

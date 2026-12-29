@@ -2,5 +2,11 @@
   "mode": "prepare",
   "project_number": "",
   "workload": "portable",
-  "case": {}
+  "case": {
+    "star_positions": 256,
+    "star_copies": 2,
+    "beam": 64771,
+    "depth": 3,
+    "verify_frontier": true
+  }
 }

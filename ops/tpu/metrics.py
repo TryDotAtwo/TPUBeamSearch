@@ -446,12 +446,11 @@ def public_boundary(receipt, requested, out, moves):
                 print("Boundary failure", line.split(":", 1)[0])
 
 
-def portable_result(receipt, destination):
+def portable_result(receipt, destination, launch_request):
     """Publish only aggregate measurements, names of replayed moves and numeric profiler summaries."""
     from controller import TYPE, ZONE, CHIPS
     if (receipt.get("launch"), receipt.get("sha")) != (NAME, SHA):
         raise ValueError("Portable result identity mismatch")
-    launch_request = json.loads((BASE / "request.json").read_text())
     requested = launch_request["case"]
     if not receipt.get("ok"):
         print("Stopped at", receipt.get("stage"), receipt.get("error"), receipt.get("exit"))
@@ -488,7 +487,7 @@ def portable_result(receipt, destination):
                    accelerator=TYPE, zone=ZONE, chips=CHIPS,
                    provisioning=launch_request.get("provisioning", "flex-start"),
                    elapsed_seconds=receipt["elapsed_seconds"])
-        return write_metrics(out, destination)
+        return out
     raw = receipt["search"]
     geometry = raw["geometry"]
     k = requested["beam"]
@@ -574,13 +573,13 @@ def portable_result(receipt, destination):
                                                        geometry["candidate_capacity"] * ranks),
                                    moved_records=verify["layers"][d]["moved"]),
                    search=select(row, "status depth counts seconds paths vertices replayed layers verification"))
-        print("Verified search", TYPE, "directed", row["paths"], "cold s", row["seconds"])
+        print("Verified search", TYPE, "directed", row["paths"], "search s", row["seconds"])
         print("Geometry", json.dumps(geometry))
         print("Directed graph", json.dumps(out["graph"]))
         print("Verified frontier", json.dumps(verify))
         print("Full directed layer", json.dumps(out["full_layer"]))
         print("Directed timings", json.dumps(row["layers"]))
-        return write_metrics(out, destination)
+        return out
     if "star_positions" in requested:
         row, = raw["searches"]
         n = requested["star_positions"]
@@ -605,17 +604,17 @@ def portable_result(receipt, destination):
                    elapsed_seconds=receipt["elapsed_seconds"],
                    search=select(row, "status depth counts seconds paths replayed layers verification"))
         representation = select(raw["graph"], "logical_width physical_coordinates projected")
-        print("Verified search", TYPE, "star", n, row["paths"], "cold s", row["seconds"],
+        print("Verified search", TYPE, "star", n, row["paths"], "search s", row["seconds"],
               "representation", representation)
         print("Geometry", json.dumps(geometry))
         print("TensorCores", json.dumps(raw["tensorcores"]), "work", json.dumps(raw["scorer_work"]))
         print("Verified frontier", json.dumps(verify))
-        return write_metrics(out, destination)
+        return out
     row, sample = raw["searches"]
     if (row["task"] != f"row-{requested['row']}" or not row["replayed"] or
             len(row["paths"]) != row["replayed"] or row["status"] != "stop"):
         raise ValueError("No replayed solution from the requested competition row")
-    print("Verified search", TYPE, row["task"], row["paths"], "cold s", row["seconds"])
+    print("Verified search", TYPE, row["task"], row["paths"], "search s", row["seconds"])
     print("Geometry", json.dumps(geometry), "peer wave", raw["peer_wave"])
     print("Graph", json.dumps(raw["graph"]))
     print("Frontier reader", raw.get("frontier_reader"), raw.get("reader_intermediate_bytes_per_rank"))
@@ -752,16 +751,80 @@ def portable_result(receipt, destination):
     peaks = [d["allocator"].get("peak_bytes_in_use") for d in out["devices"]]
     print("Portable ready median seconds", out["warm_full_layer_median_seconds"],
           "depths", out["warm_full_layer_sample_depths"], "allocator peaks", peaks)
-    write_metrics(out, destination)
+    return out
+
+
+def portable_series(request, final, destination):
+    """Check each search independently. Only the projected fields reach the Hub."""
+    from worker import continuation, planned_cases
+
+    planned = planned_cases(request)
+    last = final.get("case_index", 0) if final is not None else None
+    if final is not None and (type(last) is not int or last < 0):
+        raise ValueError("Invalid final TPU case index")
+    accepted = []
+    index = 0
+    try:
+        while True:
+            receipt = final if index == last else fetch(f"case-{index}")
+            if receipt is None:
+                raise RuntimeError(f"Missing result of portable case {index}")
+            if receipt.get("case_index", 0) != index:
+                raise ValueError("Out-of-order TPU case")
+            if index < len(planned):
+                spec = planned[index]
+                if receipt.get("case", spec) != spec:
+                    raise ValueError("Different case in the pinned request")
+            else:
+                # The worker checked launch and revision on the queue
+                # envelope. Check its concrete request and actual result.
+                spec = continuation(receipt["case"])
+            report = portable_result(receipt, destination, dict(request, case=spec))
+            report["case_index"] = index
+            report["environment_reused"] = index > 0
+            report["session_offset_seconds"] = receipt.get("session_offset_seconds", 0)
+            report["elapsed_seconds"] = receipt["elapsed_seconds"]
+            report["environment_seconds"] = receipt["prepare_seconds"]
+            if index:
+                report["cache_stats"] = select(receipt["search"].get("cache_stats") or {},
+                                               "used_keys hit_keys missed_keys")
+            accepted.append(report)
+            if index == last:
+                if len(accepted) < len(planned):
+                    raise RuntimeError("The lease ended before all planned searches")
+                if receipt.get("queue_end") == "rejected":
+                    raise ValueError("Rejected continuation for this lease")
+                break
+            index += 1
+    finally:
+        if accepted:
+            primary = accepted[0]
+            if len(accepted) > 1:
+                primary["followups"] = accepted[1:]
+            complete = (last is not None and len(accepted) == last + 1
+                        and len(accepted) >= len(planned) and final.get("queue_end") != "rejected")
+            primary["session_complete"] = complete
+            if complete:
+                primary["session_seconds"] = (accepted[-1]["session_offset_seconds"] +
+                                              accepted[-1]["elapsed_seconds"])
+            if final and final.get("queue_end") in ("empty", "unavailable", "rejected", "deadline"):
+                primary["queue_end"] = final["queue_end"]
+            write_metrics(primary, destination)
+            print("Checked searches on one allocation", len(accepted), "complete", complete)
+            if not complete:
+                with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                    print("partial=true", file=out)
 
 
 def main():
-    if not RESULT.exists():
-        raise RuntimeError("No measurement received from Google")
     destination = WORK / "public"
     destination.mkdir()
-    if json.loads((BASE / "request.json").read_text()).get("workload") == "portable":
-        return portable_result(json.loads(RESULT.read_text()), destination)
+    request = json.loads((BASE / "request.json").read_text())
+    if request.get("workload") == "portable":
+        final = json.loads(RESULT.read_text()) if RESULT.exists() else None
+        return portable_series(request, final, destination)
+    if not RESULT.exists():
+        raise RuntimeError("No measurement received from Google")
     arms = public_metrics(json.loads(RESULT.read_text()), destination)
     for name, arm in arms.items():
         write_metrics(arm, destination)
