@@ -698,6 +698,26 @@ class DeliveryEvidence:
         if projected._schedule_failed:
             prefer = False
             evidence["method"] = "projected_hbm_failure"
+        elif not self._schedule_costs:
+            # The first full allocation can fail before any reference
+            # exists. A successful projection must remain eligible on the
+            # same footing as an unpriced exact projection, even if both
+            # rows share a padded pitch. No speed comparison is possible.
+            seen = {}
+            budget = small.device_memory_budget_bytes
+            for case, _, lo, hi, _, low_peak, peak in projected._schedule_costs:
+                if not lo or lo != hi or seen.setdefault(case, lo) != lo:
+                    prefer = False
+                    evidence["method"] = "conflicting_projected_history"
+                    break
+                if budget is not None and (low_peak <= 0 or peak > budget):
+                    prefer = False
+                    evidence["method"] = "projected_hbm_headroom"
+                    break
+            else:
+                if self._schedule_failed:
+                    prefer = True
+                    evidence["method"] = "full_hbm_failure"
         elif projected._coordinate_comparison is not None:
             paired = projected._coordinate_comparison
             prefer = "implementation" in paired
@@ -716,7 +736,7 @@ class DeliveryEvidence:
             # failed. An unpriced projection is a recovery, not a timing win.
             prefer = True
             evidence["method"] = "full_hbm_failure"
-        elif self._schedule_costs:
+        else:
             # Each ID denotes a fully specified, already admitted plan,
             # including the selected peer wave and any packing strategy.
             # Do not treat an unmatched or inconsistent history as support.

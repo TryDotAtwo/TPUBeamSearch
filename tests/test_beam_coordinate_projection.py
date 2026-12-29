@@ -178,6 +178,56 @@ def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not(tmp_path, m
     assert prepare(**(fresh | dict(hbm_budget_bytes=limit + 1)))[0].projected_coordinates == width
 
 
+def test_first_full_oom_does_not_disqualify_verified_equal_pitch_projection(tmp_path, monkeypatch):
+    import jax
+    from tpu_beam_search import beam_permutation_search as api
+    from tpu_beam_search.beam_delivery_evidence import DeliveryEvidence
+
+    # A fixed last coordinate disappears. Both physical rows still need
+    # one 16-byte group, so the structural tie belongs to the full row.
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    moves = [[1, 0, 2, 3], [0, 2, 1, 3]]
+    tasks = [("root", [2, 1, 0, 3])]
+    monkeypatch.setattr(api, "make_sharded_search_calls", lambda *a, **kw: kw)
+    monkeypatch.setattr(api, "prepare_sharded_search_session", lambda calls, **kw: calls)
+
+    def prepare(mode="auto", budget=None):
+        prices = DeliveryEvidence(tmp_path, "equal-pitch", tasks=tasks)
+        session = api.prepare_graph_search(
+            moves, [0, 1, 2, 3], mesh=mesh, interpret=True, beam_width=2, max_steps=2,
+            solution_mode="first", coordinate_layout=mode, hbm_budget_bytes=budget,
+            reuse_frontier=False, sparse_s2=False, _delivery_evidence=prices)
+        return session.geometry, prices
+
+    wide, _ = prepare()
+    small, checked = prepare("projected")
+    assert wide.projected_coordinates is None and small.projected_coordinates == 3
+    assert small.frontier_storage_bytes_per_row == wide.frontier_storage_bytes_per_row
+    budget = max(p.estimated_device_peak_bytes_per_rank for p in (wide, small))
+    result = dict(status="depth_limit", history_mode="ram", counts=[2], paths=[],
+                  verification={"layers": ["ordered"]})
+    assert checked.observe(small, tasks, [result], 1.,
+                           [{"allocator": {"peak_bytes_in_use": budget + 1}}], {})
+    failed, cache = prepare(budget=budget + 1)
+    assert failed.projected_coordinates is None
+    cache.device_oom(failed, tasks)
+    recovered, info = prepare(budget=budget + 1)
+    assert recovered.projected_coordinates == 3
+    assert info.decision["coordinates"]["method"] == "full_hbm_failure"
+    # One byte less rules out the measured projection. Additional
+    # headroom removes the veto on the original executable.
+    blocked, info = prepare(budget=budget)
+    assert blocked.projected_coordinates is None
+    assert info.decision["coordinates"]["method"] == "projected_hbm_headroom"
+    assert prepare(budget=budget + 2)[0].projected_coordinates is None
+    result["verification"]["layers"] = ["changed"]
+    assert checked.observe(small, tasks, [result], .5,
+                           [{"allocator": {"peak_bytes_in_use": budget}}], {})
+    blocked, info = prepare(budget=budget + 1)
+    assert blocked.projected_coordinates is None
+    assert info.decision["coordinates"]["method"] == "conflicting_projected_history"
+
+
 def test_public_search_uses_original_distance_and_replays_across_the_row_limit():
     import jax
     from jax.sharding import Mesh
