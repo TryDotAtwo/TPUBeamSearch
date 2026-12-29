@@ -69,6 +69,44 @@ def test_constant_projection_still_checks_each_byte_and_keeps_the_actions():
         projection.encode(goal[[0, 2, 1]])
 
 
+def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not():
+    import jax
+    from jax.sharding import Mesh
+    from tpu_beam_search import prepare_graph_search
+    from tpu_beam_search.beam_permutation_search import estimate_permutation_capacity
+    from tpu_beam_search.beam_search_geometry import GeometryCapacityError
+
+    # A cycle and transposition generate S20 on each synchronised copy.
+    # There are binom(20, 10) = 184756 reachable labelings, more than K.
+    copies, width = 24, 20
+    goal = np.zeros(508, np.uint8)
+    blocks = np.arange(copies * width).reshape(copies, width)
+    goal[blocks[:, width // 2:]] = 1
+    moves = np.tile(np.arange(goal.size, dtype=np.int32), (2, 1))
+    moves[0, blocks] = np.roll(blocks, 1, axis=1)
+    moves[1, blocks[:, :2]] = blocks[:, 1::-1]
+    mesh = Mesh(np.asarray(jax.devices("cpu")[:4]), ("core",))
+    beam = 1 << 16
+    # Even the two uncompressed arenas alone exceed this budget by one.
+    budget = 2 * (beam // mesh.size) * (goal.size + 4) - 1
+    options = dict(mesh=mesh, max_steps=width, hbm_budget_bytes=budget, interpret=True,
+                   parents_per_slot=128, shard_count=1, rings_per_consume=2, final_chunk_width=128,
+                   sparse_s2=False, packed_frontier_moves=False)
+    with pytest.raises(GeometryCapacityError):
+        prepare_graph_search(moves, goal, lambda x, _: x[:, :2], (), beam_width=beam, **options)
+    estimate = estimate_permutation_capacity(moves, goal, **options)
+    assert estimate.geometry.beam_width >= beam
+    assert estimate.geometry.projected_coordinates == width
+    session = prepare_graph_search(moves, goal, beam_width=beam, **options)
+    assert session.geometry.beam_width == beam
+    assert session.geometry.estimated_device_peak_bytes_per_rank <= budget
+    assert session.geometry.projected_coordinates == width
+    assert session.coordinate_projection.multiplicities.tolist() == [copies] * width
+    root = goal[moves[0]]
+    encoded = session.coordinate_projection.encode(root)
+    np.testing.assert_array_equal(session.coordinate_projection.decode(encoded), root)
+
+
 def test_public_search_uses_original_distance_and_replays_across_the_row_limit():
     import jax
     from jax.sharding import Mesh

@@ -559,6 +559,8 @@ class PermutationSearchGeometry:
     # and L uncompressed consecutive parents to the scheduler.
     logical_parents_per_slot: int | None = None
     collector_cache: CollectorCachePlan | None = None
+    # Set only when a checked quotient replaces the logical coordinates.
+    projected_coordinates: int | None = None
 
 
 @dataclass(frozen=True)

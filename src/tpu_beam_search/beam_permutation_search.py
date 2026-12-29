@@ -524,8 +524,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     Row ``m`` of ``generators`` applies move ``m`` as ``state[generators[m]]``.
     Omit both scorer and weights for exact Hamming keys on the logical
     children. This default uses scale one and one bin per possible distance.
-    When the logical row exceeds the requested physical representation,
-    automatic Hamming may execute on a lossless coordinate quotient. Solutions
+    When a row or a requested beam does not fit its physical layout,
+    automatic Hamming tries a lossless coordinate quotient. Solutions
     use the original moves. Read original rows with result.published.read_rank.
     A supplied model retains scale 1024 and maximum Q 300 unless overridden.
     In ``score_mode='parent_q'``, ``score_ring(parents, weights)`` receives
@@ -580,7 +580,6 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             'inspect plan_permutation_search_geometry for the named-array limit '
             'and prepare a numeric beam_width')
     explicit = isinstance(generators, AdjacencyGraph)
-    projection = None
     if explicit:
         if (score_ring is not None or weights is not None or score_mode != 'parent_q'
                 or score_scale is not None or score_max_q is not None):
@@ -609,22 +608,79 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         if reuse_frontier is True or packed_frontier_moves is True:
             from .beam_cube555_frontier_codec import CUBE555_LOGICAL_BYTES
             logical_limit = min(logical_limit, CUBE555_LOGICAL_BYTES)
+
+    def bind(reduction):
+        # All physical alternatives get identical user constraints. The
+        # first timer starts before planning, including a refused layout.
+        return _prepare_representation(
+            generators, goal, score_ring, weights, reduction, prepare_started,
+            mesh=mesh, beam_width=beam_width, max_steps=max_steps, score_scale=score_scale,
+            score_max_q=score_max_q, touch_bfs_radius=touch_bfs_radius,
+            touch_bfs_max_entries=touch_bfs_max_entries, parents_per_slot=parents_per_slot,
+            shard_count=shard_count, rings_per_consume=rings_per_consume,
+            final_chunk_width=final_chunk_width, zobrist_seed=zobrist_seed,
+            hbm_budget_bytes=hbm_budget_bytes, stop_on_found=stop_on_found, sparse_s2=sparse_s2,
+            interpret=interpret, reuse_frontier=reuse_frontier, s3_peer_batch_size=s3_peer_batch_size,
+            packed_frontier_moves=packed_frontier_moves, solution_mode=solution_mode,
+            collect_extra_depths=collect_extra_depths, max_collected_solutions=max_collected_solutions,
+            solved_capacity=solved_capacity, score_mode=score_mode, geometry_timings=geometry_timings,
+            expected_full_layers=expected_full_layers, _delivery_evidence=_delivery_evidence,
+            _capacity_only=_capacity_only)
+
+    if explicit:
+        return bind(None)
+    if score_ring is not None or weights is not None or score_mode != "parent_q":
         if state_len > logical_limit:
-            # Preserve existing physical outputs on already representable
-            # inputs. Never change the input shape of an opaque scorer.
-            if score_ring is not None or weights is not None or score_mode != "parent_q":
-                raise ValueError(f'custom scoring requires the full logical width within {logical_limit} bytes')
-            from .beam_coordinate_projection import build_projection
-            projection = build_projection(generators, goal)
-            reduced = state_len if projection is None else projection.goal.size
-            if reduced > logical_limit:
-                raise ValueError(f'logical width {state_len} requires {reduced} coordinates '
-                                 f'after exact projection, physical limit {logical_limit}')
-            original_moves, original_goal = generators, goal
-            generators, goal = projection.generators, projection.goal
-            state_len = goal.size
-    public_moves, public_goal = ((generators, goal) if projection is None else
-                                 (original_moves, original_goal))
+            raise ValueError(f'custom scoring requires the full logical width within {logical_limit} bytes')
+        return bind(None)
+
+    from .beam_coordinate_projection import build_projection
+    if state_len > logical_limit:
+        projection = build_projection(generators, goal)
+        reduced = state_len if projection is None else projection.goal.size
+        if reduced > logical_limit:
+            raise ValueError(f'logical width {state_len} requires {reduced} coordinates '
+                             f'after exact projection, physical limit {logical_limit}')
+        return bind(projection)
+
+    # A legal response row can still exceed memory at the requested K.
+    # Try the quotient before refusing. No XLA execution or speculative
+    # allocation is needed to compare named peaks for the inverse query.
+    try:
+        ordinary = bind(None)
+    except GeometryCapacityError as original:
+        projection = build_projection(generators, goal)
+        if projection is None:
+            raise
+        try:
+            return bind(projection)
+        except GeometryCapacityError as reduced:
+            raise GeometryCapacityError(f'{original}. Projected layout: {reduced}') from original
+    if not _capacity_only:
+        return ordinary
+    projection = build_projection(generators, goal)
+    if projection is None:
+        return ordinary
+    try:
+        alternative = bind(projection)
+    except GeometryCapacityError:
+        return ordinary
+    return (alternative if alternative.geometry.beam_width > ordinary.geometry.beam_width
+            else ordinary)
+
+
+def _prepare_representation(
+        public_moves, public_goal, score_ring, weights, projection, prepare_started, *,
+        mesh, beam_width, max_steps, score_scale, score_max_q, touch_bfs_radius, touch_bfs_max_entries,
+        parents_per_slot, shard_count, rings_per_consume, final_chunk_width, zobrist_seed,
+        hbm_budget_bytes, stop_on_found, sparse_s2, interpret, reuse_frontier, s3_peer_batch_size,
+        packed_frontier_moves, solution_mode, collect_extra_depths, max_collected_solutions,
+        solved_capacity, score_mode, geometry_timings, expected_full_layers, _delivery_evidence,
+        _capacity_only):
+    explicit = isinstance(public_moves, AdjacencyGraph)
+    generators, goal = ((public_moves, public_goal) if projection is None else
+                        (projection.generators, projection.goal))
+    state_len = goal.size
     # A high-degree row spans consecutive 256-wide groups. The table
     # retains its original degree for validation and path reconstruction.
     move_count = weights.move_count if explicit else generators.shape[0]
@@ -909,13 +965,15 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                 known_device_bytes_per_rank=plan.known_device_bytes_per_rank + extra,
                 estimated_device_peak_bytes_per_rank=plan.estimated_device_peak_bytes_per_rank + extra,
                 device_memory_phases=tuple((phase, size + extra) for phase, size in plan.device_memory_phases))
+        if projection is not None:
+            plan = replace(plan, projected_coordinates=state_len)
         # Built-in tables are a pure function of the already bound graph.
         # Never identify a user-supplied model by its shape.
         timing_target = _geometry_target(
             mesh, public_moves, public_goal, score_ring, () if automatic_hamming or explicit else weights,
             (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
              stop_on_found, solution_mode, solved_capacity, reduce_first, reuse_frontier,
-             move_plan is not None, interpret))
+             move_plan is not None, interpret, state_len))
         options["timing_target"] = timing_target
         return plan, options, fixed, codec, move_plan, device_generators, device_goal, zobrist, sparse_s2
 
@@ -997,7 +1055,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             # the logical row. For other scorers keep both pre-slice widths:
             # the paged word reader can bypass the decoded storage tail.
             if score_mode == 'parent_q' and score_ring is hamming_q:
-                return ('integer_hamming',)
+                return ('integer_hamming', state_len)
             if explicit:
                 return ('ordered_edges', geometry.logical_parents_per_slot)
             return (settings['state_width'], geometry.retained_label_bytes_per_parent)
@@ -1067,6 +1125,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                 preferred = certify(preferred)
             if not plan.reserve_certified or preferred.reserve_certified:
                 plan = replace(preferred, device_memory_budget_bytes=hbm_budget_bytes)
+    if projection is not None and plan.projected_coordinates != state_len:
+        plan = replace(plan, projected_coordinates=state_len)
     ranks = plan.rank_count
     shard_count = plan.shard_count
     parents_per_slot = plan.parents_per_slot

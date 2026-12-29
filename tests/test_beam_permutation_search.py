@@ -282,6 +282,41 @@ def test_search_automatically_prices_only_matching_ready_requests(monkeypatch):
     assert prepare().geometry.final_chunk_width == base
 
 
+def test_ordinary_delivery_updates_only_the_same_verified_plan(tmp_path):
+    from dataclasses import replace
+    from tpu_beam_search.beam_delivery_evidence import DeliveryEvidence
+
+    plan = plan_permutation_search_geometry(
+        rank_count=1, beam_width=512, move_count=2, state_width=16)
+    tasks = [("query", [0, 1])]
+    devices = [dict(allocator=dict(peak_bytes_in_use=1))]
+    result = dict(status="depth_limit", history_mode="ram", counts=[512],
+                  depth=3, paths=[], replayed=0, attempted_by_rank=[0])
+
+    def choose():
+        return DeliveryEvidence(tmp_path, "host", tasks=tasks).select(plan, 3, pinned=False)
+
+    def record(geometry, seconds, *, audit=False, **changes):
+        cache = DeliveryEvidence(tmp_path, "host", tasks=tasks)
+        cache.select(geometry, 3, pinned=True)
+        row = dict(result, **changes)
+        if audit:
+            row["verification"] = dict(layers=["a", "b", "c"])
+        return cache.observe(geometry, tasks, [row], seconds, devices,
+                             dict(cache_hits=int(not audit), compile_requests_use_cache=1))
+
+    trial = replace(plan, final_chunk_width=plan.final_chunk_width // 2)
+    assert not record(trial, 3.)  # cannot self-authorize
+    assert record(plan, 10., audit=True)
+    assert record(trial, 5., audit=True)
+    assert choose() == trial.final_chunk_width
+    assert record(plan, 1.)
+    assert record(trial, 3.)  # warm pair contradicts the cold lead
+    assert choose() == plan.final_chunk_width
+    assert not record(trial, 1., attempted_by_rank=[1])
+    assert not record(trial, 1., paths=[[0]])  # missing replay
+
+
 def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp_path):
     from dataclasses import replace
     from tpu_beam_search.beam_delivery_evidence import DeliveryEvidence

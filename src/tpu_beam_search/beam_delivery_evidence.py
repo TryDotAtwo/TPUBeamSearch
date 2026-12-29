@@ -116,6 +116,7 @@ def _producer(plan):
     # Equal physical score rows may consume different CSR parent intervals.
     cache = getattr(plan, "collector_cache", None)
     return dict(logical_parents_per_slot=plan.logical_parents_per_slot,
+                projected_coordinates=plan.projected_coordinates,
                 collector_cache=None if cache is None else asdict(cache))
 
 
@@ -547,15 +548,50 @@ class DeliveryEvidence:
         except (OSError, ValueError, TypeError, sqlite3.Error):
             pass  # Preserve the original device error.
 
+    def _price_repeat(self, identity, regime, signature, seconds, peak):
+        """Reuse the unique checked outcome for the same executable and inputs."""
+        try:
+            if not self.path.is_file() or not peak:
+                return False
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                # Only the full verifier originates a summary linked to an
+                # ordered digest. A repeat can refer to it but cannot make
+                # its own. Keep older cache files usable by either version.
+                db.execute("BEGIN IMMEDIATE")
+                low, high = db.execute("""
+                    SELECT MIN(outcome),MAX(outcome) FROM transfer_trials
+                    WHERE scope=? AND width=? AND peer_override=? AND problem=?""",
+                                       identity).fetchone()
+                if not low or low != high or ":" not in low:
+                    return False
+                first, _ = low.split(":", 1)
+                # A different terminal result makes this option ineligible.
+                # An empty outcome is never accepted as matching history.
+                db.execute("""INSERT INTO transfer_trials
+                    (scope,width,peer_override,problem,regime,outcome,seconds,peak)
+                    VALUES (?,?,?,?,?,?,?,?)""",
+                           (*identity, regime, low if signature == first else "", seconds, peak))
+                return signature == first
+        except (OSError, sqlite3.Error):
+            return False
+
     def observe(self, plan, tasks, searches, seconds, devices, events, *,
                 verification_devices=None, verification_events=None):
+        # A repeated normal search can update elapsed time for an already
+        # audited executable. It cannot establish its ordered links or
+        # repair an allocation failure. A sampled prefix needs its own audit.
+        checked = all("verification" in s for s in searches)
+        if not checked and (self.verify_frontier or any("verification" in s for s in searches)
+                            or any(s.get("replayed") != len(s["paths"]) for s in searches)):
+            return False
+
         def complete(search):
-            if "verification" not in search or search["history_mode"] != "ram":
+            if search["history_mode"] != "ram":
                 return False
             if search["status"] != "sample_limit":
                 return search["status"] in ("depth_limit", "stop", "already_at_goal", "exhausted")
             # Price the measured prefix through publication, never the extrapolation.
-            return (isinstance(self.target, str) and self.target.startswith(_FIRST_READY)
+            return (checked and isinstance(self.target, str) and self.target.startswith(_FIRST_READY)
                     and search["verification"].get("final_rows") == plan.beam_width
                     and _sample_layer(search, plan.beam_width) is not None)
 
@@ -566,10 +602,14 @@ class DeliveryEvidence:
         identity = self._attempt(plan, tasks)
         # On a stop the accepted history can be empty. Include the actual
         # rank counts of hits and, when timed, the completed logical rings.
-        outcome = _key([(s["status"], s["paths"], s["counts"], s["verification"]["layers"],
-                         s.get("attempted_by_rank"),
-                         [layer.get("consumed_rings") for layer in s.get("layers", ())])
-                        for s in searches])
+        signature = _key([(s["status"], s["paths"], s["counts"], s.get("depth"),
+                           s.get("replayed"), s.get("attempted_by_rank"),
+                           s.get("first_full_depth"), s.get("full_transitions"),
+                           [(layer.get("status"), layer.get("counts"), layer.get("consumed_rings"))
+                            for layer in s.get("layers", ())]) for s in searches])
+        if checked:
+            links = _key([s["verification"]["layers"] for s in searches])
+            outcome = f"{signature}:{links}"
 
         def regime(counters):
             hits = counters.get("cache_hits", 0)
@@ -584,6 +624,8 @@ class DeliveryEvidence:
         # additional price of explicitly requested chunked readback/replay.
         cache = regime(events)
         search_peak = peak(devices)
+        if not checked:
+            return self._price_repeat(identity, cache, signature, seconds, search_peak)
         rows = [(*identity, cache, outcome, seconds, search_peak)]
         if self.verify_frontier:
             checks = [s["verification"].get("seconds") for s in searches]
