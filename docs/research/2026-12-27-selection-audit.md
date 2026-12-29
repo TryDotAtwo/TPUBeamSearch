@@ -131,6 +131,25 @@ A prior peak from a larger budget can rule out an alternative on the current hos
 * The [eight-device v6e request](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52121551081) expired during provisioning. The [TPU7x feasibility check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52017488979) had no applicable quota. The [JAX target check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52124715469) exercises 7x and 8i hardware descriptions without chips. No physical 7x, 8i, TPU9 or multi-host result follows.
 * [Earlier physical capacity measurements](../../README.md#ordinary-rank-sharded-search-api) include one 521,142,272 → 521,142,272 step. Projecting 111 depths from the observed prefix and one full step is a conditional time forecast. It does not establish a puzzle diameter, solve guarantee, absolute memory maximum or Kaggle runtime.
 
+### Reusing observations for generated graphs
+
+A procedural graph can have billions of vertices with a compact transition
+rule. Matching two rules by degree or by their Python names would conflate
+different programs. For plain closed functions the [implicit graph](../../src/tpu_beam_search/beam_implicit_graph.py)
+binds both functions' code and literal captures, the vertex, move and key
+domains, and the shape, dtype and contents of each snapshotted parameter.
+This uses no vertex probes and loads no serialized code. The ordinary
+installed selector additionally checks the package, host, device layout,
+flags and requested work. Arbitrary callables and mutable captures stay
+on the structural path. This conservative identity can miss equivalent
+functions in different source locations.
+
+For rows wider than the route byte, the producer uses a separate map
+iteration per logical ring. Holding the parents per ring and all other
+upstream choices fixed keeps each rule's actual argument shapes unchanged
+across blocked execution windows. Narrow user callbacks that can see a
+different batch stay on their original schedule.
+
 ### Directed expansion across row widths
 
 An ordered edge is identified by its original row and column. A missing edge yields no candidate. Parallel arcs remain distinct until deduplication. The injected first hash word is the nonzero vertex code. The remaining words are seeded contributions used in distribution. The host replays original edges and checks the final bytes after timed execution.

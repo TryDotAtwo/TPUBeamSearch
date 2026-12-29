@@ -1,5 +1,9 @@
 """Directed graphs generated from the current beam, without per-vertex storage."""
 from dataclasses import dataclass, field
+from hashlib import sha256
+from inspect import getclosurevars
+import marshal
+from types import CodeType, FunctionType
 from typing import Callable
 
 import jax
@@ -12,6 +16,38 @@ from .beam_adjacency import (
 
 
 _INVALID = (1 << 32) - 1
+
+
+def _literal(value):
+    if type(value) is tuple:
+        return all(_literal(x) for x in value)
+    return type(value) in (type(None), bool, int, float, complex, str, bytes)
+
+
+def _closed_function(callback):
+    """Bind a pure Python rule without running it or enumerating the graph.
+
+    Only immutable literals may enter from outside its arguments. Modules,
+    callable objects, nested code or mutable captures leave the ordinary
+    search available without transferable timings. The code object binds
+    instructions, embedded constants and the function signature. This is
+    a one-way fingerprint, never an executable loader.
+    """
+    if type(callback) is not FunctionType:
+        return None
+    code = callback.__code__
+    if any(isinstance(v, CodeType) for v in code.co_consts):
+        return None
+    variables = getclosurevars(callback)
+    if variables.builtins:
+        return None
+    captured = (tuple(sorted(variables.globals.items())),
+                tuple(sorted(variables.nonlocals.items())), callback.__defaults__,
+                tuple(sorted((callback.__kwdefaults__ or {}).items())))
+    if not _literal(captured):
+        return None
+    # Format 2 writes values without encoding Python reference sharing.
+    return sha256(marshal.dumps((code, captured), 2)).digest()
 
 
 def _parameter(value):
@@ -156,8 +192,24 @@ class ImplicitGraph(AdjacencyGraph):
         return self._program.rules.priority_limit
 
     def identity(self):
-        # Arbitrary closures do not have a transferable execution identity.
-        return None
+        """Bind both ordered operations and the actual parameter snapshots."""
+        rules = self._program.rules
+        try:
+            transition = _closed_function(rules.transition)
+            priority = None if rules.priority is None else _closed_function(rules.priority)
+            if transition is None or (rules.priority is not None and priority is None):
+                return None
+            h = sha256(b"implicit-ordered-arcs")
+            h.update(marshal.dumps((rules.vertex_count, rules.row_stride,
+                                    rules.priority_limit, transition, priority), 2))
+            for parameter in self._program.parameters:
+                h.update(marshal.dumps((parameter.dtype.str, parameter.shape), 2))
+                h.update(np.ascontiguousarray(parameter))
+            return h.hexdigest()
+        except (AttributeError, OSError, TypeError, ValueError, RecursionError):
+            # Optional evidence must not turn an otherwise legal graph into
+            # a refusal. In particular a closure cell can still be empty.
+            return None
 
     def routed_target_bounds(self, zobrist, ranks, shard_options):
         # No proof of bucket occupancy without enumerating possible targets.

@@ -8,6 +8,33 @@ from tpu_beam_search.beam_adjacency import successor_codes
 from tpu_beam_search.beam_stream2_batch import pallas_stream2_batch
 
 
+def test_implicit_evidence_binds_operations_captures_and_snapshot_without_evaluation():
+    def graph(step, values, priority=None):
+        def rule(xp, vertex, move, offsets):
+            return (vertex + offsets[move] + xp.uint32(step)) % xp.uint32(7)
+        return ImplicitGraph(7, 2, rule, priority=priority, priority_limit=1,
+                             parameters=(values,))
+
+    values = np.array([1, 2], np.uint32)
+    first = graph(1, values)
+    key = first.identity()
+    assert key and graph(1, values.copy()).identity() == key
+    assert graph(2, values).identity() != key
+    assert graph(1, values, lambda xp, v, a: v % xp.uint32(2)).identity() != key
+    values[1] = 3
+    assert first.identity() == key and graph(1, values).identity() != key
+
+    def unused(xp, vertex, move):
+        raise AssertionError
+
+    # A mutable capture cannot authorize a cached schedule, even if it
+    # currently holds the same scalar as a closed rule.
+    captured = [1]
+    other = ImplicitGraph(7, 2, lambda xp, v, m: v + captured[0])
+    assert other.identity() is None
+    assert ImplicitGraph(7, 2, unused).identity() is None  # external builtin
+
+
 def test_implicit_search_keeps_high_ids_and_original_parallel_move():
     n = 2**32 - 2
     start, preferred, goal = n - 2, n - 1, 1
@@ -69,6 +96,7 @@ def test_implicit_wide_moves_cross_windows_and_replay_high_vertices():
     session = prepare_graph_search(graph, goal, mesh=mesh, beam_width=1, max_steps=2,
                                    parents_per_slot=1, rings_per_consume=2,
                                    shard_count=1, interpret=True)
+    assert session.geometry_timing_target is not None
     layers = []
     result, solutions = session.search(start, on_depth=layers.append)
     assert layers[0]["consumed_rings"] == 3

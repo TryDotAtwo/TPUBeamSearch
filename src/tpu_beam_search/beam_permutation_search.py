@@ -1024,7 +1024,9 @@ def _prepare_representation(
     # every logical ring. Only a proven pointwise integer producer may
     # change the number of rings in a physical call. The single-ring
     # scheduler uses a different payload and polling path.
-    exact_rows = ((explicit and type(weights) is GraphTransitions) or
+    # Wide implicit producers call the rule once per logical ring via
+    # lax.map. Changing W does not change its inputs, masks or lane order.
+    exact_rows = ((explicit and (type(weights) is GraphTransitions or weights.extended_edges)) or
                   (score_mode == 'parent_q' and score_ring is hamming_q
                    and isinstance(weights, HammingTargets)))
     windows = (range(2, MAX_RINGS_PER_CONSUME + 1)
