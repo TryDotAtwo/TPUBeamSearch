@@ -350,6 +350,22 @@ def test_verified_delivery_cost_survives_process_and_requires_equal_evidence(tmp
     assert pick(constrained, "with-replay", start=[2, 1], verify=True)[0] == checked
     failed.device_oom(trial, [("problem", [2, 1])])
     assert pick(constrained, "with-replay", start=[2, 1], verify=True)[0] == base
+    # A previous control is still the oracle after free HBM shrinks.
+    # The alternative at the limit is slower but valid. A faster result
+    # with the wrong links or a larger peak may not rescue the search.
+    budget = constrained.device_memory_budget_bytes
+    target = "reduced-headroom"
+    assert add(base, [2, 1], 1., target=target, peak=budget + 1)
+    assert add(base // 2, [2, 1], 2., target=target, peak=budget)
+    assert add(base // 4, [2, 1], .5, target=target, peak=budget, links="wrong")
+    assert add(base * 2, [2, 1], .5, target=target, peak=budget + 1)
+    assert pick(constrained, target, start=[2, 1])[0] == base
+    failed = DeliveryEvidence(tmp_path, target)
+    failed.select(constrained, 3, pinned=True)
+    failed.device_oom(constrained, [("problem", [2, 1])])
+    retry, info = pick(constrained, target, start=[2, 1])
+    assert retry == base // 2 and info["method"] == "paired_hbm_recovery"
+
     # Same program, horizon and monitoring. Short measurements must
     # not inherit savings earned by finishing all three layers.
     from tpu_beam_search.beam_delivery_evidence import delivery_target

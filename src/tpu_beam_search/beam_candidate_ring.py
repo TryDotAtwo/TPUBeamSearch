@@ -114,9 +114,17 @@ def assemble_candidate_ring(slot_batches, parent_counts, *,
             or parent_counts.dtype != jnp.uint32):
         raise ValueError('parent_counts must match the ring slot controls')
 
+    slot_errors = jnp.stack(tuple(batch.error for batch in slot_batches))
+    slot_error_counts = slot_errors[:,0,0]
+    slot_first_errors = slot_errors[:,1,0]
+    # S2 deliberately closes a failed slot by reporting zero candidates.
+    # Check the actual parent controls, but do not turn that closure into
+    # a second malformed header that masks the first bad candidate.
+    actual = jnp.stack(tuple(batch.count[0] for batch in slot_batches))
+    closed = (slot_error_counts != 0) & (actual == 0)
     reported = jnp.zeros((slots,128),jnp.uint32)
-    reported = reported.at[:,0].set(
-        jnp.stack(tuple(batch.count[0] for batch in slot_batches)))
+    reported = reported.at[:,0].set(jnp.where(
+        closed, parent_counts[:,0] * jnp.uint32(move_count), actual))
     valid_mask, live_count, validity_error = pallas_candidate_ring_validity(
         parent_counts,
         slot_candidate_capacity=slot_candidate_capacity,
@@ -125,6 +133,10 @@ def assemble_candidate_ring(slot_batches, parent_counts, *,
         slot_candidate_counts=reported,
         interpret=interpret,
     )
+
+    rejected = jnp.any(slot_error_counts != 0)
+    valid_mask = jnp.where(rejected, jnp.uint32(0), valid_mask)
+    live_count = jnp.where(rejected, jnp.uint32(0), live_count)
 
     def pack_plane(name, rows):
         # Trim each physical S2 tail *before* joining the slots. The
@@ -152,9 +164,6 @@ def assemble_candidate_ring(slot_batches, parent_counts, *,
         solution_hashes = jnp.pad(solution_hashes,((0,0),(0,padding)))
         suffix_ids = jnp.pad(suffix_ids,((0,0),(0,padding)))
 
-    slot_errors = jnp.stack(tuple(batch.error for batch in slot_batches))
-    slot_error_counts = slot_errors[:,0,0]
-    slot_first_errors = slot_errors[:,1,0]
     total_errors = jnp.uint32(0)
     first_error = jnp.uint32(0xffffffff)
     for slot in range(slots):

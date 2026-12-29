@@ -342,7 +342,8 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(
     # the implicit serial handshake on an unknown chip grid.
     by_plan = defaultdict(dict)
     control = (baseline, 0, *implementation)
-    blocked = set()
+    inconsistent = set()
+    memory_veto = set(failed)
     # Condition only on the starts supplied before preparation. Even
     # one-sided evidence precludes borrowing a different start's win.
     known = problem is not None and any(row[2] == problem for row in rows)
@@ -352,10 +353,15 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(
         if not _valid_width(width, limit) or type(peer) is not int or not 0 <= peer < ranks:
             continue
         if (not lo or lo != hi or not isfinite(cost) or cost <= 0 or
-                (known and outcomes.setdefault((mode, case), lo) != lo) or
-                (budget is not None and (low_peak <= 0 or peak > budget))):
-            blocked.add(mode)
+                (known and outcomes.setdefault((mode, case), lo) != lo)):
+            inconsistent.add(mode)
             continue
+        # A change in headroom can rule out a launch. It cannot erase
+        # verified links used to check a different executable. Only a
+        # matching device OOM licenses a slower recovery in preference
+        # to the structural control. High-water marks alone are not OOMs.
+        if budget is not None and (low_peak <= 0 or peak > budget):
+            memory_veto.add(mode)
         by_plan[mode][case, regime] = (lo, cost)
     reference = by_plan.get(control)
     decision = dict(method="structural", baseline=baseline, selected=baseline,
@@ -364,7 +370,7 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(
         decision["conditioning"] = "ordered_starts" if known else "all_observed"
     if failed:
         decision["prior_hbm_failures"] = sorted(failed)
-    if not reference or control in blocked:
+    if not reference or control in inconsistent:
         return decision
     # A device allocation failure censors feasibility. It supplies no
     # timing sample. If it hit the control, an equally verified transfer
@@ -372,7 +378,7 @@ def _choose(rows, baseline, budget, limit, ranks, *, failed=(), implementation=(
     recovery = control in failed
     ranked = []
     for mode in sorted(by_plan):
-        if mode == control or mode in blocked or mode in failed:
+        if mode == control or mode in inconsistent or mode in memory_veto:
             continue
         trial = by_plan[mode]
         if known:

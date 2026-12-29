@@ -119,3 +119,9 @@ def test_implicit_invalid_live_edges_close_both_s2_outputs():
         jnp.zeros((1,), jnp.uint32), score_bins=1, interpret=True)
     assert batch.error[:, 0].tolist() == [2, 1]
     assert batch.count.tolist() == [0] and not batch.found.any()
+    from tpu_beam_search.beam_candidate_ring import assemble_candidate_ring
+    control = jnp.zeros((1, 128), jnp.uint32).at[0, 0].set(1)
+    ring = assemble_candidate_ring((batch,), control, slot_candidate_capacity=4,
+                                   move_count=4, candidate_capacity=128, interpret=True)
+    assert ring.error[:, 0].tolist() == [2, 1]
+    assert not ring.valid_mask.any() and not ring.batch.found.any() and not ring.live_count.any()
