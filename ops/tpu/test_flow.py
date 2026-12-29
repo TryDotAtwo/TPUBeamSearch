@@ -36,6 +36,39 @@ class RecoveryTest(unittest.TestCase):
             for command in (queue, vm):
                 self.assertEqual(command[command.index("delete") + 1], controller.NAME)
 
+    def test_next_model_job_inherits_compile_profile_without_exporting_again(self):
+        job = dict(beam=1000, depth=6, row=40, scramble=20, seed=0)
+        request = dict(workload="portable", case=dict(job, export_cache=True, cache_replay=True),
+                       followups=[dict(job, row=37)])
+        calls, exports = [], []
+
+        def run(cmd, **opts):
+            if cmd[0] == "tar":
+                path = opts["cwd"] / "ops/tpu/request.json"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(request))
+            elif "--output" in cmd:
+                env = opts["env"]
+                calls.append((cmd[cmd.index("--row") + 1], env["JAX_COMPILATION_CACHE_DIR"],
+                              env["JAX_TRACEBACK_IN_LOCATIONS_LIMIT"],
+                              env["JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS"],
+                              env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"]))
+                Path(cmd[cmd.index("--output") + 1]).write_text('{"status":"complete"}')
+            elif "tpu_beam_search.beam_cache_seed" in cmd:
+                exports.append(cmd)
+                # Skip publication, keeping the installed in-place cache.
+                raise worker.subprocess.CalledProcessError(1, cmd)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(worker.tempfile, "mkdtemp", return_value=tmp),
+              patch.object(worker.subprocess, "run", side_effect=run),
+              patch.object(worker, "next_case", return_value=(None, "empty")),
+              patch.object(worker, "send")):
+            worker.run(controller.SHA, "no-bucket", controller.NAME)
+            self.assertEqual(calls, [(row, str(Path(tmp) / "cube/xla"), "0", "1", "0")
+                                     for row in ("40", "37")])
+            self.assertEqual(len(exports), 1)
+
     def test_reuse_then_resync_and_late_failure_keeps_verified_prefix(self):
         first = dict(star_positions=4, beam=7, depth=3, verify_frontier=True)
         request = dict(workload="portable", case=first, followups=[dict(first, star_copies=2)])

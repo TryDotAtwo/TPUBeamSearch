@@ -157,7 +157,8 @@ def next_case(launch, sha, index, remaining):
         return None, "rejected"
 
 
-def portable_case(spec, *, root, runtime, repo, work, python, sha, bucket, launch, started, receipt, step):
+def portable_case(spec, *, initial, root, runtime, repo, work, python, sha, bucket, launch,
+                  started, receipt, step):
     receipt["prepare_seconds"] = time.monotonic() - started
     output = root / "search.json"
     env = dict(os.environ, JAX_PLATFORMS="tpu", JAX_ENABLE_X64="0",
@@ -217,12 +218,14 @@ def portable_case(spec, *, root, runtime, repo, work, python, sha, bucket, launc
         args.append("--verify-frontier")
     if spec.get("tune_gather"):
         args.append("--tune-paged-gather")
-    if spec.get("export_cache"):
+    # Keep the compile profile of the first task across the allocation.
+    # Exporting an archive and replaying it remain per-task operations.
+    if initial.get("export_cache"):
         # Nested Mosaic bytecode can retain installation paths
         # even if JAX strips the outer computation's debug info.
         env.update(JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS="1",
                    JAX_TRACEBACK_IN_LOCATIONS_LIMIT="0")
-    if spec.get("cache_replay"):
+    if initial.get("cache_replay"):
         env.update(JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
                    JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="-1",
                    JAX_COMPILATION_CACHE_MAX_SIZE="-1",
@@ -440,9 +443,9 @@ def run(sha, bucket, launch, *, policy=None):
                                                "--torch-only"], 420)
                     have_torch = True
                 receipt["case_source"] = installed
-                portable_case(spec, root=root, runtime=runtime, repo=repo, work=work, python=python,
-                              sha=sha, bucket=bucket, launch=launch, started=started,
-                              receipt=receipt, step=step)
+                portable_case(spec, initial=cases[0], root=root, runtime=runtime, repo=repo,
+                              work=work, python=python, sha=sha, bucket=bucket, launch=launch,
+                              started=started, receipt=receipt, step=step)
                 if not receipt["ok"] or request.get("provisioning") == "observe-spot" or spec.get("score_only"):
                     return
                 session.completed(time.monotonic() - started)
