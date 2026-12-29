@@ -21,10 +21,12 @@ def test_ordered_csr_edges_use_global_cutoff_and_replay_through_a_sink(tmp_path,
     source = tmp_path / "directed.json"
     source.write_text(json.dumps(dict(start=0, goal=6, adjacency=rows, scores=scores)))
     args = cli._parser().parse_args(["solve", str(source), "--beam", "2", "--max-steps", "3",
-                                    "--cpu", "--verify-frontier", "--cache-dir", str(tmp_path)])
+                                    "--cpu", "--verify-frontier", "--rings-per-consume", "2",
+                                    "--cache-dir", str(tmp_path)])
     monkeypatch.setattr(cli.jax.config, "update", lambda *args: None)
     report = cli._run(args, cli.Events())
     assert report["graph"]["layout"] == "csr" and report["score_classes"] == 3
+    assert report["geometry"]["rings_per_consume"] == 2
     search, = report["searches"]
     assert search["status"] == "stop" and search["depth"] == 2
     assert search["paths"] == [[1, 0, 0]]
@@ -174,6 +176,55 @@ def test_implicit_tied_layer_admits_uniform_reserve_or_keeps_dynamic_fallback():
         hbm_budget_bytes=plan.estimated_device_peak_bytes_per_rank - 1).geometry
     assert limited.beam_width == 32 and limited.clean_bucket_bound == 1024
     assert not limited.reserve_certified and limited.bank_capacity < plan.bank_capacity
+
+
+def test_execution_window_changes_only_after_matching_ordered_first_hit(tmp_path):
+    from tpu_beam_search.beam_delivery_evidence import DeliveryEvidence
+
+    # Two parallel goal edges at the first lane of rings 2 and 4. The
+    # single-rank consumer must stop inside the window, including after a
+    # paid window change, without draining the second goal edge.
+    graph = AdjacencyGraph([[1] * 256 + [2] + [1] * 511 + [2], [], []])
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    tasks = [("start", 0)]
+
+    def prepare(window=None):
+        evidence = DeliveryEvidence(tmp_path, "ordered-csr", tasks=tasks)
+        session = prepare_graph_search(
+            graph, 2, mesh=mesh, beam_width=1, max_steps=1, parents_per_slot=1,
+            shard_count=1, interpret=True, rings_per_consume=window, _delivery_evidence=evidence)
+        return session, evidence
+
+    def record(session, cache, search, seconds):
+        # Control elapsed time only. All outcomes and counters come from the
+        # public search, except for the deliberately corrupted observation.
+        assert cache.observe(session.geometry, tasks, [search], seconds,
+                             [{"allocator": {"peak_bytes_in_use": 1}}], {})
+
+    def search(window, seconds):
+        session, evidence = prepare(window)
+        rows = []
+        result, solutions = session.search(0, on_depth=rows.append)
+        assert result.status == "stop" and result.published.depth == 0
+        assert result.solved.attempted_by_rank == (1,)
+        assert [r["consumed_rings"] for r in rows] == [2]
+        solution, = solutions
+        assert solution.path.moves == (256,) and solution.replay.reached_goal
+        row = dict(status=result.status, history_mode="ram", counts=result.published.counts,
+                   paths=[solution.path.moves], layers=rows, attempted_by_rank=result.solved.attempted_by_rank,
+                   verification=session.verify_frontier(0, result.published))
+        record(session, evidence, row, seconds)
+        return session, row
+
+    reference, row = search(None, 3.)
+    assert reference.geometry.rings_per_consume == 4
+    search(3, 2.)
+    record(*prepare(2), dict(row, attempted_by_rank=(2,)), 1.)
+    record(*prepare(1), row, 0.5)
+    selected, cache = prepare()
+    assert selected.geometry.rings_per_consume == cache.decision["rings_per_consume"] == 3
+    assert selected._session.calls.frontier_calls.consumer_block.width == 3
+    assert prepare(4)[0].geometry.rings_per_consume == 4
 
 
 def test_first_graph_hit_keeps_the_earliest_ordinal_and_counts_every_attempt():

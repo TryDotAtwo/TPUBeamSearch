@@ -9,7 +9,8 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 from . import beam_search_observations as _observations
-from .beam_adjacency import AdjacencyGraph, AdjacencyStructure, successor_codes
+from .beam_adjacency import AdjacencyGraph, AdjacencyStructure, GraphTransitions, successor_codes
+from .beam_frontier_ring import MAX_RINGS_PER_CONSUME
 from .beam_depth_driver import (
     BeamSearchResult,
     ReplayedSolution,
@@ -793,10 +794,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         if delivery is not None:
             # Reprice the measured implementation. Let neither its tables
             # nor the new memory limit change the scorer or tie traversal.
-            original, chunk, peer = delivery
+            original, chunk, peer, window = delivery
             options.update(shard_count=original.shard_count, parents_per_slot=original.parents_per_slot,
                            _logical_parents_per_slot=original.logical_parents_per_slot,
-                           rings_per_consume=original.rings_per_consume,
+                           rings_per_consume=window,
                            final_chunk_width=chunk, s3_peer_batch_size=peer)
         # Direct checking admits both exact hash layouts. With a folded
         # alphabet the correction table can be smaller than the dense one.
@@ -904,6 +905,16 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     timing_target = options['timing_target']
     reuse_frontier = options['reuse_frontier']
     collect_limits = (collect_extra_depths, max_collected_solutions) if collect else None
+    # In a blocked consumer the stop vote and commit still occur after
+    # every logical ring. Only a proven pointwise integer producer may
+    # change the number of rings in a physical call. The single-ring
+    # scheduler uses a different payload and polling path.
+    exact_rows = ((explicit and type(weights) is GraphTransitions) or
+                  (score_mode == 'parent_q' and score_ring is hamming_q
+                   and isinstance(weights, HammingTargets)))
+    windows = (range(2, MAX_RINGS_PER_CONSUME + 1)
+               if first and exact_rows and plan.rings_per_consume > 1
+               and rings_per_consume is None else ())
     # Price only matched shapes for the actual scorer, S2 mode and codec.
     # An unrelated or over-budget observation must not turn off passive
     # learning for this session. Recheck all actual memory and ABI limits.
@@ -958,10 +969,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
 
         def admit(mode):
             nonlocal preferred
-            chunk, peer, arenas, delta, packed = mode
+            chunk, peer, arenas, delta, packed, window = mode
             try:
                 trial = layout(arenas == 1, delta, packed_frontier_moves=packed,
-                               delivery=(plan, chunk, peer or None))
+                               delivery=(plan, chunk, peer or None, window))
             except GeometryCapacityError:
                 return False
             proposed, settings = trial[:2]
@@ -969,7 +980,9 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                     or proposed.bank_capacity != plan.bank_capacity
                     or proposed.frontier_capacity != plan.frontier_capacity
                     or scored_input(proposed, settings) != shape
-                    or (proposed.frontier_arena_count, trial[-1], trial[4] is not None) != mode[2:]):
+                    or proposed.logical_parents_per_slot != plan.logical_parents_per_slot
+                    or (proposed.frontier_arena_count, trial[-1], trial[4] is not None,
+                        proposed.rings_per_consume) != mode[2:]):
                 return False
             storage = _delivery_evidence.storage_eligible
             if storage is not None and not storage(proposed, settings['structure']):
@@ -979,7 +992,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
 
         _delivery_evidence.select(
             plan, max_steps, pinned=final_chunk_width is not None or peer_pinned, structure=structure,
-            scoring=scoring, implementation=implementation, alternatives=variants(), admit=admit)
+            scoring=scoring, implementation=implementation, alternatives=variants(),
+            admit=admit, windows=windows)
         if preferred is not None:
             (plan, options, fixed, codec, host_move_plan, device_generators, device_goal,
              zobrist, sparse_s2) = preferred
@@ -989,7 +1003,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             reuse_frontier = options['reuse_frontier']
     elif expected_full_layers is None and not peer_pinned:
         axes = (shard_count, parents_per_slot, rings_per_consume, final_chunk_width, None)
-        preferred = _observations.choose_observed(plan, timing_target, max_steps, collect_limits, axes)
+        preferred = _observations.choose_observed(
+            plan, timing_target, max_steps, collect_limits, axes, windows=windows)
         if preferred is not plan:
             if explicit:
                 preferred = certify(preferred)

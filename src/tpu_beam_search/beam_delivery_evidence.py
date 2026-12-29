@@ -441,7 +441,7 @@ class DeliveryEvidence:
         return _key(["verify_frontier", scope])
 
     def select(self, plan, max_steps, *, pinned, structure=None, scoring=None,
-               implementation=None, alternatives=(), admit=None):
+               implementation=None, alternatives=(), admit=None, windows=()):
         baseline = plan.final_chunk_width
         self.scope = None
         # Direct callers without table identities stay in a separate scope.
@@ -454,21 +454,31 @@ class DeliveryEvidence:
             self.decision = dict(method="unmatched_storage", selected=baseline)
             return baseline
 
-        def scope_for(variant):
+        # Keep the execution window in each identity, including on failure.
+        # Only the caller can certify interchangeable scorer shapes.
+        def scope_for(mode):
             return _key([self.target, max_steps, plan.beam_width, plan.rank_count,
                          plan.shard_count, plan.bank_capacity, plan.parents_per_slot,
-                         plan.rings_per_consume, _producer(plan), scoring, variant])
+                         mode[-1], _producer(plan), scoring, mode[:-1]])
 
-        self.scope = scope_for(self.implementation)
+        # Measuring a compiled full layer changes termination with cache
+        # state. Keep that stopping rule outside whole-request adaptation.
+        if isinstance(self.target, str) and self.target.startswith(_FIRST_READY):
+            windows = ()
+        baseline_mode = (*self.implementation, plan.rings_per_consume)
+        self.scope = scope_for(baseline_mode)
         self.decision = dict(method="pinned" if pinned else "structural",
                              baseline=baseline, selected=baseline)
         try:
             if pinned or not self.path.is_file():
                 return baseline
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-                variants = {self.scope: self.implementation}
+                variants = {self.scope: baseline_mode}
                 if admit is not None:
-                    variants.update((scope_for(v), v) for v in alternatives)
+                    for v in alternatives:
+                        for window in windows or (plan.rings_per_consume,):
+                            mode = (*v, window)
+                            variants[scope_for(mode)] = mode
                 marks = ",".join("?" for _ in variants)
                 costs = ({self._checked_scope(k): v for k, v in variants.items()}
                          if self.verify_frontier else variants)
@@ -489,11 +499,14 @@ class DeliveryEvidence:
                     failed.update((width, peer, *variants[scope]) for scope, width, peer in failures)
             self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
                                     MAX_VARIABLE_CHUNK, plan.rank_count, failed=failed,
-                                    implementation=self.implementation, admit=admit, problem=self.problem)
+                                    implementation=baseline_mode, admit=admit, problem=self.problem)
             self.decision["includes_verification"] = self.verify_frontier
             # Charge successes and OOMs to the actual executable.
-            self.implementation = self.decision.get("implementation", self.implementation)
-            self.scope = scope_for(self.implementation)
+            if "implementation" in self.decision:
+                selected = self.decision["implementation"]
+                self.scope = scope_for(selected)
+                self.implementation = selected[:-1]
+                self.decision.update(implementation=self.implementation, rings_per_consume=selected[-1])
         except (OSError, ValueError, TypeError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
             return baseline
@@ -545,7 +558,11 @@ class DeliveryEvidence:
             return False
         # Compare like requests without storing their inputs or links.
         identity = self._attempt(plan, tasks)
-        outcome = _key([(s["status"], s["paths"], s["counts"], s["verification"]["layers"])
+        # On a stop the accepted history can be empty. Include the actual
+        # rank counts of hits and, when timed, the completed logical rings.
+        outcome = _key([(s["status"], s["paths"], s["counts"], s["verification"]["layers"],
+                         s.get("attempted_by_rank"),
+                         [layer.get("consumed_rings") for layer in s.get("layers", ())])
                         for s in searches])
 
         def regime(counters):

@@ -66,18 +66,19 @@ def remember(session, clock, start, result, solutions):
         peaks = ()
     key = (target, plan.beam_width, session._max_steps, session._collect_limits,
            start.tobytes(), result.status, result.published.depth,
-           tuple(tuple(solution.path.moves) for solution in solutions))
+           tuple(tuple(solution.path.moves) for solution in solutions),
+           tuple(getattr(result.solved, 'attempted_by_rank', ())))
     with _lock:
         _live[history] = _Observation(plan, key, elapsed, peaks)
 
 
-def choose_observed(plan, target, max_steps, limits, pins):
+def choose_observed(plan, target, max_steps, limits, pins, *, windows=()):
     """Select only from matched, resident histories of normal, fresh searches.
 
-    Compare complete costs on the same inputs and horizon. Only vary
-    final chunking and peer concurrency together. Changing S3 shards can
-    change ties, and changing ring shapes can change S1 rounding or stop.
-    Comparing links on past starts cannot justify such a change.
+    Compare complete costs on the same inputs and horizon. Keep S3
+    partitioning, logical rings and termination fixed. Only accept other
+    execution windows when the caller knows that keys are invariant.
+    Comparing links on past starts cannot establish this by itself.
     """
     if target is None:
         return plan
@@ -87,7 +88,10 @@ def choose_observed(plan, target, max_steps, limits, pins):
                    if obs.key[:4] == scope]
     # Equal physical S2 rows can represent different logical CSR epochs.
     records = [(history, obs) for history, obs in records
-               if obs.geometry.logical_parents_per_slot == plan.logical_parents_per_slot]
+               if obs.geometry.logical_parents_per_slot == plan.logical_parents_per_slot
+               and obs.geometry.bank_capacity == plan.bank_capacity
+               and obs.geometry.frontier_capacity == plan.frontier_capacity
+               and obs.geometry.collector_cache == plan.collector_cache]
     baseline = _axes(plan)
     references = [(history, obs) for history, obs in records if _axes(obs.geometry) == baseline]
     if not references:
@@ -98,7 +102,7 @@ def choose_observed(plan, target, max_steps, limits, pins):
         axes = _axes(obs.geometry)
         if axes == baseline or any(pin is not None and pin != value for pin, value in zip(pins, axes)):
             continue
-        if axes[:3] != baseline[:3]:
+        if axes[:2] != baseline[:2] or axes[2] not in (windows or (baseline[2],)):
             continue
         options.setdefault(axes, []).append((history, obs))
 

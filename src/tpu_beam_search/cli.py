@@ -198,6 +198,8 @@ def _parser(*, in_memory=False):
         solve.add_argument("graph", type=Path,
                            help="JSON start, goal and generators or adjacency, or JSON/NPZ CSR indptr/targets")
     solve.add_argument("--cpu", action="store_true", help="single CPU Pallas interpreter for small tasks")
+    solve.add_argument("--rings-per-consume", type=int,
+                       help="pin a physical window for comparison, preserving logical ring boundaries")
     cube = sub.add_parser("cube555", parents=[common], help="released ResMLPQ and competition inputs")
     cube.add_argument("--row", action="append", type=int, default=[], help="initial_state_id, repeatable")
     cube.add_argument("--scramble", type=int, help="also solve a reproducible generated scramble")
@@ -281,6 +283,7 @@ def _run(args, events):
             work = weights.work(len(goal))
             result.update(scorer="hamming_q", distinct_hamming_targets=work["targets"],
                           scorer_work=work)
+        options["rings_per_consume"] = args.rings_per_consume
     program = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                result.get("checkpoint"), timed=None, storage=None)
     target = None
@@ -484,7 +487,8 @@ def _run(args, events):
                 depth=int(outcome.published.depth), seconds=elapsed, layers=layers, paths=paths,
                 full_transition=transitions > 0, first_full_depth=first_full,
                 full_transitions=transitions,
-                replayed=len(paths), events=dict(events.counters - before)))
+                replayed=len(paths), events=dict(events.counters - before),
+                attempted_by_rank=list(map(int, getattr(outcome.solved, "attempted_by_rank", ())))))
             if isinstance(moves, AdjacencyGraph):
                 result["searches"][-1]["vertices"] = [moves.vertex_path(start, path) for path in paths]
             result["devices"] = _devices(mesh)

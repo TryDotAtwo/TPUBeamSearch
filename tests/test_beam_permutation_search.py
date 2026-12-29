@@ -500,12 +500,12 @@ def test_verified_delivery_rebuilds_only_compatible_layouts(tmp_path, monkeypatc
     tasks = [("problem", [2, 1, 0])]
     peaks = []
 
-    def prepare(*, cost=None, links="ordered", **pins):
+    def prepare(*, cost=None, links="ordered", parents=8, window=1, mode=None, **pins):
         cache = DeliveryEvidence(tmp_path, "same-graph-model-and-mesh")
         app = prepare_permutation_search(
             [[1, 0, 2], [0, 2, 1]], [0, 1, 2], *scorer, mesh=mesh, beam_width=2,
-            max_steps=3, parents_per_slot=8, shard_count=1, rings_per_consume=1,
-            interpret=True, _delivery_evidence=cache, **pins)
+            max_steps=3, parents_per_slot=parents, shard_count=1, rings_per_consume=window,
+            solution_mode=mode, interpret=True, _delivery_evidence=cache, **pins)
         plan = app.geometry
         if cost is not None:
             # Supply host-only timing fixtures at the installed cache boundary.
@@ -515,6 +515,23 @@ def test_verified_delivery_rebuilds_only_compatible_layouts(tmp_path, monkeypatc
             assert cache.observe(plan, tasks, [row], cost,
                                  [{"allocator": {"peak_bytes_in_use": peaks[-1]}}], {})
         return app, cache
+
+    # Two logical rings and a measured larger physical window. Even a
+    # matching path cannot authorize changing a callback's input shape.
+    control, _ = prepare(cost=9., parents=1, window=None, mode="first")
+    assert control.geometry.rings_per_consume == 2
+    prepare(cost=2., parents=1, window=3, mode="first")
+    windowed, db = prepare(parents=1, window=None, mode="first")
+    expected = 3 if integer_hamming else 2
+    assert windowed._session["calls"]["rings_per_consume"] == expected
+    assert windowed.geometry.rings_per_consume == expected
+    if integer_hamming:
+        limit = max(peaks)
+        windowed, db = prepare(parents=1, window=None, mode="first", hbm_budget_bytes=limit)
+        assert windowed.geometry.rings_per_consume == 3
+        db.device_oom(windowed.geometry, tasks)
+        retry, _ = prepare(parents=1, window=None, mode="first", hbm_budget_bytes=limit)
+        assert retry.geometry.rings_per_consume == 2
 
     control, _ = prepare(cost=10.)
     assert control.geometry.frontier_arena_count == 2
