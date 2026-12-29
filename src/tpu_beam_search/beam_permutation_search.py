@@ -217,7 +217,7 @@ class PermutationSearchSession:
     coordinate_projection: object = None
     hamming_work: dict | None = None
 
-    def tune_paged_gather(self, published):
+    def tune_paged_gather(self, published, *, apply=True):
         """Choose a reader for subsequent windows of this prepared session.
 
         Call on a live, accepted full frontier between serial searches or
@@ -238,7 +238,7 @@ class PermutationSearchSession:
             return dict(selected='configured', reason='frontier_not_full')
         if self._first_request is not None:
             self._first_request.take()  # A live calibration changes the prepared reader.
-        return tune(storage, published.counts, paired_interleaved_measure)
+        return tune(storage, published.counts, paired_interleaved_measure, apply=apply)
 
     def verify_frontier(self, start, published):
         """Check links and replay every live final row, outside the timed search.
@@ -425,8 +425,14 @@ class PermutationSearchSession:
                     else:
                         block = self._session.calls.frontier_calls.consumer_block
                         activate = getattr(block, 'activate_alternative', None)
-                        if activate is not None and _gather_prior(int(current.depth)):
-                            restore = activate()
+                        if activate is not None:
+                            choose = _gather_prior(int(current.depth))
+                            if callable(choose):
+                                # No reader is changed by the comparison. Only
+                                # install the posterior decision for this task.
+                                choose = choose(lambda: self.tune_paged_gather(current, apply=False))
+                            if choose:
+                                restore = activate()
 
             extra['before_depth'] = before_depth
         try:

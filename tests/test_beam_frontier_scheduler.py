@@ -102,7 +102,8 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
                 SimpleNamespace(rank_count=1, beam_width=1024, frontier_capacity=1024))
             initial = SimpleNamespace(storage=frontier, counts=(1,))
             assert session.tune_paged_gather(initial)['reason'] == 'frontier_not_full'
-            choice = session.tune_paged_gather(SimpleNamespace(storage=frontier, counts=(1024,)))
+            choice = session.tune_paged_gather(
+                SimpleNamespace(storage=frontier, counts=(1024,)), apply=False)
             assert choice['checked_rows'] == 2 * parents
             assert choice['timing']['execution_order'] == [['words', 'aligned'], ['aligned', 'words']]
             from tpu_beam_search.beam_timing import paired_seconds
@@ -115,9 +116,17 @@ def test_cube555_word_features_match_paged_window_and_s2_tail(monkeypatch):
             cases = {'words': {'samples_ms': [10, 100]}, 'aligned': {'samples_ms': [9, 99]}}
             paired = paired_seconds({'cases': cases}, 'words', 'aligned')
             assert paired.expected_gain_seconds == .001
-        return calls.consumer_block.produce_window(
-            frontier, jnp.uint32([553]), jnp.uint32([0]), jnp.uint32(2),
-            (), jnp.int32(0), jnp.uint8(0), jnp.uint32(0), None, None)
+        # Force activation independently of CPU timer noise and consume
+        # the actual compiled comparison with a different live count.
+        restore = calls.consumer_block.activate_alternative() if tune else None
+        replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        controls = [jax.device_put(np.asarray(x, np.uint32), replicated) for x in ([553], [0], 2)]
+        try:
+            return calls.consumer_block.produce_window(
+                frontier, *controls, (), jnp.int32(0), jnp.uint8(0), jnp.uint32(0), None, None)
+        finally:
+            if restore is not None:
+                restore()
 
     produce(True, allowed=False)  # ineligible under the session budget
     reference = produce(False)

@@ -440,15 +440,38 @@ def _run(args, events):
 
         budget = history_budget()
         prior = None
+        reading_depth = None
+        auto_measurement = None
+        probing = False
         if (not args.tune_paged_gather and budget.mode == "ram"
                 and readers.available()):
             def prior(depth):
-                nonlocal used_prior
+                nonlocal used_prior, reading_depth
+                reading_depth = depth
                 adopt = readers.select(index, depth, start=start)
-                result.setdefault("gather_selections", []).append(dict(readers.decision, task=name))
-                used_prior |= adopt
-                attempt["reader"] = readers.decision["selected"]
-                return adopt
+                used_prior |= adopt or readers.probe_due
+
+                def record():
+                    attempt["reader"] = readers.decision["selected"]
+                    result.setdefault("gather_selections", []).append(dict(readers.decision, task=name))
+
+                if not readers.probe_due:
+                    record()
+                    return adopt
+
+                def compare(run_pair):
+                    nonlocal probing, auto_measurement, last
+                    probing = True
+                    offered = events.counters.copy()
+                    selected, data = readers.measure(run_pair)
+                    probing = False
+                    if data is not None:
+                        auto_measurement = dict(data, events=dict(events.counters - offered))
+                    last = events.counters.copy()
+                    record()
+                    return selected
+
+                return compare
 
         if budget.full_horizon_payload_fits is False:
             print("The complete history payload could exceed available storage. "
@@ -462,7 +485,9 @@ def _run(args, events):
         if baseline == "configured":
             baseline = session.frontier_reader
         def record_delivery_oom():
-            if not used_prior:
+            if reading_depth is not None and (probing or attempt["reader"] == readers.alternative):
+                readers.device_oom(index, reading_depth, probing=probing)
+            elif not used_prior:
                 evidence.device_oom(plan, tasks)
 
         with capacity.track(plan, history_mode=budget.mode, reader=baseline,
@@ -518,6 +543,9 @@ def _run(args, events):
                            verified="verification" in result["searches"][-1])
             del outcome, solutions
             result["searches"][-1].update(history_mode=budget.mode, reader=attempt["reader"])
+        if auto_measurement is not None:
+            result["gather_selections"][-1]["observation_saved"] = readers.observe(
+                index, start, result["searches"][-1], auto_measurement, result["devices"])
         if result["searches"][-1]["status"] in ("error", "solved_overflow"):
             result.update(status="failed", seconds=perf_counter() - started)
             return result

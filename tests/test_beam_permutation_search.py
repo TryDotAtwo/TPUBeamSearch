@@ -789,6 +789,43 @@ def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(t
     assert fresh().observe(0, [1], search, hits, devices)
     assert fresh().select(0, 1, start=[1])
 
+    # The first full input is known, but its speed difference has not
+    # been observed. Two distinct checked starts differ by -1 and +1 s
+    # per unit. One more draw moves the mean to -1/3 or +1/3. Only the
+    # latter would switch. At 48 units the expected saving (8 s) is
+    # exactly the price of compiling, checking and timing the pair.
+    def prior(budget=124):
+        return GatherEvidence(tmp_path, "adaptive", replace(base, device_memory_budget_bytes=budget), 26)
+
+    calibrated = dict(observed, tuning_seconds=8., build_seconds={"aligned": 1.})
+    terminal = dict(search, verification=dict(layers=[dict(count=513)] * 26))
+    for vertex, sign in ((1, -1.), (2, 1.)):
+        assert prior().observe(0, [vertex], terminal, dict(
+            calibrated, gain_per_window={"expected_gain_seconds": sign}), devices)
+    for vertex, length in ((3, 24), (4, 25), (5, 0)):
+        assert prior().remember_work(0, [vertex], dict(work, full_transitions=length))
+    for vertex in (1, 3, 5, 6):
+        choice = prior()
+        choice.select(0, 1, start=[vertex])
+        assert not choice.probe_due  # measured, break-even, early stop or unknown exposure
+    choice = prior()
+    assert not choice.select(0, 1, start=[4]) and choice.probe_due
+    assert choice.decision["probe_forecast"]["cold"]["net_value"] == pytest.approx(50 / 6 - 8)
+    switched, paid_choice = choice.measure(lambda: calibrated)
+    assert switched and paid_choice["selected"] == "aligned"
+    assert choice.decision["updated_gain_per_window"]["cold"] == pytest.approx(1 / 3)
+    assert not choice.probe_due
+    # No repeat charge on this input before terminal validation.
+    again = prior()
+    assert not again.select(0, 1, start=[4]) and not again.probe_due
+    assert choice.observe(0, [4], terminal, paid_choice, devices)
+    assert prior().select(0, 1, start=[4])
+    prior().device_oom(0, 1, probing=False)
+    assert not prior().select(0, 1, start=[4])
+    assert prior(125).select(0, 1, start=[4])  # more headroom
+    assert prior().observe(0, [4], terminal, paid_choice, devices)
+    assert prior().select(0, 1, start=[4])  # verified retry
+
     # A line-compatible TPU uses aligned reads during the ramp. Only the
     # cost of switching away from that reader belongs in its next decision.
     from tpu_beam_search.beam_paged_word_gather import aligned_reader_bytes
@@ -2140,3 +2177,9 @@ def test_paired_cost_accounts_for_covariance_and_rules_out_expensive_pilots():
     assert post.posterior_sd_seconds ** 2 == pytest.approx(4/3)
     assert post.rule_out_probe(1) and not post.rule_out_probe(0)
     assert not paired_posterior([3]).rule_out_probe(1)
+    # Perfect information about the mean could help here. Another
+    # measurement cannot change the winner, including after observing -1.
+    from tpu_beam_search.beam_decision import next_paired_probe
+    trial = next_paired_probe({"ready": [(-1., 0., 8.), (3., 0., 8.)]}, 80)["ready"]
+    assert trial.direct_value == trial.after_measurement == 80.
+    assert trial.net_value == -8.

@@ -1,4 +1,4 @@
-"""Decisions from matched wall-time differences, with no speculative launches."""
+"""Bayesian decisions from matched work, including the price of measuring it."""
 from dataclasses import dataclass
 from math import fsum, hypot, isfinite, sqrt
 from statistics import fmean, pvariance
@@ -44,6 +44,75 @@ def paired_posterior(gains):
         sd = sqrt(pvariance(values, mean) / (len(values) + 1))
         bound = (hypot(mean, sd) - abs(mean)) / 2
     return PairedPosterior(len(values), mean, sd, bound, (min(values), max(values)))
+
+
+class ReaderMismatch(ValueError):
+    """Alternative reader changed labels or control words before commit."""
+
+
+@dataclass(frozen=True)
+class ProbeForecast:
+    """A pre-decision estimate for one paid comparison, in wall seconds."""
+    cases: int
+    gain_per_unit: float
+    units: float
+    direct_value: float
+    after_measurement: float
+    measurement_cost: float
+    net_value: float
+
+    def updated_mean(self, observed_gain):
+        if not isfinite(observed_gain):
+            raise ValueError("non-finite paired gain")
+        return (self.cases * self.gain_per_unit + observed_gain) / (self.cases + 1)
+
+
+def next_paired_probe(regimes, units):
+    """Price a single observation of a new comparable case before seeing it.
+
+    Each cache regime maps to (gain per unit, incremental activation time,
+    total comparison time) per distinct case. The estimates condition on
+    compatible measurements and exchangeable gains. A repeat of a known
+    case must not be submitted as a new draw. Units are remaining useful
+    executions, not the maximum number allowed by the request.
+
+    A Bayesian bootstrap predictive draw has mass 1/n at each observed
+    gain. Observing g adds one count and gives mean (sum + g)/(n+1).
+    The post-probe decision sees only g. It uses the alternative if every
+    applicable regime agrees, with both executables now resident. Price
+    this same rule under each regime before paying. Use the best direct
+    choice within each regime as the comparison, even though a caller
+    ignorant of the regime may do worse. Runtime covers the full paid
+    interval including activation, so there is no second build charge.
+    """
+    if not regimes or not isfinite(units) or units < 0:
+        raise ValueError("need observations and finite remaining work")
+    samples, forecasts = {}, {}
+    for name, rows in regimes.items():
+        rows = tuple(rows)
+        if not rows or any(not all(map(isfinite, (gain, build, cost))) or
+                           not 0 <= build <= cost or cost <= 0
+                           for gain, build, cost in rows):
+            raise ValueError("need full nonnegative costs for every observed pair")
+        gains, builds, costs = zip(*rows, strict=True)
+        samples[name] = gains
+        mean = fmean(gains)
+        forecasts[name] = ProbeForecast(
+            len(rows), mean, units, max(0., units * mean - fmean(builds)),
+            0., fmean(costs), 0.)
+    result = {}
+    # Updating after one observation is affine. A common positive sign
+    # requires g > -sum(gains) for each regime, even if the cache is hidden.
+    switch_above = max(-v.cases * v.gain_per_unit for v in forecasts.values())
+    for name, value in forecasts.items():
+        after = units * fmean(value.updated_mean(g) if g > switch_above else 0.
+                              for g in samples[name])
+        net = after - value.direct_value - value.measurement_cost
+        if not isfinite(net):
+            raise ValueError("non-finite forecast")
+        result[name] = ProbeForecast(value.cases, value.gain_per_unit, units,
+                                     value.direct_value, after, value.measurement_cost, net)
+    return result
 
 
 def expected_product_range(gains, exposures):

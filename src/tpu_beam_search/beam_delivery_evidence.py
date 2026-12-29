@@ -20,7 +20,7 @@ import sys
 
 import numpy as np
 
-from .beam_decision import expected_product_range, paired_posterior
+from .beam_decision import expected_product_range, next_paired_probe, paired_posterior
 from .beam_final_exchange import MAX_VARIABLE_CHUNK
 
 
@@ -614,13 +614,14 @@ class DeliveryEvidence:
 
 
 class GatherEvidence:
-    """Reuse an explicitly paid, label-checked comparison at saturation.
+    """Use labelled observations to price one optional reader probe at saturation.
 
     The original reader already serves the ramp. Charge the full measured
     additional build or load of the alternative once. Count only complete
     windows on accepted K -> K transitions, including zero for an early stop.
     Extrapolating the first such window is a prediction of reader time only.
-    An explicit experiment is the only operation that buys a second reader.
+    Automatic comparison needs measured costs, measured remaining work,
+    compatible memory and positive net value across cache regimes.
     """
 
     def __init__(self, directory, target, plan, horizon, *, baseline="words", implementation=None):
@@ -632,6 +633,8 @@ class GatherEvidence:
         self.baseline = baseline
         self.alternative = "words" if baseline == "aligned" else "aligned"
         self.decision = dict(method="configured", selected=baseline)
+        self._forecast = None
+        self.sample = isinstance(target, str) and target.startswith(_FIRST_READY)
         if (target and baseline in ("aligned", "words") and plan.frontier_arena_count == 1
                 and plan.rings_per_consume > 1):
             self.key = (target, baseline, horizon, plan.beam_width, plan.rank_count, plan.shard_count,
@@ -694,6 +697,28 @@ class GatherEvidence:
             by_start[problem] = windows * transitions / calls
         return by_start
 
+    def _record_limit(self, task, depth, kind, problem="", budget=0):
+        if not self.key:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS reader_limits (
+                    scope TEXT, kind TEXT, problem TEXT, budget INTEGER,
+                    PRIMARY KEY(scope,kind,problem))""")
+                db.execute("""INSERT INTO reader_limits VALUES (?,?,?,?)
+                    ON CONFLICT DO UPDATE SET budget=MAX(budget,excluded.budget)""",
+                    (self._scope(task, depth), kind, problem, budget))
+        except (OSError, sqlite3.Error):
+            self.decision["cache_unavailable"] = True
+
+    def device_oom(self, task, depth, *, probing):
+        """Constrain only the affected reader operation at this budget or below."""
+        budget = self.plan.device_memory_budget_bytes
+        if budget is not None:
+            self._record_limit(task, depth, "probe_oom" if probing else "switch_oom",
+                               budget=budget)
+
     def select(self, task, depth, *, start=None):
         """Price a repeat from its own completed searches before pooling different inputs.
 
@@ -702,6 +727,7 @@ class GatherEvidence:
         every observed load regime. With no such observations, retain the
         conservative projection across starts.
         """
+        self._forecast = None
         if not self.key:
             return False
         budget = self.plan.device_memory_budget_bytes
@@ -709,13 +735,28 @@ class GatherEvidence:
         try:
             if not self.path.is_file():
                 return False
-            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-                rows = db.execute("""
-                    SELECT regime, problem, AVG(net), AVG(gain), AVG(build), MIN(peak), MAX(peak)
-                    FROM priced_windows WHERE scope = ? GROUP BY regime, problem
-                """, (self._scope(task, depth),)).fetchall()
-            work = self._exposures(self._scope(task, depth), depth)
             requested = None if start is None else _key(np.asarray(start).tolist())
+            scope = self._scope(task, depth)
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                veto = set()
+                if db.execute("PRAGMA table_info(reader_limits)").fetchone():
+                    veto.update(key for key, in db.execute(
+                        """SELECT kind FROM reader_limits WHERE scope=? AND
+                        (problem='' OR problem=?) AND (budget=0 OR budget>=?)""",
+                        (scope, requested, budget or 0)))
+                if "switch_oom" in veto or "disagreement" in veto:
+                    self.decision["method"] = "reader_rejected"
+                    return False
+                # Older records priced activation only. They still support
+                # direct use, never a purchase of missing information.
+                fields = {r[1] for r in db.execute("PRAGMA table_info(priced_windows)")}
+                paid = ("CASE WHEN COUNT(paid)=COUNT(*) THEN AVG(paid) END"
+                        if "paid" in fields else "NULL")
+                rows = db.execute(f"""
+                    SELECT regime, problem, AVG(net), AVG(gain), AVG(build), MIN(peak), MAX(peak), {paid}
+                    FROM priced_windows WHERE scope = ? GROUP BY regime, problem
+                """, (scope,)).fetchall()
+            work = self._exposures(scope, depth)
             matched = [row for row in rows if row[1] == requested]
             if matched:
                 self.decision["conditioned_on_start"] = True
@@ -731,12 +772,14 @@ class GatherEvidence:
                 work = {requested: work[requested]}
             gains = defaultdict(list)
             costs = defaultdict(dict)
-            for regime, problem, gain, per_window, build, low, high in rows:
+            comparisons = defaultdict(list)
+            for regime, problem, gain, per_window, build, low, high, paid in rows:
                 if (not all(map(isfinite, (gain, per_window, build))) or build < 0
                         or low <= 0 or (budget is not None and high > budget)):
                     return False
                 gains[regime].append(gain)
                 costs[regime][problem] = (per_window, build)
+                comparisons[regime].append((per_window, build, paid))
             if not gains:
                 return False
             estimates = {k: paired_posterior(v) for k, v in gains.items()}
@@ -762,10 +805,57 @@ class GatherEvidence:
             self.decision.update(method="verified_window_projection",
                                  selected=self.alternative if adopt else self.baseline,
                                  estimates={k: asdict(v) for k, v in estimates.items()})
+            # The remaining workload must come from a prior terminal run
+            # of these ordered starts. Only a previously unmeasured start
+            # can supply a new draw. Never buy a pilot to time a pilot.
+            if (not self.sample and not matched and not veto and budget is not None
+                    and requested in work and work[requested] > 0 and "cold" in comparisons
+                    and all(paid is not None for *_, paid in rows)):
+                forecast = next_paired_probe(comparisons, work[requested])
+                self.decision["probe_forecast"] = {k: asdict(v) for k, v in forecast.items()}
+                if all(x.net_value > 0 for x in forecast.values()):
+                    self._forecast = (task, depth, requested, forecast)
             return adopt
         except (OSError, ValueError, TypeError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
             return False
+
+    @property
+    def probe_due(self):
+        return self._forecast is not None
+
+    def measure(self, compare):
+        """Consume a profitable comparison once, before the next donation."""
+        from .beam_decision import ReaderMismatch
+        if self._forecast is None:
+            raise ValueError("no priced reader comparison")
+        task, depth, requested, forecast = self._forecast
+        self._forecast = None
+        try:
+            result = compare()
+        except ReaderMismatch:
+            # The comparison touched only reads. Keep the original reader.
+            self._record_limit(task, depth, "disagreement")
+            self.decision.update(method="reader_disagreement", selected=self.baseline)
+            return False, None
+        if result.get("selected") == "configured":
+            self.decision.update(method="reader_unavailable", selected=self.baseline)
+            return False, None
+        if (result.get("baseline") != self.baseline or
+                result.get("checked_rows") != self.plan.rank_count * self.plan.parents_per_slot
+                * self.plan.rings_per_consume):
+            raise ValueError("incompatible reader observation")
+        gain = result["gain_per_window"]["expected_gain_seconds"]
+        if self.baseline == "aligned":
+            gain = -gain
+        updated = {key: pred.updated_mean(gain) for key, pred in forecast.items()}
+        adopt = all(value > 0 for value in updated.values())
+        self.decision.update(method="one_step_probe", selected=self.alternative if adopt else self.baseline,
+                             updated_gain_per_window=updated, paid_seconds=result["tuning_seconds"])
+        # A window check alone may prevent repeat spending. Only a completed
+        # verified request can supply a transferable performance observation.
+        self._record_limit(task, depth, "measured", requested)
+        return adopt, dict(result, input_depth=depth, selected=self.decision["selected"])
 
     def observe(self, task, start, search, choice, devices):
         plan = self.plan
@@ -802,8 +892,24 @@ class GatherEvidence:
             with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
                 db.execute("""CREATE TABLE IF NOT EXISTS priced_windows
                     (scope TEXT, problem TEXT, regime TEXT, net REAL, gain REAL, build REAL, peak INTEGER)""")
-                db.execute("INSERT INTO priced_windows VALUES (?, ?, ?, ?, ?, ?, ?)",
-                           (self._scope(task, depth), problem, regime, net, gain, build, max(peaks)))
+                if not any(c[1] == "paid" for c in db.execute("PRAGMA table_info(priced_windows)")):
+                    db.execute("ALTER TABLE priced_windows ADD COLUMN paid REAL")
+                paid = choice.get("tuning_seconds")
+                if paid is not None and (not isfinite(paid) or paid <= 0 or paid < build):
+                    return False
+                scope = self._scope(task, depth)
+                db.execute("""INSERT INTO priced_windows
+                    (scope, problem, regime, net, gain, build, peak, paid) VALUES (?,?,?,?,?,?,?,?)""",
+                    (scope, problem, regime, net, gain, build, max(peaks), paid))
+                if (plan.device_memory_budget_bytes is not None and
+                        db.execute("PRAGMA table_info(reader_limits)").fetchone()):
+                    if choice["selected"] == self.alternative:
+                        db.execute("""DELETE FROM reader_limits WHERE scope=? AND
+                             kind IN ('switch_oom','probe_oom') AND budget>=?""",
+                             (scope, plan.device_memory_budget_bytes))
+                    else:
+                        db.execute("""DELETE FROM reader_limits WHERE scope=? AND
+                             kind='probe_oom' AND budget>=?""", (scope, plan.device_memory_budget_bytes))
             return True
         except (OSError, sqlite3.Error):
             return False

@@ -524,6 +524,9 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
             if word_features and allow_aligned_gather and aligned_override is None:
                 primary = 'aligned' if aligned else 'words'
                 readers = {primary: gather_window}
+                # A successful read-only pilot can hand its exact executable
+                # to this same search. Keep lazy jit callables for later shapes.
+                pilot = {}
 
                 def reader(name):
                     if name not in readers:
@@ -533,14 +536,15 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                 def activate_alternative():
                     nonlocal gather_window
                     previous = gather_window
-                    gather_window = reader('words' if aligned else 'aligned')
+                    alternate = 'words' if aligned else 'aligned'
+                    gather_window = pilot.pop(alternate, None) or reader(alternate)
 
                     def restore():
                         nonlocal gather_window
                         gather_window = previous
                     return restore
 
-                def tune_gather(frontier, counts, measure):
+                def tune_gather(frontier, counts, measure, *, apply=True):
                     """Calibrate one live window outside the ring loop, without donation."""
                     nonlocal gather_window
                     from dataclasses import asdict
@@ -557,8 +561,12 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     if min(counts) < width * parents_per_slot:
                         return dict(selected='configured', reason='no_complete_window')
                     began = perf_counter()
-                    args = (frontier, jnp.asarray(counts, jnp.uint32),
-                            jnp.asarray([0], jnp.uint32), jnp.uint32(width))
+                    # Use production placement. Otherwise a measurement can
+                    # pay for a second program on the first real window.
+                    controls = NamedSharding(mesh, P())
+                    args = (frontier, jax.device_put(np.asarray(counts, np.uint32), controls),
+                            jax.device_put(np.asarray([0], np.uint32), controls),
+                            jax.device_put(np.uint32(width), controls))
                     choices = {key: reader(key) for key in ('words', 'aligned')}
                     cases, build_seconds = {}, {}
                     for name, call in choices.items():
@@ -573,7 +581,8 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
 
                     if not bool(jax.device_get(jax.jit(equal)(
                             cases['words'][0](*args), cases['aligned'][0](*args)))):
-                        raise ValueError('aligned gather changed labels or ring controls')
+                        from .beam_decision import ReaderMismatch
+                        raise ReaderMismatch('aligned gather changed labels or ring controls')
                     report = measure(cases, warmups=1, repeats=2)
                     # One AB and one BA round balance a constant order
                     # effect. At this point the build and validation costs
@@ -581,7 +590,11 @@ def make_sharded_frontier_calls(local_round_call, mesh, *, state_specs,
                     posterior = paired_seconds(report, 'words', 'aligned')
                     gain = posterior.expected_gain_seconds
                     selected = 'aligned' if gain > 0 else 'words'
-                    gather_window = choices[selected]
+                    if apply:
+                        gather_window = choices[selected]
+                    else:
+                        alternate = 'words' if aligned else 'aligned'
+                        pilot[alternate] = cases[alternate][0]
                     paid = perf_counter() - began
                     improvement = gain if not aligned else -gain
                     return dict(selected=selected, baseline=primary, timing=report,
