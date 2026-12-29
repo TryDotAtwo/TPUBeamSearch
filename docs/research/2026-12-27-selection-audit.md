@@ -130,6 +130,12 @@ The [joint selector](https://github.com/TryDotAtwo/TPUBeamSearch/commit/aa911ecd
 
 The [hosted example](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52443989785/job/162233722915) uses synthetic request costs. The full layout costs 10 seconds. Projection at three rings costs one second but alters an accepted link. Projection at two rings costs four seconds and keeps every link. The selector chooses two rings. Pinning the original window keeps the full representation in this example. The six-second difference tests the decision calculation only.
 
+### Positions left unchanged by every move
+
+A position in a singleton orbit contributes no S2 correction. It still consumes storage and is recoverable from the goal after checking the start. The old prefilter consulted only correction metadata. In the [failing example](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52445534314/job/162238739522) the fourth position was fixed and the first three moved. Explicit projection kept three positions while automatic selection skipped the candidate. [Both paths](https://github.com/TryDotAtwo/TPUBeamSearch/commit/333db2517d214c099456a7640c078e2138d38367) now use the total width of independent nonconstant factors with one physical coordinate for the constant case.
+
+The [same test](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52445753170/job/162239455423) gives the full and reduced rows identical 16-byte pitches. After a simulated first device allocation failure, a previously verified projection can recover the request. Its observed peak must fit the current allowance and its ordered histories must agree. A byte less than the measured peak or a conflicting repeat rules it out. With no remaining admissible alternative the caller still sees the original request and any failure at its actual width. This check uses synthetic allocator evidence. It establishes no speed or capacity gain on a physical TPU.
+
 ## Evidence and limits
 
 * The [hosted package check](https://github.com/TryDotAtwo/TPUBeamSearch/actions/runs/52130901436) passed 84 tests, including model work, measurement matching, a shared sparse window, aligned and unaligned move slots and the Hamming scorer. The 128-owner case checks shape inference only. The physical checks below cover separate device profiles.

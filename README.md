@@ -40,10 +40,10 @@ On a separate 20-move scramble in this run a ready 1,048,576 → 1,048,576 trans
   substantially more than the solve. It is optional.
 * For a general labelled permutation graph create a JSON file such as
   `{"goal":[0,1,2,3],"start":[1,0,3,2],"generators":{"left":[1,0,2,3],"right":[0,1,3,2]}}`.
-  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/aa911ecda65020fdace72b4b18bcc2ea0d8ea539) without Torch or Cube555 assets on a TPU host.
+  Use [the general package](https://github.com/TryDotAtwo/TPUBeamSearch/tree/333db2517d214c099456a7640c078e2138d38367) without Torch or Cube555 assets on a TPU host.
 
   ```sh
-  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/aa911ecda65020fdace72b4b18bcc2ea0d8ea539.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
+  uvx --python 3.12 --from 'tpu-beam-search[tpu] @ https://github.com/TryDotAtwo/TPUBeamSearch/archive/333db2517d214c099456a7640c078e2138d38367.tar.gz' tpubeam solve graph.json --beam 4 --max-steps 2
   ```
 
   For a small interpreted example install from the repository with
