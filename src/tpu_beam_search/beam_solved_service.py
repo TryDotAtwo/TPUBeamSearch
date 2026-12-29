@@ -17,8 +17,10 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
     Completed/inflight work may still append after a stop request, matching
     the source attempted-count semantics. Caller prevents new job admission.
     Storage overflow remains an observable sticky solved-overflow flag, not
-    silently promoted to a different source policy. Counter wrap is rejected
-    before append and becomes common fatal. Every rank votes after local append.
+    silently promoted to a different source policy. The attempt count uses
+    control[0, 0:2] in low/high order. The remaining flags stay in lane zero.
+    Only uint64 wrap becomes a counter fatal before append. Every rank votes
+    after local append.
 
     The graph-only reduce_first mode keeps the first immediate hit in
     source order while retaining every attempt in the existing counter.
@@ -45,8 +47,13 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
                     batch.error,control,depth,prior_error,*solution_args))):
             raise ValueError('invalid solved service ABI')
         hits = jnp.sum(batch.found != 0, dtype=jnp.int32).astype(jnp.uint32)
+        # A single batch fits signed32. An implicit graph can visit more
+        # than 2**32 parallel goal edges while draining one rank's layer.
+        low = control[0, 0] + hits
+        carry = low < control[0, 0]
+        high = control[0, 1] + carry.astype(jnp.uint32)
         local_error = ((batch.error[0, 0] != 0) | (prior_error[0, 0] != 0)
-                       | (hits > jnp.uint32(0xffffffff) - control[0, 0]))
+                       | (carry & (high == 0)))
 
         def records(w,d,*refs):
             if immediate:
@@ -85,16 +92,25 @@ def make_solved_batch_service(mesh, *, local_rank, stop_on_found, interpret=Fals
                 first = control[2, 0] == 0
                 arena = arena.at[:, 0].set(jnp.where(first, record, arena[:, 0]))
                 stop = control[3, 0] | (first & jnp.bool_(stop_on_found)).astype(jnp.uint32)
-                flags = jnp.stack((control[0, 0] + hits, control[1, 0], jnp.uint32(1), stop))
-                return arena, control.at[:, 0].set(flags)
+                flags = jnp.stack((low, control[1, 0], jnp.uint32(1), stop))
+                return arena, control.at[:, 0].set(flags).at[0, 1].set(high)
             rec = pl.pallas_call(records,
                 out_shape=jax.ShapeDtypeStruct((10,n),jnp.uint32),
                 in_specs=(tile(8),pl.BlockSpec((1,)),
                           *(() if immediate else (tile(4),tile(1)))),
                 out_specs=tile(10),grid=(n//128,),interpret=interpret,
                 name='beam_solved_batch_records')(batch.words,depth,*solution_args)
-            return pallas_collect_solved(arena,control,rec,batch.found,
-                stop_on_found=stop_on_found,interpret=interpret)
+            # The serial collector needs only a write offset. Once full,
+            # keep it at capacity even when the low count cycles through zero.
+            # Capacity and batch length each fit signed32, so offset + hits
+            # cannot wrap in the collector's private uint32 counter.
+            capacity = jnp.uint32(arena.shape[1])
+            offset = jnp.where(control[0, 1] != 0, capacity,
+                               jnp.minimum(control[0, 0], capacity))
+            arena, control = pallas_collect_solved(
+                arena, control.at[0, 0].set(offset), rec, batch.found,
+                stop_on_found=stop_on_found, interpret=interpret)
+            return arena, control.at[0, :2].set(jnp.stack((low, high)))
 
         has_accepted_hits = (hits != 0) & ~local_error
         arena,control = jax.lax.cond(has_accepted_hits,append,lambda values: values,

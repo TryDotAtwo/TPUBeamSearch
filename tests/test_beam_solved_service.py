@@ -75,7 +75,7 @@ def test_solved_service_rejects_failed_batch_without_losing_old_records(fault, i
     if immediate:
         batch = batch._replace(solution_hashes=None, suffix_ids=None)
     prior = jnp.zeros((1,128),jnp.uint32)
-    if fault == 'counter': control = control.at[0,0].set(0xffffffff)
+    if fault == 'counter': control = control.at[0, :2].set(0xffffffff)
     if fault == 'batch': batch = batch._replace(error=batch.error.at[0,0].set(1))
     if fault == 'prior': prior = prior.at[0,0].set(1)
     call = make_solved_batch_service(SimpleNamespace(size=1),local_rank=0,
@@ -137,7 +137,7 @@ def test_empty_saturated_counter_is_not_wrap_and_inflight_stop_is_preserved():
     from tpu_beam_search.beam_solved_service import make_solved_batch_service
     batch,arena,control = fixture()
     batch = batch._replace(found=jnp.zeros_like(batch.found))
-    control = control.at[0,0].set(0xffffffff).at[3,0].set(1)
+    control = control.at[0, :2].set(0xffffffff).at[3,0].set(1)
     call = make_solved_batch_service(SimpleNamespace(size=1),local_rank=0,
                                     stop_on_found=False,interpret=True)
     out,ctl,error,stop = call(arena,control,batch,jnp.array([8],jnp.uint32),
@@ -145,6 +145,36 @@ def test_empty_saturated_counter_is_not_wrap_and_inflight_stop_is_preserved():
     np.testing.assert_array_equal(out,arena)
     np.testing.assert_array_equal(ctl,control)
     assert int(error[0,0]) == 0 and int(stop[0,0]) == 1
+
+
+@pytest.mark.parametrize('reduce_first', [True, False])
+def test_solved_attempts_carry_without_reusing_prior_slots(reduce_first):
+    from tpu_beam_search.beam_depth_driver import extract_solved_records
+    from tpu_beam_search.beam_solved_service import make_solved_batch_service
+
+    batch, arena, control = fixture()
+    batch = batch._replace(solution_hashes=None, suffix_ids=None)
+    retained = jnp.zeros_like(arena).at[8].set(2)
+    # A drained graph depth may have many parallel arcs to the goal. Only
+    # bounded collection reports storage overflow. Both modes count attempts.
+    control = control.at[:, 0].set(jnp.asarray(
+        [0xfffffffe, int(not reduce_first), 1, 0], jnp.uint32))
+    call = make_solved_batch_service(SimpleNamespace(size=1), local_rank=0,
+                                     stop_on_found=False, reduce_first=reduce_first,
+                                     interpret=True)
+    arena = retained
+    for low in (0, 2):
+        arena, control, error, stop = call(
+            arena, control, batch, jnp.array([2], jnp.uint32), jnp.zeros((1, 128), jnp.uint32))
+        assert int(error[0, 0]) == int(stop[0, 0]) == 0
+        np.testing.assert_array_equal(arena, retained)
+        np.testing.assert_array_equal(control[0, :2], [low, 1])
+        solved = extract_solved_records(
+            SimpleNamespace(solved=arena[None], solved_control=control[None]),
+            max_solution_depth=2, move_count=256, reduce_first=reduce_first)
+        assert solved.attempted_by_rank == ((1 << 32) + low,)
+        assert solved.overflow_by_rank == (not reduce_first,)
+        assert len(solved.hits) == (1 if reduce_first else retained.shape[1])
 
 
 def test_storage_overflow_counts_inflight_hits_without_overwriting_old_results():

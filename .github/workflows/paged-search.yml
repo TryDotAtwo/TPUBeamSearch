@@ -60,6 +60,8 @@ on:
       - 'src/tpu_beam_search/beam_decision.py'
       - 'src/tpu_beam_search/beam_delivery_evidence.py'
       - 'src/tpu_beam_search/beam_depth_driver.py'
+      - 'src/tpu_beam_search/beam_solved_service.py'
+      - 'tests/test_beam_solved_service.py'
       - 'src/tpu_beam_search/beam_frontier_ring.py'
       - 'src/tpu_beam_search/beam_final_exchange.py'
       - 'src/tpu_beam_search/beam_stream3_capacity.py'
@@ -104,6 +106,7 @@ jobs:
       - if: matrix.suite == 'search'
         run: >-
           python -m pytest -q -rs
+          tests/test_beam_solved_service.py
           tests/test_beam_permutation_search.py::test_structural_parent_breakpoints_preserve_exhaustive_choice
           tests/test_beam_s4_s5_service.py::test_s4_ordinal_domain_preserves_full_winners_and_detects_hidden_collision
           tests/test_beam_s4_s5_service.py::test_pressure_sort_keeps_the_best_origin_across_the_clean_boundary

@@ -477,9 +477,14 @@ def _read_solved_controls(round_state):
     if (value.ndim != 3 or value.shape[1:] != (4, 128)
             or value.dtype != jnp.uint32):
         raise ValueError('solved_control must be rank-leading uint32 [ranks,4,128]')
-    lane_zero = value[..., 0]
-    jax.block_until_ready(lane_zero)
-    host = np.asarray(jax.device_get(lane_zero))
+    # Read both limbs in the same transfer. Join them on the host even
+    # with JAX x64 disabled. Both collection and first-hit extraction
+    # consume the same four fields, including a count with a zero low word.
+    fields = value[..., :2]
+    jax.block_until_ready(fields)
+    words = np.asarray(jax.device_get(fields))
+    host = words[..., 0].astype(np.uint64)
+    host[:, 0] |= words[:, 0, 1].astype(np.uint64) << np.uint64(32)
     return host
 
 
