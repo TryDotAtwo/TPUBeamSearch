@@ -543,6 +543,14 @@ def portable_result(receipt, destination):
         if not epochs or edges > slots:
             raise ValueError("Consumed S3 rings could not hold every live edge")
         if requested.get("implicit"):
+            actions = b + max(prefix, root_prefix)
+            lanes = geometry["max_live_candidates"]
+            # This provider enumerates every ordinal, including absent arcs.
+            # A count of accepted edges alone cannot detect missing tail rings.
+            rectangular = max(layer["input_counts"]) * actions
+            if (raw["graph"]["action_images"] != actions or lanes <= 0
+                    or epochs != (rectangular + lanes - 1) // lanes):
+                raise ValueError("Implicit action domain or full ring traversal differs from input")
             if (raw["graph"]["edge_count"] is not None or raw["graph"]["layout"] != "implicit"
                     or raw["graph"]["vertex_count"] != first + 2 * k + 1
                     or row["vertices"][0][0] != origin or row["vertices"][0][-1] != first + 2 * k):

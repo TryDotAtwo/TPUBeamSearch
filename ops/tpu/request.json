@@ -1,9 +1,23 @@
 {
-  "mode": "inspect",
+  "mode": "search",
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
     "v5e4"
   ],
-  "run_id": 52408839784
+  "previous_commit": "f0b01bfe8b8007f2145912f6a203b33c121560d7",
+  "case": {
+    "implicit": true,
+    "prefix_tree": [
+      32,
+      4
+    ],
+    "first": 4291787740,
+    "parallel_prefix": 256,
+    "root_prefix": 256,
+    "beam": 1048576,
+    "depth": 6,
+    "verify_frontier": true
+  },
+  "provisioning": "flex-start"
 }
