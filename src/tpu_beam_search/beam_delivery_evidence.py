@@ -764,10 +764,10 @@ class GatherEvidence:
     def select(self, task, depth, *, start=None):
         """Price a repeat from its own completed searches before pooling different inputs.
 
-        No result from the current search is visible here. A known input
-        may pay for an additional executable only when it has a pair in
-        every observed load regime. With no such observations, retain the
-        conservative projection across starts.
+        Use only previous searches. If a start has any paired measurements,
+        require its own pair in every observed cache regime. Otherwise price
+        the available window timings on that start's recorded work, using
+        the cross-start projection only when that work is unknown.
         """
         self._forecast = None
         if not self.key:
@@ -819,7 +819,12 @@ class GatherEvidence:
                 if (not all(map(isfinite, (gain, per_window, build))) or build < 0
                         or low <= 0 or (budget is not None and high > budget)):
                     return False
-                gains[regime].append(gain)
+                # A priced window on a short calibration task does not
+                # cap the benefit on a different known long request. Use
+                # its own previous terminal exposure in both directions.
+                projected = (work[requested] * per_window - build
+                             if requested in work else gain)
+                gains[regime].append(projected)
                 costs[regime][problem] = (per_window, build)
                 comparisons[regime].append((per_window, build, paid))
             if not gains:

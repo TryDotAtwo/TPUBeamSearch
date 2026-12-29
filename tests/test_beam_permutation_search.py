@@ -816,6 +816,13 @@ def test_paid_reader_choice_prices_complete_windows_and_excludes_other_targets(t
     assert fresh().select(0, 1, start=[1])
     assert not fresh().select(0, 1, start=[2])
     assert not fresh().select(0, 1, start=[3])  # unseen start uses both examples
+    # Both paired runs saved a second per window, but the early stop
+    # made their mean net gain negative. The next input has previously
+    # completed four windows. Its direct gain is 4*1-3, not (1-3)/2.
+    assert fresh().remember_work(0, [3], work)
+    projected = fresh()
+    assert projected.select(0, 1, start=[3]) and not projected.probe_due
+    assert projected.decision["estimates"]["cold"]["expected_gain_seconds"] == 1.
     hits = dict(observed, events=dict(cache_hits=1, compile_requests_use_cache=1))
     assert fresh().observe(0, [2], stopped, hits, devices)
     unpaired = fresh()
