@@ -1,5 +1,6 @@
 """Prepare ordinary logical permutation graphs for the Pallas search driver."""
 
+from copy import copy
 from dataclasses import dataclass, replace
 import os
 from weakref import ref
@@ -480,6 +481,29 @@ class PermutationCapacityEstimate:
     hamming_work: dict | None = None
 
 
+@dataclass(frozen=True)
+class _PreparedLayout:
+    """Host plan. Do not stage parameters or create JITs for a losing layout."""
+    geometry: PermutationSearchGeometry
+    structure: object
+    hamming_work: dict | None
+    launch: object
+
+
+def _smaller_projection(full, compact):
+    """A structural preference only. Never equate HBM or comparisons with elapsed time."""
+    wide, small = full.geometry, compact.geometry
+    if wide.work is None or small.work is None:
+        return False
+    return (small.frontier_storage_bytes_per_row < wide.frontier_storage_bytes_per_row
+            and small.estimated_device_peak_bytes_per_rank <= wide.estimated_device_peak_bytes_per_rank
+            and small.work.hash_positions <= wide.work.hash_positions
+            and small.work.score_positions <= wide.work.score_positions
+            and small.work.order <= wide.work.order
+            and all(compact.hamming_work[k] <= full.hamming_work[k]
+                    for k in ("comparisons", "state_operands", "table_bytes")))
+
+
 def prepare_graph_search(graph, goal, *args, **options):
     """Prepare an AdjacencyGraph, an ImplicitGraph or permutation actions.
 
@@ -518,15 +542,16 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                                solution_mode=None, collect_extra_depths=1,
                                max_collected_solutions=2000, solved_capacity=None,
                                score_mode='parent_q', geometry_timings=(), expected_full_layers=None,
-                               _delivery_evidence=None, _capacity_only=False):
+                               coordinate_layout="auto", _delivery_evidence=None, _capacity_only=False):
     """Bind a logical graph, scorer and static search plan to one local mesh.
 
     Row ``m`` of ``generators`` applies move ``m`` as ``state[generators[m]]``.
     Omit both scorer and weights for exact Hamming keys on the logical
     children. This default uses scale one and one bin per possible distance.
-    When a row or a requested beam does not fit its physical layout,
-    automatic Hamming tries a lossless coordinate quotient. Solutions
-    use the original moves. Read original rows with result.published.read_rank.
+    Automatic Hamming considers a lossless coordinate quotient for repeated
+    or constant positions. Set coordinate_layout to "full" to retain direct
+    position storage or "projected" to require a reduction. Solutions use
+    the original moves. Use published.read_rank on a projected frontier.
     A supplied model retains scale 1024 and maximum Q 300 unless overridden.
     In ``score_mode='parent_q'``, ``score_ring(parents, weights)`` receives
     logical parent rows and returns ``[padded_parents, move_count]`` scores.
@@ -572,6 +597,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     ``packed_frontier_moves`` applies moves directly to packed words in this arena.
     """
     prepare_started = _observations.perf_counter()
+    if coordinate_layout not in ("auto", "full", "projected"):
+        raise ValueError('coordinate_layout must be auto, full or projected')
     if _capacity_only and (type(beam_width) is not str or beam_width != 'max'):
         raise ValueError("capacity estimation requires beam_width='max'")
     if not _capacity_only and type(beam_width) is str and beam_width == 'max':
@@ -609,64 +636,92 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             from .beam_cube555_frontier_codec import CUBE555_LOGICAL_BYTES
             logical_limit = min(logical_limit, CUBE555_LOGICAL_BYTES)
 
-    def bind(reduction):
+    def plan(reduction, *, same=None, evidence=_delivery_evidence):
         # All physical alternatives get identical user constraints. The
         # first timer starts before planning, including a refused layout.
         return _prepare_representation(
             generators, goal, score_ring, weights, reduction, prepare_started,
             mesh=mesh, beam_width=beam_width, max_steps=max_steps, score_scale=score_scale,
             score_max_q=score_max_q, touch_bfs_radius=touch_bfs_radius,
-            touch_bfs_max_entries=touch_bfs_max_entries, parents_per_slot=parents_per_slot,
-            shard_count=shard_count, rings_per_consume=rings_per_consume,
+            touch_bfs_max_entries=touch_bfs_max_entries,
+            parents_per_slot=parents_per_slot if same is None else same.parents_per_slot,
+            shard_count=shard_count if same is None else same.shard_count,
+            rings_per_consume=rings_per_consume if same is None else same.rings_per_consume,
             final_chunk_width=final_chunk_width, zobrist_seed=zobrist_seed,
             hbm_budget_bytes=hbm_budget_bytes, stop_on_found=stop_on_found, sparse_s2=sparse_s2,
             interpret=interpret, reuse_frontier=reuse_frontier, s3_peer_batch_size=s3_peer_batch_size,
             packed_frontier_moves=packed_frontier_moves, solution_mode=solution_mode,
             collect_extra_depths=collect_extra_depths, max_collected_solutions=max_collected_solutions,
             solved_capacity=solved_capacity, score_mode=score_mode, geometry_timings=geometry_timings,
-            expected_full_layers=expected_full_layers, _delivery_evidence=_delivery_evidence,
+            expected_full_layers=expected_full_layers, _delivery_evidence=evidence,
             _capacity_only=_capacity_only)
 
-    if explicit:
-        return bind(None)
-    if score_ring is not None or weights is not None or score_mode != "parent_q":
-        if state_len > logical_limit:
+    def activate(option):
+        return option if _capacity_only else option.launch()
+
+    if explicit or score_ring is not None or weights is not None or score_mode != "parent_q":
+        if coordinate_layout == "projected":
+            raise ValueError("coordinate projection requires permutation Hamming scoring")
+        if not explicit and state_len > logical_limit:
             raise ValueError(f'custom scoring requires the full logical width within {logical_limit} bytes')
-        return bind(None)
+        return activate(plan(None))
+    if coordinate_layout == "full":
+        if state_len > logical_limit:
+            raise ValueError(f'full coordinates require {state_len} bytes, physical limit {logical_limit}')
+        return activate(plan(None))
 
     from .beam_coordinate_projection import build_projection
-    if state_len > logical_limit:
-        projection = build_projection(generators, goal)
-        reduced = state_len if projection is None else projection.goal.size
+    if state_len > logical_limit or coordinate_layout == "projected":
+        reduction = build_projection(generators, goal)
+        reduced = state_len if reduction is None else reduction.goal.size
         if reduced > logical_limit:
             raise ValueError(f'logical width {state_len} requires {reduced} coordinates '
                              f'after exact projection, physical limit {logical_limit}')
-        return bind(projection)
+        if reduction is None:
+            raise ValueError("no exact position reduction for the supplied actions and labels")
+        return activate(plan(reduction))
 
-    # A legal response row can still exceed memory at the requested K.
-    # Try the quotient before refusing. No XLA execution or speculative
-    # allocation is needed to compare named peaks for the inverse query.
     try:
-        ordinary = bind(None)
+        full = plan(None)
     except GeometryCapacityError as original:
-        projection = build_projection(generators, goal)
-        if projection is None:
+        reduction = build_projection(generators, goal)
+        if reduction is None:
             raise
         try:
-            return bind(projection)
+            compact = plan(reduction)
         except GeometryCapacityError as reduced:
             raise GeometryCapacityError(f'{original}. Projected layout: {reduced}') from original
-    if not _capacity_only:
-        return ordinary
-    projection = build_projection(generators, goal)
-    if projection is None:
-        return ordinary
+        return activate(compact)
+
+    # The existing analysis already identifies every reducible class.
+    # Avoid another orbit traversal when all coordinates are independent.
+    structure = full.structure
+    if not (structure.fixed_positions or structure.equal_positions or structure.aligned_orbits):
+        return activate(full)
+    reduction = build_projection(generators, goal)
+    if reduction is None:
+        return activate(full)
+    alternative = copy(_delivery_evidence)
     try:
-        alternative = bind(projection)
+        # An inverse capacity query allows a new logical schedule. For
+        # an ordinary search preserve the ring, A/B and tie traversal.
+        compact = plan(reduction, same=None if _capacity_only else full.geometry,
+                       evidence=alternative)
     except GeometryCapacityError:
-        return ordinary
-    return (alternative if alternative.geometry.beam_width > ordinary.geometry.beam_width
-            else ordinary)
+        return activate(full)
+    wide, small = full.geometry, compact.geometry
+    if _capacity_only:
+        return compact if small.beam_width > wide.beam_width else full
+    if (any(getattr(wide, field) != getattr(small, field) for field in (
+            'rank_count', 'beam_width', 'shard_count', 'parents_per_slot',
+            'rings_per_consume', 'bank_capacity', 'frontier_capacity',
+            'candidate_capacity', 'receive_capacity'))
+            or (wide.reserve_certified and not small.reserve_certified)):
+        return activate(full)
+    prefer = _smaller_projection(full, compact)
+    if _delivery_evidence is not None:
+        prefer = _delivery_evidence.choose_coordinates(wide, alternative, small, prefer)
+    return activate(compact if prefer else full)
 
 
 def _prepare_representation(
@@ -1129,117 +1184,122 @@ def _prepare_representation(
                 plan = replace(preferred, device_memory_budget_bytes=hbm_budget_bytes)
     if projection is not None and plan.projected_coordinates != state_len:
         plan = replace(plan, projected_coordinates=state_len)
-    ranks = plan.rank_count
-    shard_count = plan.shard_count
-    parents_per_slot = plan.parents_per_slot
-    rings_per_consume = plan.rings_per_consume
-    bank_capacity = plan.bank_capacity
+    def launch(weights=weights, device_generators=device_generators, device_goal=device_goal,
+               zobrist=zobrist):
+        ranks = plan.rank_count
+        shard_count = plan.shard_count
+        parents_per_slot = plan.parents_per_slot
+        rings_per_consume = plan.rings_per_consume
+        bank_capacity = plan.bank_capacity
 
-    replicated = NamedSharding(mesh, P())
-    weights = jax.device_put(weights, replicated)
-    packed_move_plan = (None if host_move_plan is None else jax.device_put(host_move_plan, replicated))
+        replicated = NamedSharding(mesh, P())
+        weights = jax.device_put(weights, replicated)
+        packed_move_plan = (None if host_move_plan is None else jax.device_put(host_move_plan, replicated))
 
-    reader = None
-    reader_bytes = None
+        reader = None
+        reader_bytes = None
 
-    def score_logical_states(states, runtime_weights):
-        return score_ring(states[:, :state_len], runtime_weights)
+        def score_logical_states(states, runtime_weights):
+            return score_ring(states[:, :state_len], runtime_weights)
 
-    if score_mode == 'scalar_children':
-        logical_generators = jax.device_put(generators, replicated)
+        if score_mode == 'scalar_children':
+            logical_generators = jax.device_put(generators, replicated)
 
-        def score_logical_children(states, runtime_weights, _ring_index):
-            children = apply_all_moves(states[:, :state_len], logical_generators)
-            scores = score_ring(children, runtime_weights)
-            child_count = children.shape[0]
-            if getattr(scores, 'shape', None) not in ((child_count,), (child_count, 1)):
-                raise ValueError(
-                    f'scalar child scorer must return ({child_count},) or ({child_count}, 1) scores')
-            return scores.reshape((states.shape[0], move_count))
+            def score_logical_children(states, runtime_weights, _ring_index):
+                children = apply_all_moves(states[:, :state_len], logical_generators)
+                scores = score_ring(children, runtime_weights)
+                child_count = children.shape[0]
+                if getattr(scores, 'shape', None) not in ((child_count,), (child_count, 1)):
+                    raise ValueError(
+                        f'scalar child scorer must return ({child_count},) or ({child_count}, 1) scores')
+                return scores.reshape((states.shape[0], move_count))
 
-        # A scalar model evaluates one row per child. Keep its expansion to
-        # one logical ring even when S3–S5 consume multiple rings together.
-        score_options = {'score_ring_by_ring': score_logical_children}
-    else:
-        # The public parent-Q adapter already slices away the storage tail.
-        # Only the validated arithmetic codec can provide all logical labels
-        # directly. Raw low-level scorers keep their padded input ABI.
-        direct_words = options['direct_word_features']
-        if direct_words and rings_per_consume > 1 and parents_per_slot % 8 == 0:
-            from .beam_paged_word_gather import aligned_reader_bytes
-            if os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES', '1') == '1':
-                if native_words:
-                    core = hardware["per_tensorcore"]
-                    reader_bytes = aligned_reader_bytes(
-                        plan, lanes=core["num_lanes"], sublanes=core["num_sublanes"])
-                reader = 'aligned' if reader_bytes is not None else 'words'
-                override = os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER')
-                if override is not None:
-                    reader = 'aligned' if override == '1' and reader_bytes is not None else 'words'
-        score_options = {'score_ring': score_logical_states, 'direct_word_features': direct_words,
-                         'prefer_aligned_gather': reader == 'aligned',
-                         'allow_aligned_gather': reader_bytes is not None}
+            # A scalar model evaluates one row per child. Keep its expansion to
+            # one logical ring even when S3–S5 consume multiple rings together.
+            score_options = {'score_ring_by_ring': score_logical_children}
+        else:
+            # The public parent-Q adapter already slices away the storage tail.
+            # Only the validated arithmetic codec can provide all logical labels
+            # directly. Raw low-level scorers keep their padded input ABI.
+            direct_words = options['direct_word_features']
+            if direct_words and rings_per_consume > 1 and parents_per_slot % 8 == 0:
+                from .beam_paged_word_gather import aligned_reader_bytes
+                if os.environ.get('TPUBS_EXPERIMENTAL_WORD_FEATURES', '1') == '1':
+                    if native_words:
+                        core = hardware["per_tensorcore"]
+                        reader_bytes = aligned_reader_bytes(
+                            plan, lanes=core["num_lanes"], sublanes=core["num_sublanes"])
+                    reader = 'aligned' if reader_bytes is not None else 'words'
+                    override = os.environ.get('TPUBS_EXPERIMENTAL_R8_GATHER')
+                    if override is not None:
+                        reader = 'aligned' if override == '1' and reader_bytes is not None else 'words'
+            score_options = {'score_ring': score_logical_states, 'direct_word_features': direct_words,
+                             'prefer_aligned_gather': reader == 'aligned',
+                             'allow_aligned_gather': reader_bytes is not None}
 
-    shard_alignment = ranks * shard_count * 1024
-    logical_shard = (beam_width + shard_alignment - 1) // shard_alignment * 1024
-    batch_trigger = 1 << (max(logical_shard, plan.max_live_candidates).bit_length() - 2)
-    # CUDA defaults to 64 completed S4 jobs on one rank. Multi-rank counts both A/B banks.
-    s5_period = 64 if ranks == 1 else 2 * shard_count
-    calls = make_sharded_search_calls(
-        mesh, bins=bins, period=s5_period,
-        clean_ready_threshold=clean_ready_threshold(
-            capacity=bank_capacity, logical_shards=shard_count, stream3_batch=plan.max_live_candidates),
-        dirty_trigger=max(logical_shard, batch_trigger), stop_on_found=stop_on_found,
-        reduce_first=reduce_first,
-        candidate_capacity=plan.candidate_capacity, receive_capacity=plan.receive_capacity,
-        bank_capacity=plan.bank_capacity, resident_reserve=plan.resident_reserve,
-        shard_count=shard_count,
-        parents_per_slot=parents_per_slot, slot_count=1,
-        logical_parents_per_slot=plan.logical_parents_per_slot,
-        move_count=move_count, state_len=state_len, max_beam_count=beam_width,
-        final_chunk_width=plan.final_chunk_width, weights_example=weights,
-        deferred_response_rows=plan.deferred_response_rows,
-        score_scale=score_scale, score_max_q=score_max_q, rings_per_consume=rings_per_consume,
-        k1_table_example=None if neighborhood is None else neighborhood.table.words,
-        bucket_count=0 if neighborhood is None else neighborhood.table.bucket_count,
-        canonical_bank_tail=True, compact_histograms=True, interpret=interpret,
-        frontier_codec=codec, paged_capacity=plan.frontier_capacity if reuse_frontier else None,
-        s3_peer_batch_size=plan.s3_peer_batch_size, packed_move_plan=packed_move_plan, **score_options)
-    templates = make_sharded_search_state_templates(
-        mesh, shard_count=shard_count, bank_capacity=bank_capacity,
-        histogram_width=score_histogram_width(bins=bins, bank_capacity=bank_capacity, compact=True),
-        frontier_capacity=plan.frontier_capacity, state_width=state_width, move_count=move_count,
-        solved_capacity=solved_capacity, shape_only=True)
-    beam = np.zeros((2, 128), np.uint32)
-    beam[0, 0] = beam_width
-    neutral = np.zeros((8, plan.candidate_capacity), np.uint32)
-    neutral[6] = np.iinfo(np.uint32).max
-    device_generators, device_goal, beam, force, neutral = jax.device_put(
-        (device_generators, device_goal, beam, np.zeros((1,), np.uint32), neutral), replicated)
-    if explicit:
-        device_generators = weights
-    if not sparse_s2:
-        zobrist = jax.device_put(zobrist, replicated)
-    session = prepare_sharded_search_session(
-        calls, ring_count=2 * rings_per_consume, round_state_template=templates.round_state,
-        final_state_template=templates.final_state, weights=weights, generators=device_generators,
-        central=device_goal, zobrist=zobrist, beam=beam, force=force, neutral=neutral,
-        parents_per_slot=plan.logical_parents_per_slot or parents_per_slot, slot_count=1, max_steps=max_steps,
-        touch_bfs_radius=touch_bfs_radius, k1_neighborhood=neighborhood,
-        touch_bfs_max_entries=touch_bfs_max_entries, sparse_s2=sparse_s2, frontier_codec=codec,
-        _checked_fixed=structure.fixed_positions if sparse_s2 else (),
-        _checked_equal=structure.correction_classes if sparse_s2 else (),
-        _s2_reference_move=structure.reference_move if sparse_s2 else None,
-        _checked_graph=structure if sparse_s2 else None)
-    if not explicit:
-        generators.flags.writeable = False
-    goal.flags.writeable = False
-    first_request = (_observations.FirstRequest(prepare_started) if timing_target is not None
-                     and max_steps else None)
-    if projection is not None:
-        public_moves.flags.writeable = False
-        public_goal.flags.writeable = False
-    return PermutationSearchSession(session, public_moves, public_goal, max_steps, plan, collect_limits, first,
-                                    timing_target, first_request, structure, sparse_s2, reader,
-                                    (reader_bytes or 0) if reader == 'aligned' else 0,
-                                    projection, hamming_work)
+        shard_alignment = ranks * shard_count * 1024
+        logical_shard = (beam_width + shard_alignment - 1) // shard_alignment * 1024
+        batch_trigger = 1 << (max(logical_shard, plan.max_live_candidates).bit_length() - 2)
+        # CUDA defaults to 64 completed S4 jobs on one rank. Multi-rank counts both A/B banks.
+        s5_period = 64 if ranks == 1 else 2 * shard_count
+        calls = make_sharded_search_calls(
+            mesh, bins=bins, period=s5_period,
+            clean_ready_threshold=clean_ready_threshold(
+                capacity=bank_capacity, logical_shards=shard_count, stream3_batch=plan.max_live_candidates),
+            dirty_trigger=max(logical_shard, batch_trigger), stop_on_found=stop_on_found,
+            reduce_first=reduce_first,
+            candidate_capacity=plan.candidate_capacity, receive_capacity=plan.receive_capacity,
+            bank_capacity=plan.bank_capacity, resident_reserve=plan.resident_reserve,
+            shard_count=shard_count,
+            parents_per_slot=parents_per_slot, slot_count=1,
+            logical_parents_per_slot=plan.logical_parents_per_slot,
+            move_count=move_count, state_len=state_len, max_beam_count=beam_width,
+            final_chunk_width=plan.final_chunk_width, weights_example=weights,
+            deferred_response_rows=plan.deferred_response_rows,
+            score_scale=score_scale, score_max_q=score_max_q, rings_per_consume=rings_per_consume,
+            k1_table_example=None if neighborhood is None else neighborhood.table.words,
+            bucket_count=0 if neighborhood is None else neighborhood.table.bucket_count,
+            canonical_bank_tail=True, compact_histograms=True, interpret=interpret,
+            frontier_codec=codec, paged_capacity=plan.frontier_capacity if reuse_frontier else None,
+            s3_peer_batch_size=plan.s3_peer_batch_size, packed_move_plan=packed_move_plan, **score_options)
+        templates = make_sharded_search_state_templates(
+            mesh, shard_count=shard_count, bank_capacity=bank_capacity,
+            histogram_width=score_histogram_width(bins=bins, bank_capacity=bank_capacity, compact=True),
+            frontier_capacity=plan.frontier_capacity, state_width=state_width, move_count=move_count,
+            solved_capacity=solved_capacity, shape_only=True)
+        beam = np.zeros((2, 128), np.uint32)
+        beam[0, 0] = beam_width
+        neutral = np.zeros((8, plan.candidate_capacity), np.uint32)
+        neutral[6] = np.iinfo(np.uint32).max
+        device_generators, device_goal, beam, force, neutral = jax.device_put(
+            (device_generators, device_goal, beam, np.zeros((1,), np.uint32), neutral), replicated)
+        if explicit:
+            device_generators = weights
+        if not sparse_s2:
+            zobrist = jax.device_put(zobrist, replicated)
+        session = prepare_sharded_search_session(
+            calls, ring_count=2 * rings_per_consume, round_state_template=templates.round_state,
+            final_state_template=templates.final_state, weights=weights, generators=device_generators,
+            central=device_goal, zobrist=zobrist, beam=beam, force=force, neutral=neutral,
+            parents_per_slot=plan.logical_parents_per_slot or parents_per_slot, slot_count=1, max_steps=max_steps,
+            touch_bfs_radius=touch_bfs_radius, k1_neighborhood=neighborhood,
+            touch_bfs_max_entries=touch_bfs_max_entries, sparse_s2=sparse_s2, frontier_codec=codec,
+            _checked_fixed=structure.fixed_positions if sparse_s2 else (),
+            _checked_equal=structure.correction_classes if sparse_s2 else (),
+            _s2_reference_move=structure.reference_move if sparse_s2 else None,
+            _checked_graph=structure if sparse_s2 else None)
+        if not explicit:
+            generators.flags.writeable = False
+        goal.flags.writeable = False
+        first_request = (_observations.FirstRequest(prepare_started) if timing_target is not None
+                         and max_steps else None)
+        if projection is not None:
+            public_moves.flags.writeable = False
+            public_goal.flags.writeable = False
+        return PermutationSearchSession(session, public_moves, public_goal, max_steps, plan, collect_limits, first,
+                                        timing_target, first_request, structure, sparse_s2, reader,
+                                        (reader_bytes or 0) if reader == 'aligned' else 0,
+                                        projection, hamming_work)
+
+
+    return _PreparedLayout(plan, structure, hamming_work, launch)

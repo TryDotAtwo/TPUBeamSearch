@@ -460,6 +460,8 @@ class DeliveryEvidence:
     def select(self, plan, max_steps, *, pinned, structure=None, scoring=None,
                implementation=None, alternatives=(), admit=None, windows=()):
         baseline = plan.final_chunk_width
+        self._schedule_costs = ()
+        self._schedule_failed = False
         self.scope = None
         # Direct callers without table identities stay in a separate scope.
         self.implementation = implementation or (
@@ -524,10 +526,44 @@ class DeliveryEvidence:
                 self.scope = scope_for(selected)
                 self.implementation = selected[:-1]
                 self.decision.update(implementation=self.implementation, rings_per_consume=selected[-1])
+            # Retain just the prices for this entire schedule. A coordinate
+            # comparison may use two different delivery optima, never a
+            # synthetic combination of the cheapest parts of each.
+            active = (self.decision["selected"], self.decision.get("s3_peer_batch_size") or 0,
+                      *self.implementation, self.decision.get("rings_per_consume", plan.rings_per_consume))
+            self._schedule_costs = tuple(row[2:9] for row in rows if (*row[:2], *row[9:]) == active)
+            self._schedule_failed = active in failed
         except (OSError, ValueError, TypeError, sqlite3.Error):
             self.decision["cache_unavailable"] = True
             return baseline
         return self.decision["selected"]
+
+    def choose_coordinates(self, wide, projected, small, prefer):
+        """Rank comparable complete deployments under the same logical schedule."""
+        evidence = dict(method="structural", prefers_reduction=prefer)
+        if projected._schedule_failed:
+            prefer = False
+            evidence["method"] = "projected_hbm_failure"
+        elif self._schedule_costs:
+            # Each ID denotes a fully specified, already admitted plan,
+            # including the selected peer wave and any packing strategy.
+            # Do not treat an unmatched or inconsistent history as support.
+            rows = [(plan.final_chunk_width, 0, *row, label)
+                    for label, plan, source in (("full", wide, self), ("projected", small, projected))
+                    for row in source._schedule_costs]
+            control = (wide.final_chunk_width, 0, "full")
+            paired = _choose(rows, control[0], wide.device_memory_budget_bytes, MAX_VARIABLE_CHUNK,
+                             wide.rank_count, implementation=("full",), problem=self.problem,
+                             failed=(control,) if self._schedule_failed else ())
+            prefer = paired.get("implementation") == ("projected",)
+            evidence.update(method=(paired["method"] if prefer else "retain_full"),
+                            comparable=paired["comparable_alternatives"],
+                            estimates=paired.get("estimates"))
+        if prefer:
+            self.scope, self.implementation = projected.scope, projected.implementation
+            self.decision = projected.decision
+        self.decision["coordinates"] = dict(evidence, selected="projected" if prefer else "full")
+        return prefer
 
     @staticmethod
     def _has_failures(db):

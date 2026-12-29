@@ -198,6 +198,8 @@ def _parser(*, in_memory=False):
         solve.add_argument("graph", type=Path,
                            help="JSON start, goal and generators or adjacency, or JSON/NPZ CSR indptr/targets")
     solve.add_argument("--cpu", action="store_true", help="single CPU Pallas interpreter for small tasks")
+    solve.add_argument("--coordinates", choices=("auto", "full", "projected"), default="auto",
+                       help="pin a permutation representation for comparison, default auto")
     solve.add_argument("--rings-per-consume", type=int,
                        help="pin a physical window for comparison, preserving logical ring boundaries")
     cube = sub.add_parser("cube555", parents=[common], help="released ResMLPQ and competition inputs")
@@ -284,6 +286,7 @@ def _run(args, events):
             options = dict(interpret=cpu)
             result["scorer"] = "hamming_q"
         options["rings_per_consume"] = args.rings_per_consume
+        options["coordinate_layout"] = args.coordinates
     program = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                result.get("checkpoint"), timed=None, storage=None)
     target = None

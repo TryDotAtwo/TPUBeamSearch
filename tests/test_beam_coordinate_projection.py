@@ -69,7 +69,7 @@ def test_constant_projection_still_checks_each_byte_and_keeps_the_actions():
         projection.encode(goal[[0, 2, 1]])
 
 
-def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not():
+def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not(tmp_path, monkeypatch):
     import jax
     from jax.sharding import Mesh
     from tpu_beam_search import prepare_graph_search
@@ -107,6 +107,46 @@ def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not():
     root = goal[moves[0]]
     encoded = session.coordinate_projection.encode(root)
     np.testing.assert_array_equal(session.coordinate_projection.decode(encoded), root)
+
+    # Both layouts now fit. Bind only the chosen execution, preserving
+    # the logical ring and tie traversal even when measured prices reverse
+    # the preference based on bytes. Timing rows here are test fixtures.
+    from tpu_beam_search import beam_permutation_search as api
+    from tpu_beam_search.beam_delivery_evidence import DeliveryEvidence
+    bound = []
+    def build(*_, **kw):
+        bound.append(kw["state_len"])
+        return kw
+    monkeypatch.setattr(api, "make_sharded_search_calls", build)
+    monkeypatch.setattr(api, "prepare_sharded_search_session", lambda calls, **kw: calls)
+    roomy = dict(options, hbm_budget_bytes=None, final_chunk_width=None)
+    tasks = [("root", root)]
+    def prepare(mode="auto", seconds=None):
+        cache = DeliveryEvidence(tmp_path, "same-permutations", tasks=tasks)
+        result = prepare_graph_search(moves, goal, beam_width=beam, coordinate_layout=mode,
+                                      _delivery_evidence=cache, **roomy)
+        plan = result.geometry
+        if seconds is not None:
+            s = dict(history_mode="ram", status="depth_limit", counts=[beam], paths=[],
+                     verification=dict(layers=["ordered"]))
+            d = [dict(allocator=dict(peak_bytes_in_use=plan.estimated_device_peak_bytes_per_rank))]
+            assert cache.observe(plan, tasks, [s], seconds, d, {})
+        return plan, cache
+
+    first, _ = prepare()
+    assert first.projected_coordinates == width and bound == [width]
+    reference, _ = prepare("full", 2.)
+    candidate, _ = prepare("projected", 3.)
+    chosen, cache = prepare()
+    assert chosen.projected_coordinates is None and bound[-1] == goal.size
+    assert cache.decision["coordinates"]["comparable"] == 1
+    assert reference.parents_per_slot == candidate.parents_per_slot == chosen.parents_per_slot
+    assert reference.shard_count == candidate.shard_count == chosen.shard_count
+    # Reprice the same checked start. (3 + 0.5)/2 now beats 2.
+    prepare("projected", .5)
+    chosen, cache = prepare()
+    assert chosen.projected_coordinates == width and bound[-1] == width
+    assert cache.decision["coordinates"]["method"] == "paired_ready_requests"
 
 
 def test_public_search_uses_original_distance_and_replays_across_the_row_limit():

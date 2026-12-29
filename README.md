@@ -186,10 +186,19 @@ prepared K1 neighborhood and supports up to 32 moves. Its full inverse
 move tree must fit `touch_bfs_max_entries`. Direct checks also support
 `sparse_s2=True`. Direct permutation delivery fits 508 logical bytes
 in the response tile after the destination index. The packed page codec
-accepts up to 150 positions. When built-in Hamming inputs exceed the
-physical width, preparation can eliminate fixed and provably redundant
-positions and weight the remaining ones. User scorers retain their
-original input shape. The requested beam and window must fit the A/B plan.
+accepts up to 150 positions. Built-in Hamming can remove fixed positions,
+collapse synchronised actions and weight the retained coordinates. When
+both forms fit, preparation compares them on the same logical ring and
+shard schedule before staging any parameters. With no matched timings
+it prefers a narrower row only if the modelled peak, scores, hash work
+and table size do not grow. A checked pair of whole requests can reverse
+that choice. User scorers keep the declared input shape.
+
+Use `--coordinates full` or `--coordinates projected` with `tpubeam solve`
+to pin a representation for comparison. The Python argument is
+`coordinate_layout`. The default is `auto`. For a projected result,
+`result.published.read_rank(rank, indices)` expands the requested logical
+rows. The requested beam and window must fit the A/B plan.
 
 ### History storage
 
