@@ -3,7 +3,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 from tempfile import TemporaryDirectory
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.metadata import PackageNotFoundError, version
 import json
 import logging
@@ -175,7 +175,7 @@ def _parser(*, in_memory=False):
                         help="stop each search at the first ready K to K without a compile/load "
                              "and project the remaining steps, or report an earlier terminal outcome")
     common.add_argument("--forecast-budget-seconds", type=float,
-                        help="report time left at the projected horizon, without enforcing a timeout")
+                        help="price one full layer or look up matching widths with --plan, without a timeout")
     common.add_argument("--cache-dir", type=Path, help="private persistent inputs and JAX cache")
     common.add_argument("--cache-stats", action="store_true",
                         help="report persistent JAX key hits and misses separately from backend loads")
@@ -372,12 +372,29 @@ def _run(args, events):
     result["history_budget"] = asdict(history_budget())
     # An estimate has no prepared executable. Show historical widths,
     # without borrowing an attempt from a particular reader or mover.
-    capacity = FullInputEvidence(root, program, packed_frontier_moves=(
+    request = None
+    if args.measure_full_layer or (args.plan and args.forecast_budget_seconds is not None):
+        seed = getattr(args, "cache_seed", None)
+        request = dict(horizon=args.max_steps, starts=DeliveryEvidence._problem(tasks),
+                       seed=seed[1] if seed else None,
+                       coordinates=getattr(args, "coordinates", None),
+                       rings=getattr(args, "rings_per_consume", None),
+                       peers=args.s3_peers, chunk=args.final_chunk,
+                       persistent_history=args.history_dir is not None)
+    capacity = FullInputEvidence(root, program, forecast_request=request, packed_frontier_moves=(
         None if evidence.implementation is None else evidence.implementation[2]))
     if args.plan:
         result["observed_capacity"] = capacity.report(
             plan, history_mode=result["history_budget"]["mode"],
             reader=None if estimate else session.frontier_reader)
+        if args.forecast_budget_seconds is not None:
+            def history_for(k, cap, arenas):
+                shape = replace(plan, beam_width=k, frontier_capacity=cap, frontier_arena_count=arenas)
+                return plan_history(shape, actions=len(names), depth=args.max_steps, cache_dir=root,
+                                    history_directory=args.history_dir, structure=structure)
+
+            result["observed_capacity"]["time_budget"] = capacity.timed_capacity(
+                plan, args.forecast_budget_seconds, history_for=history_for, exact=not estimate)
         if not isinstance(moves, AdjacencyGraph):
             for _, start in tasks:
                 if projection is not None:
@@ -560,7 +577,8 @@ def _run(args, events):
     # The current request cannot train its own admission decision.
     for index, ((_, start), search) in enumerate(zip(tasks, result["searches"], strict=True)):
         readers.remember_work(index, start, search)
-    result["capacity_observation_saved"] = capacity.observe(plan, result["searches"], result["devices"])
+    result["capacity_observation_saved"] = capacity.observe(
+        plan, result["searches"], result["devices"], events=program_events)
     result["delivery_observation_saved"] = not used_prior and evidence.observe(
         plan, tasks, result["searches"], program_seconds, result["devices"], program_events,
         verification_events=verification_events,
@@ -599,9 +617,9 @@ def _main(argv=None, *, directed_input=None):
     if (args.beam != "max" and args.beam <= 0) or args.max_steps < 0:
         parser.error("--beam must be positive and --max-steps nonnegative")
     if args.forecast_budget_seconds is not None and (
-            not args.measure_full_layer or not np.isfinite(args.forecast_budget_seconds)
+            not (args.measure_full_layer or args.plan) or not np.isfinite(args.forecast_budget_seconds)
             or args.forecast_budget_seconds <= 0):
-        parser.error("--forecast-budget-seconds requires --measure-full-layer and a positive finite duration")
+        parser.error("--forecast-budget-seconds requires --measure-full-layer or --plan and a positive duration")
     if args.measure_full_layer:
         if (args.plan or getattr(args, "check_inputs", False)
                 or args.trace_dir or args.tune_paged_gather):

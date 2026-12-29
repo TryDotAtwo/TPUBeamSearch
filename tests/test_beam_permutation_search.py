@@ -642,7 +642,35 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
                              elapsed=103.)["status"] == "early_terminal"
     assert project_remaining(dict(row, depth=3), beam=512, horizon=8,
                              elapsed=103.)["status"] == "no_ready_transition"
-    larger = replace(plan, beam_width=1024)
+    # A capacity lookup reuses the elapsed prefix once. The larger
+    # width had a faster cached run and a slower cold one. Neither the
+    # shorter prefix nor the faster steady state can be cherry-picked.
+    from types import SimpleNamespace
+    key = dict(horizon=8, starts="same ordered roots")
+    priced = FullInputEvidence(tmp_path / "priced", 'program', forecast_request=key)
+    prior = dict(sampled, forecast=forecast)
+    assert priced.observe(plan, [prior], devices, events={})
+    larger = replace(plan, beam_width=1024, frontier_capacity=1024)
+    layer = dict(step, depth=3, input_counts=[1024], counts=[1024])
+    for elapsed, speed, hits in ((107., 1., 1), (99., 3., 0)):
+        observation = dict(prior, layers=[dict(layer, seconds=speed)], verification={},
+                           forecast=dict(horizon=8, elapsed_seconds=elapsed))
+        assert priced.observe(larger, [observation], devices, events={
+            "cache_hits": hits, "compile_requests_use_cache": 1})
+    ceiling = replace(larger, device_memory_budget_bytes=max(123, plan.estimated_device_peak_bytes_per_rank))
+    def quote(seconds, source=priced, fits=True):
+        return source.timed_capacity(ceiling, seconds, history_for=lambda k, cap, arenas:
+            SimpleNamespace(mode="ram", full_horizon_payload_fits=fits))
+    assert quote(112.)["status"] == "no_supported_fit"
+    assert quote(113.)["largest_projected"]["beam"] == 512
+    fit = quote(114.)
+    assert fit["largest_projected"]["beam"] == 1024
+    assert fit["largest_projected"]["projected_seconds_range"] == [112., 114.]
+    assert fit["largest_replayed"]["beam"] == 512
+    assert quote(114., fits=False)["largest_projected"] is None
+    other = FullInputEvidence(tmp_path / "priced", "program",
+                              forecast_request=dict(key, starts="another root"))
+    assert quote(114., other)["status"] == "no_matching_sample"
     assert evidence.observe(larger, [dict(row, verification={}, layers=[])], devices)
     report = FullInputEvidence(tmp_path, 'program').report(
         replace(plan, device_memory_budget_bytes=122))
@@ -1142,13 +1170,15 @@ def test_public_maximum_beam_requires_full_step_verification_before_preparation(
     graph.write_text('{"goal":[0,1],"start":[1,0],"generators":{"swap":[1,0]}}')
     args = cli._parser().parse_args([
         'solve', str(graph), '--cpu', '--cache-dir', str(tmp_path), '--beam', 'max',
-        '--max-steps', '4', '--plan', '--hbm-budget-bytes', str(1 << 30)])
+        '--max-steps', '4', '--plan', '--hbm-budget-bytes', str(1 << 30),
+        '--forecast-budget-seconds', '113'])
     # Avoid changing the process-wide JAX backend and cache for later tests.
     monkeypatch.setattr(cli.jax.config, 'update', lambda *args: None)
     report = cli._run(args, cli.Events())
     assert report['requested_beam'] == 'max' and report['geometry']['beam_width'] > 2
     assert report['status'] == 'estimated' and not report['hardware_verified']
     assert report['full_input_layers_upper_bound'] == 0
+    assert report["observed_capacity"]["time_budget"]["largest_projected"] is None
     assert report['history_budget']['max_rows'] == 4 and report['searches'] == []
     graph.write_text('{"goal":[0,1],"start":[1,0],"generators":{"identity":[0,1]}}')
     with pytest.raises(ValueError, match='orbit'):

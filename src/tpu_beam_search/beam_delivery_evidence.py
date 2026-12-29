@@ -182,10 +182,12 @@ class FullInputEvidence:
     Only host counts and existing measurements are accessed here.
     """
 
-    def __init__(self, directory, program, *, packed_frontier_moves=None):
+    def __init__(self, directory, program, *, packed_frontier_moves=None, forecast_request=None):
         self.path = Path(directory).absolute() / "delivery.sqlite"
         self.program = program
         self.packed_frontier_moves = packed_frontier_moves
+        self.pricing = None if not program or forecast_request is None else _key([program, forecast_request])
+        self.horizon = None if forecast_request is None else forecast_request["horizon"]
 
     def _layout(self, plan, history_mode, reader):
         # Persist the actual executable shape, excluding the current free
@@ -209,6 +211,8 @@ class FullInputEvidence:
         """
         state = dict(stage="history_open", reader=reader, timed=timed, trace=trace,
                      history_mode=history_mode, depth=None, status=None)
+        if self.pricing:
+            state["forecast_request"] = self.pricing
         try:
             yield state
         except Exception as exc:
@@ -232,7 +236,7 @@ class FullInputEvidence:
                 except (OSError, sqlite3.Error, TypeError, ValueError):
                     pass  # Evidence cannot mask the search result.
 
-    def observe(self, plan, searches, devices):
+    def observe(self, plan, searches, devices, *, events=None):
         if not self.program or not searches:
             return False
         peaks = [d["allocator"].get("peak_bytes_in_use") for d in devices]
@@ -267,9 +271,100 @@ class FullInputEvidence:
                     ON CONFLICT DO UPDATE SET peak_bytes=excluded.peak_bytes,
                     ready_median_seconds=excluded.ready_median_seconds, ready_layers=excluded.ready_layers
                     WHERE excluded.ready_layers > 0 OR committed_layouts.ready_layers = 0""", observations)
+                if self.pricing and peak and events is not None:
+                    self._save_sample(db, plan, searches, peak, events)
             return True
         except (OSError, sqlite3.Error):
             return False
+
+    def _save_sample(self, db, plan, searches, peak, events):
+        # Only the last task may be truncated. Otherwise a previous
+        # unmeasured suffix would be missing from the end-to-end estimate.
+        if any(s.get("status") not in ("stop", "already_at_goal", "exhausted", "depth_limit")
+               for s in searches[:-1]):
+            return
+        run = searches[-1]
+        sample = _sample_layer(run, plan.beam_width)
+        forecast = run.get("forecast", {})
+        elapsed = forecast.get("elapsed_seconds")
+        if (sample is None or forecast.get("horizon") != self.horizon
+                or elapsed is None or not isfinite(elapsed) or elapsed < sample["seconds"]
+                or not 0 < run["depth"] <= self.horizon):
+            return
+        layout = self._layout(plan, run["history_mode"], run.get("reader"))
+        replayed = run.get("verification", {}).get("final_rows") == plan.beam_width
+        hits = events.get("cache_hits", 0)
+        requests = events.get("compile_requests_use_cache", 0)
+        cache = ("unclassified" if not requests else "no_hits" if not hits else
+                 "all_hits" if hits == requests else "mixed")
+        db.execute("""CREATE TABLE IF NOT EXISTS priced_prefixes (
+            scope TEXT, layout TEXT, beam INTEGER, capacity INTEGER, peak INTEGER,
+            named INTEGER, replayed INTEGER, cache TEXT, depth INTEGER,
+            prefix REAL, layer REAL)""")
+        db.execute("INSERT INTO priced_prefixes VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   (self.pricing, layout, plan.beam_width, plan.frontier_capacity, peak,
+                    plan.estimated_device_peak_bytes_per_rank, int(replayed),
+                    cache, run["depth"], elapsed, sample["seconds"]))
+
+    def timed_capacity(self, plan, seconds, *, history_for, exact=False):
+        """Largest measured K with a compatible projection inside a time budget.
+
+        Preserve cache variability and the pairing between each real prefix
+        and its own completed transition. There is no assumed distribution
+        of cache hits, no interpolation in K and no change to the request.
+        """
+        result = dict(status="no_matching_sample", budget_seconds=seconds,
+                      largest_projected=None, largest_replayed=None, matching_layouts=0)
+        budget = plan.device_memory_budget_bytes
+        if not self.pricing or budget is None:
+            result["status"] = "missing_identity_or_memory"
+            return result
+        try:
+            if not self.path.is_file():
+                return result
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "priced_prefixes" not in tables:
+                    return result
+                # Counts and times are scalar receipts. A smaller beam with
+                # a different layout can be slower than a larger one.
+                rows = db.execute("""
+                    SELECT layout, beam, capacity, MAX(peak), MAX(named), MAX(replayed),
+                           GROUP_CONCAT(DISTINCT cache), COUNT(*),
+                           MIN(prefix + (? - depth) * layer), MAX(prefix + (? - depth) * layer) AS worst
+                    FROM priced_prefixes WHERE scope=? AND beam BETWEEN ? AND ?
+                    GROUP BY layout, beam, capacity ORDER BY beam DESC, worst ASC
+                    """, (self.horizon, self.horizon, self.pricing,
+                          plan.beam_width if exact else 1, plan.beam_width))
+                for layout, beam, cap, peak, named, replay, regimes, n, best, worst in rows:
+                    result["matching_layouts"] += 1
+                    if max(peak, named) > budget or not 0 < best <= worst <= seconds:
+                        continue
+                    if "last_attempt" in tables:
+                        latest = db.execute("SELECT outcome FROM last_attempt WHERE program=? AND layout=?",
+                                            (self.program, layout)).fetchone()
+                        last = json.loads(latest[0]) if latest else {}
+                        if (last.get("forecast_request") == self.pricing and
+                                last.get("status") in ("exception", "error", "solved_overflow")):
+                            continue
+                    spec = json.loads(layout)
+                    history = history_for(beam, cap, spec["arenas"])
+                    if history.mode != spec["history_mode"] or history.full_horizon_payload_fits is not True:
+                        continue
+                    item = dict(beam=beam, projected_seconds_range=[best, worst],
+                                observed_peak_bytes=peak, samples=n,
+                                cache_regimes=sorted(regimes.split(",")),
+                                replayed=bool(replay), layout=spec)
+                    if result["largest_projected"] is None:
+                        result["largest_projected"] = item
+                    if replay and result["largest_replayed"] is None:
+                        result["largest_replayed"] = item
+                if result["matching_layouts"]:
+                    result["status"] = ("projected" if result["largest_projected"] is not None
+                                        else "no_supported_fit")
+        except (OSError, TypeError, KeyError, ValueError, sqlite3.Error):
+            result.update(status="unavailable", largest_projected=None, largest_replayed=None)
+        return result
 
     def report(self, plan, *, history_mode="ram", reader=None):
         """Historical maxima. Never choose a different K from this result."""
