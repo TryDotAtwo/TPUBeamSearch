@@ -68,6 +68,10 @@ on:
       - 'tests/test_beam_*paged*.py'
       - 'tests/test_beam_permutation_search.py'
       - 'src/tpu_beam_search/beam_hamming.py'
+      - 'src/tpu_beam_search/beam_coordinate_projection.py'
+      - 'src/tpu_beam_search/beam_final_publication.py'
+      - 'tests/test_beam_coordinate_projection.py'
+      - 'tests/test_beam_hamming.py'
       - 'tests/test_beam_checked_history_export.py'
       - 'tests/test_beam_history_publication.py'
 permissions:
@@ -94,6 +98,8 @@ jobs:
       - if: matrix.suite == 'graphs'
         run: >-
           python -m pytest -q -x
+          tests/test_beam_hamming.py
+          tests/test_beam_coordinate_projection.py
           tests/test_beam_permutation_search.py::test_verified_delivery_rebuilds_only_compatible_layouts
           tests/test_beam_remote_exchange.py::test_eight_rank_stream3_accepts_donor_s3_capacity_per_peer
           tests/test_beam_remote_exchange.py::test_stream3_coalesced_scatter_crosses_source_and_destination_tiles[shard-directory]

@@ -1,0 +1,100 @@
+"""Independent full-coordinate checks of the compressed action and hash."""
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from tpu_beam_search.beam_coordinate_projection import build_projection
+
+
+def test_projection_preserves_weighted_scores_moves_and_every_seeded_hash_word():
+    # A repeated-label cycle, two copies with a different byte alphabet
+    # and one unrelated transposition. The copies also have a different
+    # coordinate order. Neither a name nor the local label counts suffice.
+    n = 513
+    goal = np.full(n, 255, np.uint8)
+    primary, image, copy = [0, 1, 2], [5, 3, 4], [6, 7, 8]
+    goal[primary] = [1, 2, 1]
+    goal[image] = goal[copy] = [199, 37, 199]
+    goal[9:13] = [3, 4, 7, 7]
+    moves = np.tile(np.arange(n, dtype=np.int32), (2, 1))
+    for orbit in (primary, image, copy):
+        moves[0, orbit] = np.roll(orbit, -1)
+        moves[1, orbit] = np.roll(orbit, 1)
+    moves[0, 9:13] = [10, 9, 12, 11]  # Includes a moving monochromatic orbit.
+
+    original, named = goal.copy(), moves.copy()
+    projection = build_projection(moves, goal)
+    np.testing.assert_array_equal(projection.goal, [1, 2, 1, 3, 4])
+    np.testing.assert_array_equal(projection.multiplicities, [3, 3, 3, 1, 1])
+    assert projection.generators.dtype == np.int32 and projection.multiplicities.dtype == np.uint32
+    assert build_projection(projection.generators, projection.goal) is None
+    assert moves.flags.writeable and goal.flags.writeable
+    np.testing.assert_array_equal(moves, named)
+    np.testing.assert_array_equal(goal, original)
+
+    states = np.stack((goal, goal[moves[0]], goal[moves[1]], goal[moves[0]][moves[1]]))
+    compact = np.stack([projection.encode(row) for row in states])
+    np.testing.assert_array_equal(projection.decode(jnp.asarray(compact)), states)
+    for move, projected in zip(moves, projection.generators, strict=True):
+        np.testing.assert_array_equal(projection.decode(compact[:, projected]), states[:, move])
+    distances = np.count_nonzero(states != goal, axis=1)
+    np.testing.assert_array_equal(distances, [0, 8, 6, 2])
+    np.testing.assert_array_equal((compact != projection.goal) @ projection.multiplicities, distances)
+
+    seed = 13
+    width = ((n + 4 + 15) // 16) * 16
+    table = np.random.default_rng(seed).integers(
+        0, 1 << 32, size=(4, width, int(goal.max()) + 1), dtype=np.uint32)
+    folded = projection.hash_rows(seed, 16)
+    assert folded.shape == (4, 16, 5) and folded.dtype == np.uint32 and not folded[:, 5:].any()
+    np.testing.assert_array_equal(
+        np.bitwise_xor.reduce(folded[:, np.arange(5), compact], axis=-1),
+        np.bitwise_xor.reduce(table[:, np.arange(n), states], axis=-1))
+
+    # Every original orbit still has its multiset and both copies agree.
+    # Only the correspondence with the primary cycle has been broken.
+    illegal = goal.copy()
+    illegal[image] = illegal[copy] = np.roll(goal[image], 1)
+    with pytest.raises(ValueError, match="aligned"):
+        projection.encode(illegal)
+
+
+def test_constant_projection_still_checks_each_byte_and_keeps_the_actions():
+    goal = np.array([12, 12, 254], np.uint8)
+    moves = np.array([[1, 0, 2], [0, 1, 2]], np.int32)
+    projection = build_projection(moves, goal)
+    assert projection.generators.tolist() == [[0], [0]]
+    np.testing.assert_array_equal(projection.decode(projection.encode(goal)), goal)
+    with pytest.raises(ValueError):
+        projection.encode(goal[[0, 2, 1]])
+
+
+def test_public_search_uses_original_distance_and_replays_across_the_row_limit():
+    import jax
+    from jax.sharding import Mesh
+    from tpu_beam_search.beam_permutation_search import prepare_graph_search
+
+    # Each action swaps one pair in the quotient. On the original graph
+    # they repair 6 and 520 positions, respectively. Beam one must keep
+    # the second action and report the exact original intermediate state.
+    goal = np.array([0, 1] * 260 + [2, 3] * 3 + [4, 5, 6], dtype=np.uint8)
+    moves = np.tile(np.arange(goal.size, dtype=np.int32), (2, 1))
+    moves[0, 520:526] ^= 1
+    moves[1, :520] ^= 1
+    start = goal[moves[0]][moves[1]]
+    mesh = Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    options = dict(mesh=mesh, beam_width=1, max_steps=2, solution_mode="first", interpret=True)
+    with pytest.raises(ValueError, match="custom scoring"):
+        prepare_graph_search(moves, goal, lambda x, w: x, (), **options)
+    session = prepare_graph_search(moves, goal, **options)
+    assert session.coordinate_projection.goal.size == 4
+    broken = start.copy()
+    broken[:2] = goal[:2]
+    with pytest.raises(ValueError):
+        session.search(broken)
+    result, solutions = session.search(start)
+    assert result.status == "stop" and result.published.counts == (1,)
+    assert session.verify_frontier(start, result.published)["checked_links"] == 1
+    np.testing.assert_array_equal(result.published.read_rank(0, [0])[0], start[moves[1]])
+    assert solutions[0].replay.reached_goal and tuple(solutions[0].path.moves) == (1, 0)
+    np.testing.assert_array_equal(solutions[0].replay.final_state, goal)

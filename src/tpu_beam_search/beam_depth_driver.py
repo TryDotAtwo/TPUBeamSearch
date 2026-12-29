@@ -614,13 +614,13 @@ def replay_sharded_search_result(result, initial_state, generators, goal_state,
     classification; malformed history, routes, suffix metadata or state ABI
     raise before a path is reported as valid.
     """
-    from .beam_final_publication import PublishedBeamDepth
+    from .beam_final_publication import ProjectedBeamDepth, PublishedBeamDepth
     from .beam_paged_publication import PagedPublishedBeamDepth
     from .beam_solution import replay_move_sequence
 
     if not isinstance(result, BeamSearchResult):
         raise TypeError('result must be BeamSearchResult')
-    if not isinstance(result.published, (PublishedBeamDepth, PagedPublishedBeamDepth)):
+    if not isinstance(result.published, (PublishedBeamDepth, PagedPublishedBeamDepth, ProjectedBeamDepth)):
         raise TypeError('result.published must be PublishedBeamDepth')
     if not isinstance(result.solved, SolvedExtraction):
         raise TypeError('result.solved must be SolvedExtraction')

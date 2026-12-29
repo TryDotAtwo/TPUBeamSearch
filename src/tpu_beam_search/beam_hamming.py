@@ -19,6 +19,16 @@ class _MixedRows:
         return self.delta.shape[0] + self.dense.shape[0]
 
 
+@partial(register_dataclass, data_fields=("rows", "multiplicities"), meta_fields=())
+@dataclass(frozen=True)
+class _WeightedRows:
+    rows: object
+    multiplicities: object
+
+    def __len__(self):
+        return len(self.rows)
+
+
 def _cost(n, width, corrected, stride):
     """Logical comparisons and state operands per parent."""
     direct = (n - corrected) * width + (width if corrected else 0)
@@ -34,17 +44,26 @@ class HammingTargets(NamedTuple):
 
     def work(self, width):
         """Logical byte comparisons per parent, independent of XLA tiling."""
-        n = len(self.values)
+        rows = self.values
+        weight_bytes = 0
+        if isinstance(rows, _WeightedRows):
+            # Report comparisons over the actual columns, even if the
+            # caller has the original logical width before compression.
+            width = rows.multiplicities.shape[0]
+            weight_bytes = rows.multiplicities.nbytes
+            rows = rows.rows
+        n = len(rows)
         k, stride = self.columns.shape if self.columns is not None else (0, width)
         comparisons, reads = _cost(n, width, k, stride)
         extra = k * stride * (self.columns.dtype.itemsize - 1) if k else 0
         method = "column_delta" if k else "dense"
-        if isinstance(self.values, _MixedRows):
+        if isinstance(rows, _MixedRows):
             method = "mixed"
+        restore_bytes = 0 if self.restore is None else self.restore.nbytes
         return dict(method=method, comparisons=comparisons, dense_comparisons=n * width,
                     targets=n, positions_per_target=stride, delta_targets=k, dense_targets=n - k,
                     state_operands=reads,
-                    table_bytes=comparisons + extra + (0 if self.restore is None else self.restore.nbytes))
+                    table_bytes=comparisons + extra + weight_bytes + restore_bytes)
 
 
 def _partition(support, width, restore, index_size):
@@ -98,14 +117,38 @@ def _partition(support, width, restore, index_size):
     return split
 
 
-def hamming_targets(moves, goal):
+def hamming_targets(moves, goal, *, multiplicities=None):
     """Factor score computation only. S2 still sees every original action.
 
     Keep labels as bytes and use the smallest unsigned position type.
     Per-column modes minimize the total number of changed entries
     before padding. Price the actual rectangular groups after padding.
+
+    A compressed coordinate can stand for several equal-cost comparisons.
+    Moving the permutation from the state to the goal keeps a single
+    shared weight vector exactly when every move preserves those weights.
     """
-    inverse = np.asarray(goal)[np.argsort(moves, axis=1)].astype(np.uint8)
+    if multiplicities is not None:
+        multiplicities = np.asarray(multiplicities)
+        if (multiplicities.dtype != np.uint32 or multiplicities.ndim != 1
+                or multiplicities.shape != np.shape(goal) or np.any(multiplicities == 0)
+                or multiplicities.sum(dtype=np.uint64) > np.iinfo(np.int32).max):
+            raise ValueError("expected positive uint32 multiplicities matching goal with int32 total")
+        moves = np.asarray(moves)
+        if moves.ndim != 2 or moves.dtype.kind not in "iu" or moves.shape[1:] != multiplicities.shape:
+            raise ValueError("expected integer permutations of the weighted coordinates")
+    order = np.argsort(moves, axis=1)
+    if multiplicities is not None:
+        if (np.any(np.take_along_axis(moves, order, axis=1) != np.arange(len(multiplicities)))
+                or np.any(multiplicities[order] != multiplicities)):
+            raise ValueError("every permutation must preserve coordinate multiplicities")
+    targets = _factor_targets(np.asarray(goal)[order].astype(np.uint8))
+    if multiplicities is None:
+        return targets
+    return targets._replace(values=_WeightedRows(targets.values, multiplicities.copy()))
+
+
+def _factor_targets(inverse):
     distinct, restore = np.unique(inverse, axis=0, return_inverse=True)
     if len(distinct) == len(inverse):
         distinct, restore = inverse, None
@@ -156,13 +199,23 @@ def hamming_q(states, weights):
     """H(x[g], goal) = H(x, goal[g^-1]). Return keys in original move order."""
     targets, restore, base, columns = weights
 
+    multiplicities = None
+    if isinstance(targets, _WeightedRows):
+        multiplicities = targets.multiplicities
+        targets = targets.rows
+
+    def distance(mismatch, dtype):
+        if multiplicities is not None:
+            mismatch = jnp.where(mismatch, multiplicities, 0)
+        return jnp.sum(mismatch, axis=-1, dtype=dtype)
+
     def direct(rows):
-        return jnp.sum(states[:, None, :] != rows[None, :, :], axis=-1, dtype=jnp.uint32)
+        return distance(states[:, None, :] != rows[None, :, :], jnp.uint32)
 
     if base is None:
         scores = direct(targets)
     else:
-        common = jnp.sum(states != base, axis=1, dtype=jnp.int32)
+        common = distance(states != base, jnp.int32)
         # A padding entry has old == new, even if position zero changes
         # elsewhere in this move. Use signed differences until the end.
         idx = columns.astype(jnp.int32)
@@ -170,6 +223,10 @@ def hamming_q(states, weights):
         old = jnp.take(base, idx, axis=0, mode="clip")
         delta = targets.delta if isinstance(targets, _MixedRows) else targets
         change = (x == old).astype(jnp.int32) - (x == delta).astype(jnp.int32)
+        if multiplicities is not None:
+            # Each nonzero correction visits a different column. The
+            # absolute sum is bounded by the validated total weight.
+            change *= jnp.take(multiplicities, idx, axis=0, mode="clip").astype(jnp.int32)
         scores = (common[:, None] + jnp.sum(change, axis=-1, dtype=jnp.int32)).astype(jnp.uint32)
         if isinstance(targets, _MixedRows):
             dense = direct(targets.dense)

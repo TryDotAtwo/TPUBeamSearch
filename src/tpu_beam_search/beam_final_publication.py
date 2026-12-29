@@ -23,6 +23,53 @@ class PublishedBeamDepth:
     history: RankHistoryStore
 
 
+@dataclass(frozen=True, eq=False)
+class ProjectedBeamDepth:
+    """Accepted physical rows with on-demand access to original positions.
+
+    The device stores a quotient of the position action. Its backpointers
+    still index the original labelled moves and parent ranks. Only a reader
+    explicitly requesting live rows needs their full logical state.
+    """
+    physical: object
+    projection: object
+    root: np.ndarray
+    root_rank: int
+
+    @property
+    def depth(self):
+        return self.physical.depth
+
+    @property
+    def counts(self):
+        return self.physical.counts
+
+    @property
+    def history(self):
+        return self.physical.history
+
+    def read_rank(self, rank, logical_indices):
+        if type(rank) is not int or not 0 <= rank < len(self.counts):
+            raise IndexError("frontier rank out of range")
+        indices = np.asarray(logical_indices)
+        if (indices.ndim != 1 or (indices.size and (
+                not np.issubdtype(indices.dtype, np.integer) or np.any(indices < 0)
+                or np.any(indices >= self.counts[rank])))):
+            raise IndexError("frontier index outside the accepted rank count")
+        indices = indices.astype(np.int32)
+        if hasattr(self.physical, "read_rank"):
+            compact = self.physical.read_rank(rank, indices)
+        else:
+            source = self.physical.frontiers[rank]
+            if isinstance(source, jax.Array):
+                indices = jax.device_put(indices, source.sharding)
+            compact = source[indices]
+        # Transfer only the requested compact rows. The expansion tables
+        # and full-width output need no space on the accelerator.
+        compact = np.asarray(jax.device_get(compact))[:, :self.projection.goal.size]
+        return self.projection.decode(compact)
+
+
 def _stack_rank_local_arrays(values, mesh):
     """Assemble device-local rank records into one rank-sharded array."""
     from jax.sharding import NamedSharding, PartitionSpec as P

@@ -17,7 +17,7 @@ import numpy as np
 
 from .beam_adjacency import AdjacencyGraph
 from .beam_permutation_search import (
-    _validated_start, estimate_permutation_capacity, local_tpu_mesh, prepare_graph_search,
+    _byte_state, _validated_start, estimate_permutation_capacity, local_tpu_mesh, prepare_graph_search,
 )
 from .beam_depth_driver import _SAMPLE_READY
 from .beam_hamming import hamming_targets as _hamming_targets, hamming_q as _hamming_q
@@ -278,11 +278,11 @@ def _run(args, events):
             options = dict(interpret=cpu)
             result.update(scorer="vertex_priority", score_classes=moves.priority_limit + 1)
         else:
-            scorer, weights = _hamming_q, _hamming_targets(moves, goal)
-            options = dict(score_scale=1, score_max_q=len(goal), interpret=cpu)
-            work = weights.work(len(goal))
-            result.update(scorer="hamming_q", distinct_hamming_targets=work["targets"],
-                          scorer_work=work)
+            # Let the public planner derive the physical coordinates before
+            # building inverse targets, including when estimating capacity.
+            scorer = weights = None
+            options = dict(interpret=cpu)
+            result["scorer"] = "hamming_q"
         options["rings_per_consume"] = args.rings_per_consume
     program = installed_target(result["versions"], mesh, moves, goal, result["scorer"],
                                result.get("checkpoint"), timed=None, storage=None)
@@ -315,6 +315,10 @@ def _run(args, events):
     verification_events = Counter()
     result["delivery_selection"] = evidence.decision
     plan, structure = session.geometry, session.structure
+    projection = session.coordinate_projection
+    if session.hamming_work is not None:
+        result.update(distinct_hamming_targets=session.hamming_work["targets"],
+                      scorer_work=session.hamming_work)
     ring_capacity = plan.parents_per_slot * plan.rank_count
     full_rings = (plan.beam_width + ring_capacity - 1) // ring_capacity
     input_rings = plan.work.rings if args.max_steps else 0
@@ -329,7 +333,10 @@ def _run(args, events):
     if isinstance(moves, AdjacencyGraph):
         result["graph"] = asdict(structure)
     else:
-        result["graph"] = dict(orbit_sizes=list(map(len, structure.orbits)),
+        physical = len(goal) if projection is None else len(projection.goal)
+        decoded = 160 if plan.frontier_arena_count == 1 else (physical + 4 + 15) // 16 * 16
+        result["graph"] = dict(logical_width=len(goal), physical_coordinates=physical,
+                             projected=projection is not None, orbit_sizes=list(map(len, structure.orbits)),
                              support=list(structure.supports), actions=len(names),
                              distinct_action_bound=structure.action_images,
                              commuting_on_quotient=structure.commuting,
@@ -346,14 +353,11 @@ def _run(args, events):
                                        "action" if structure.reference_move is not None else "identity"),
                              s2_delta_positions=structure.delta_positions if session.sparse_s2 else None,
                              s2_position_work=structure.s2_positions(
-                                 160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
-                                 plan.parents_per_slot, plan.rings_per_consume),
+                                 decoded, plan.parents_per_slot, plan.rings_per_consume),
                              s2_full_input_positions_per_rank=structure.s2_positions(
-                                 160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
-                                 plan.parents_per_slot, plan.rings_per_consume, rings=full_rings),
+                                 decoded, plan.parents_per_slot, plan.rings_per_consume, rings=full_rings),
                              s2_input_bound_positions_per_rank=structure.s2_positions(
-                                 160 if plan.frontier_arena_count == 1 else (len(goal) + 4 + 15) // 16 * 16,
-                                 plan.parents_per_slot, plan.rings_per_consume, rings=input_rings),
+                                 decoded, plan.parents_per_slot, plan.rings_per_consume, rings=input_rings),
                              state_upper_bound=str(structure.state_upper_bound),
                              layer_upper_bound=str(structure.max_layer_states),
                              s2="delta" if session.sparse_s2 else "dense")
@@ -373,7 +377,10 @@ def _run(args, events):
             reader=None if estimate else session.frontier_reader)
         if not isinstance(moves, AdjacencyGraph):
             for _, start in tasks:
-                _validated_start(start, goal, structure)
+                if projection is not None:
+                    projection.encode(_byte_state(start, "start"))
+                else:
+                    _validated_start(start, goal, structure)
     if estimate:
         result.update(status="estimated", hardware_verified=False,
                       full_input_layers_upper_bound=session.full_input_layers_upper_bound,

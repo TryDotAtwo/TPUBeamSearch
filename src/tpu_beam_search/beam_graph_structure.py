@@ -13,9 +13,9 @@ def _position_classes(generators, goal):
     class to one class. Surjectivity on a finite set makes this induced
     map a permutation, so inverse words preserve the same equalities.
     """
-    if np.unique(goal).size == len(goal):
+    alphabet, classes = np.unique(goal, return_inverse=True)
+    if alphabet.size == len(goal):
         return ()
-    _, classes = np.unique(goal, return_inverse=True)
     classes = classes.reshape(-1)
     while True:
         signatures = np.column_stack((classes, classes[generators].T))
@@ -25,11 +25,17 @@ def _position_classes(generators, goal):
         if np.array_equal(classes, refined):
             break
         classes = refined
+    # Group once instead of rescanning a wide row for each distinct class.
+    sizes = np.bincount(classes)
+    repeated = np.flatnonzero(sizes > 1)
+    if not repeated.size:
+        return ()
+    order, stops = np.argsort(classes, kind="stable"), np.cumsum(sizes)
     groups = []
-    for group in range(int(classes.max()) + 1):
-        members = np.flatnonzero(classes == group)
+    for group in repeated:
+        members = order[stops[group] - sizes[group]:stops[group]]
         # An invariant class is already covered by the fixed orbit check.
-        if len(members) > 1 and np.any(classes[generators[:, members[0]]] != group):
+        if np.any(classes[generators[:, members[0]]] != group):
             groups.append(tuple(map(int, members)))
     return tuple(groups)
 
@@ -98,15 +104,16 @@ def move_groups(supports):
 
 def _orbits(rows):
     """Connected components of the finite permutation action."""
-    unvisited = set(range(rows.shape[1]))
-    while unvisited:
-        seed = min(unvisited)
-        unvisited.remove(seed)
+    seen = np.zeros(rows.shape[1], dtype=bool)
+    for seed in range(rows.shape[1]):
+        if seen[seed]:
+            continue
+        seen[seed] = True
         orbit = [seed]
         for position in orbit:
             for i in rows[:, position].tolist():
-                if i in unvisited:
-                    unvisited.remove(i)
+                if not seen[i]:
+                    seen[i] = True
                     orbit.append(i)
         yield tuple(sorted(orbit))
 
@@ -116,16 +123,15 @@ def _align_actions(left, right, source, target):
 
     These are transitive actions on the equal-position quotient. Once a
     single position's image is fixed, the images along a spanning tree
-    are forced. Propagate all possible root images together. Check every
-    edge, including non-tree edges, before identifying any states.
+    are forced. Check every edge, including non-tree edges, before
+    identifying any states.
     """
     size = len(source)
     ids = np.arange(size)
     roots = np.flatnonzero(np.all((left[:, :1] == 0) == (right == ids), axis=0))
     if not len(roots):
         return None
-    images = np.empty((size, len(roots)), np.int32)
-    images[0] = roots
+    tree = []
     seen = np.zeros(size, bool)
     seen[0] = True
     visit = [0]
@@ -136,19 +142,28 @@ def _align_actions(left, right, source, target):
             if not seen[dest]:
                 seen[dest] = True
                 visit.append(dest)
-                images[dest] = right[move, images[i]]
+                tree.append((i, move, dest))
     if len(visit) != size:
         raise ValueError("expected a transitive position action")
     _, first, inverse = np.unique(source, return_index=True, return_inverse=True)
-    for image in images.T:
-        if not np.array_equal(image[left], right[:, image]):
-            continue
-        # Surjectivity follows from transitivity. Label bijectivity is
-        # separate and matters whenever a goal label occurs more than once.
-        values = target[image]
-        codes = values[first]
-        if len(np.unique(codes)) == len(codes) and np.array_equal(codes[inverse], values):
-            return image
+    # Bound simultaneous root images by NumPy's element buffer or a
+    # single orbit, whichever is larger. Keep every possible root.
+    batch = max(1, np.getbufsize() // size)
+    for begin in range(0, roots.size, batch):
+        seeds = roots[begin:begin + batch]
+        images = np.empty((size, seeds.size), np.int32)
+        images[0] = seeds
+        for i, move, dest in tree:
+            images[dest] = right[move, images[i]]
+        for image in images.T:
+            if not np.array_equal(image[left], right[:, image]):
+                continue
+            # Surjectivity follows from transitivity. Label bijectivity is
+            # separate whenever a goal label occurs more than once.
+            values = target[image]
+            codes = values[first]
+            if len(np.unique(codes)) == len(codes) and np.array_equal(codes[inverse], values):
+                return image
     return None
 
 
@@ -421,50 +436,71 @@ class GraphStructure:
                 launches * padded * (state_width + self.delta_positions))
 
 
+@dataclass(frozen=True, eq=False)
+class _PositionQuotient:
+    orbits: tuple
+    fixed: tuple
+    equal: tuple
+    representatives: np.ndarray
+    aligned: tuple
+    # One entry per independent nonconstant factor: original positions,
+    # induced permutations in orbit-local coordinates, goal label counts.
+    factors: tuple
+
+
+def _position_quotient(generators, goal):
+    """Prove coordinate identities before computing S2 layouts or growth bounds."""
+    orbits, fixed = tuple(_orbits(generators)), []
+    equal = _position_classes(generators, goal)
+    reps = _representatives(len(goal), equal)
+    counted, primary, aligned, factors = set(), {}, [], []
+    for positions in orbits:
+        if len(positions) == 1:
+            continue  # Already fixed by every permutation.
+        # Each image is a whole orbit of the quotient action. Coincident
+        # image orbits contribute only once, even across disjoint copies.
+        projected = tuple(sorted(set(reps[list(positions)].tolist())))
+        if projected in counted:
+            continue
+        counted.add(projected)
+        columns = list(projected)
+        palette = goal[columns]
+        counts = Counter(palette.tolist())
+        if len(counts) == 1:
+            fixed.extend(positions)
+            continue
+        induced = np.searchsorted(projected, reps[generators[:, columns]]).astype(np.int32)
+        family = (tuple(sorted(counts.values())), tuple(
+            np.count_nonzero(induced == np.arange(len(projected)), axis=1)))
+        representatives = primary.setdefault(family, [])
+        for earlier, action, colours in representatives:
+            image = _align_actions(action, induced, colours, palette)
+            if image is not None:
+                aligned.append((earlier, tuple(projected[i] for i in image)))
+                break
+        else:
+            representatives.append((projected, induced, palette))
+            factors.append((projected, induced, counts))
+    return _PositionQuotient(orbits, tuple(fixed), equal, reps, tuple(aligned), tuple(factors))
+
+
 def analyse_permutations(generators, goal, *, state_width):
     """Accept validated logical permutations, before extending them with identity padding."""
     n = len(goal)
-    orbits, fixed = tuple(_orbits(generators)), []
+    quotient = _position_quotient(generators, goal)
+    orbits, fixed = quotient.orbits, quotient.fixed
+    equal, aligned = quotient.equal, quotient.aligned
     upper = layer = 1
     commuting, factors = True, []
-    equal = _position_classes(generators, goal)
-    reps = _representatives(n, equal)
-    counted, primary, aligned = set(), {}, []
-    for positions in orbits:
-        orbit = list(positions)
-        # Each image is a whole orbit of the quotient action. Coincident
-        # image orbits contribute only once, even across disjoint copies.
-        projected = tuple(sorted(set(reps[orbit].tolist())))
-        counts = Counter(goal[list(projected)].tolist())
-        if projected not in counted:
-            counted.add(projected)
-            ways = factorial(len(projected))
-            for count in counts.values():
-                ways //= factorial(count)
-            if ways > 1:
-                # One word acts on all orbits. A conjugacy preserving
-                # every move and a fixed relabelling make a second copy
-                # a function of the first, also for inverse words.
-                induced = np.searchsorted(projected, reps[generators[:, list(projected)]])
-                palette = goal[list(projected)]
-                family = (tuple(sorted(counts.values())), tuple(
-                    np.count_nonzero(induced == np.arange(len(projected)), axis=1)))
-                representatives = primary.setdefault(family, [])
-                for earlier, action, colours in representatives:
-                    image = _align_actions(action, induced, colours, palette)
-                    if image is not None:
-                        aligned.append((earlier, tuple(projected[i] for i in image)))
-                        break
-                else:
-                    representatives.append((projected, induced, palette))
-                    upper *= ways
-                    common, abelian = _layer_images(induced, ways)
-                    layer *= common
-                    commuting &= abelian
-                    factors.append(induced)
-        if len(counts) == 1 and len(orbit) > 1:
-            # A singleton already maps to itself in all permutations.
-            fixed.extend(orbit)
+    for projected, induced, counts in quotient.factors:
+        ways = factorial(len(projected))
+        for count in counts.values():
+            ways //= factorial(count)
+        upper *= ways
+        common, abelian = _layer_images(induced, ways)
+        layer *= common
+        commuting &= abelian
+        factors.append(induced)
     # Products of orbit multinomials are upper bounds. A generator may
     # couple different orbits, so this does not decide reachability.
     # Count distinct induced maps independently of the S2 layout. Its

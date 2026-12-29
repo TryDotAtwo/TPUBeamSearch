@@ -214,6 +214,8 @@ class PermutationSearchSession:
     sparse_s2: bool = False
     frontier_reader: str | None = None
     reader_intermediate_bytes_per_rank: int = 0
+    coordinate_projection: object = None
+    hamming_work: dict | None = None
 
     def tune_paged_gather(self, published):
         """Choose a reader for subsequent windows of this prepared session.
@@ -304,6 +306,10 @@ class PermutationSearchSession:
                 seen = np.zeros(bitmap_bytes, np.uint8)
             smallest, greatest = vertices, -1
         width = self.geometry.final_chunk_width
+        if self.coordinate_projection is not None:
+            # Limit logical replay scratch to the bytes in one physical
+            # chunk, or one row when even that is larger.
+            width = max(1, width * self.geometry.frontier_storage_bytes_per_row // root.size)
         for rank, count in enumerate(published.counts):
             for first in range(0, count, width):
                 stop = min(count, first + width)
@@ -364,8 +370,15 @@ class PermutationSearchSession:
         """
         if on_depth is not None and not callable(on_depth):
             raise TypeError("on_depth must be callable")
-        start = (self._generators.encode(start) if isinstance(self._generators, AdjacencyGraph)
-                 else _validated_start(start, self._goal, self.structure, self._session.frontier_codec))
+        if self.coordinate_projection is not None:
+            start = _byte_state(start, 'start')
+            compact = self.coordinate_projection.encode(start)
+            device_start = _validated_start(compact, self.coordinate_projection.goal, self.structure,
+                                            self._session.frontier_codec)
+        else:
+            start = (self._generators.encode(start) if isinstance(self._generators, AdjacencyGraph)
+                     else _validated_start(start, self._goal, self.structure, self._session.frontier_codec))
+            device_start = start
 
         def replay(result):
             solutions = replay_sharded_search_result(
@@ -418,7 +431,7 @@ class PermutationSearchSession:
             extra['before_depth'] = before_depth
         try:
             result = self._session._search_from_root(
-                start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
+                device_start, at_goal=np.array_equal(start, self._goal), history_directory=history_directory,
                 solution_collection=collection, stop_on_depth_hit=self._first and self.geometry.rank_count > 1,
                 **extra)
         finally:
@@ -430,6 +443,12 @@ class PermutationSearchSession:
             result = _select_first_hit(result, self._session.k1_neighborhood)
         solutions = (replay(result) if collection is None or result.status == 'already_at_goal'
                      else collection.solutions)
+        if self.coordinate_projection is not None:
+            from .beam_final_publication import ProjectedBeamDepth
+            root = start.copy()
+            root.flags.writeable = False
+            result = result._replace(published=ProjectedBeamDepth(
+                result.published, self.coordinate_projection, root, getattr(result.published, "root_rank", 0)))
         _observations.remember(self, clock, start, result, solutions)
         return result, solutions
 
@@ -451,6 +470,8 @@ class PermutationCapacityEstimate:
     structure: GraphStructure | AdjacencyStructure
     sparse_s2: bool
     full_input_layers_upper_bound: int
+    coordinate_projection: object = None
+    hamming_work: dict | None = None
 
 
 def prepare_graph_search(graph, goal, *args, **options):
@@ -497,6 +518,9 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     Row ``m`` of ``generators`` applies move ``m`` as ``state[generators[m]]``.
     Omit both scorer and weights for exact Hamming keys on the logical
     children. This default uses scale one and one bin per possible distance.
+    When the logical row exceeds the requested physical representation,
+    automatic Hamming may execute on a lossless coordinate quotient. Solutions
+    use the original moves. Read original rows with result.published.read_rank.
     A supplied model retains scale 1024 and maximum Q 300 unless overridden.
     In ``score_mode='parent_q'``, ``score_ring(parents, weights)`` receives
     logical parent rows and returns ``[padded_parents, move_count]`` scores.
@@ -550,6 +574,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             'inspect plan_permutation_search_geometry for the named-array limit '
             'and prepare a numeric beam_width')
     explicit = isinstance(generators, AdjacencyGraph)
+    projection = None
     if explicit:
         if (score_ring is not None or weights is not None or score_mode != 'parent_q'
                 or score_scale is not None or score_max_q is not None):
@@ -566,8 +591,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         state_len = goal.size
         # Four bytes of a response row carry the destination index.
         logical_limit = PARENT_TILE_BYTES - np.dtype(np.uint32).itemsize
-        if not 1 <= state_len <= logical_limit:
-            raise ValueError(f'goal must have a logical width in [1, {logical_limit}] for tiled delivery')
+        if not 1 <= state_len <= np.iinfo(np.int32).max:
+            raise ValueError('goal must have a positive logical width addressable by int32 moves')
         generators = np.asarray(generators)
         if (generators.ndim != 2 or generators.shape[1] != state_len
                 or not 1 <= generators.shape[0] <= 256
@@ -575,6 +600,25 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                 or not np.all(np.sort(generators, axis=1) == np.arange(state_len))):
             raise ValueError('generators must be nonempty integer permutations of the logical positions')
         generators = generators.astype(np.int32)
+        if reuse_frontier is True or packed_frontier_moves is True:
+            from .beam_cube555_frontier_codec import CUBE555_LOGICAL_BYTES
+            logical_limit = min(logical_limit, CUBE555_LOGICAL_BYTES)
+        if state_len > logical_limit:
+            # Preserve existing physical outputs on already representable
+            # inputs. Never change the input shape of an opaque scorer.
+            if score_ring is not None or weights is not None or score_mode != "parent_q":
+                raise ValueError(f'custom scoring requires the full logical width within {logical_limit} bytes')
+            from .beam_coordinate_projection import build_projection
+            projection = build_projection(generators, goal)
+            reduced = state_len if projection is None else projection.goal.size
+            if reduced > logical_limit:
+                raise ValueError(f'logical width {state_len} requires {reduced} coordinates '
+                                 f'after exact projection, physical limit {logical_limit}')
+            original_moves, original_goal = generators, goal
+            generators, goal = projection.generators, projection.goal
+            state_len = goal.size
+    public_moves, public_goal = ((generators, goal) if projection is None else
+                                 (original_moves, original_goal))
     # A high-degree row spans consecutive 256-wide groups. The table
     # retains its original degree for validation and path reconstruction.
     move_count = weights.move_count if explicit else generators.shape[0]
@@ -588,17 +632,21 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         reuse_frontier = True
     from .beam_hamming import HammingTargets, hamming_q, hamming_targets
     automatic_hamming = score_ring is None
+    hamming_work = None
     if automatic_hamming:
         if weights is not None or score_mode != 'parent_q':
             raise ValueError('specify a scorer for custom weights or scalar children')
         score_ring = hamming_q
-        weights = hamming_targets(generators, goal)
+        multiplicities = None if projection is None else projection.multiplicities
+        weights = hamming_targets(generators, goal, multiplicities=multiplicities)
+        hamming_limit = state_len if multiplicities is None else int(np.sum(multiplicities, dtype=np.uint64))
+        hamming_work = weights.work(state_len)
     if not callable(score_ring):
         raise TypeError('score_ring must be callable')
     if score_scale is None:
         score_scale = 1 if automatic_hamming else 1024
     if score_max_q is None:
-        score_max_q = state_len if automatic_hamming else 300.0
+        score_max_q = hamming_limit if automatic_hamming else 300.0
     if not isinstance(score_mode, str) or score_mode not in ('parent_q', 'scalar_children'):
         raise ValueError("score_mode must be 'parent_q' or 'scalar_children'")
     if mesh is None:
@@ -637,7 +685,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
                   int(np.rint(np.float32(score_scale) * np.float32(score_max_q))))
     if max_key >= (1 << 31) - 128:
         raise ValueError('the rounded score range exceeds the signed32 histogram size')
-    if automatic_hamming and max_key < state_len:
+    if automatic_hamming and max_key < hamming_limit:
         raise ValueError('Hamming keys must include the maximum logical distance')
     bins = max_key + 1
 
@@ -675,9 +723,12 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     # The RNG stride belongs to the hash ABI. Changing the physical row
     # width must not change any of the four keys for a logical position.
     class_count = 256 if explicit else int(goal.max()) + 1
-    hash_rows = np.random.default_rng(zobrist_seed).integers(
-        0, 1 << 32, size=(4, base_width, class_count), dtype=np.uint32)
-    hash_rows[:, state_len:] = 0
+    if projection is None:
+        hash_rows = np.random.default_rng(zobrist_seed).integers(
+            0, 1 << 32, size=(4, base_width, class_count), dtype=np.uint32)
+        hash_rows[:, state_len:] = 0
+    else:
+        hash_rows = projection.hash_rows(zobrist_seed, base_width)
     if explicit:
         # Keep every vertex distinct even if the remaining Zobrist words
         # collide. Ordinary permutation tables are completely unchanged.
@@ -855,7 +906,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
         # Built-in tables are a pure function of the already bound graph.
         # Never identify a user-supplied model by its shape.
         timing_target = _geometry_target(
-            mesh, generators, goal, score_ring, () if automatic_hamming or explicit else weights,
+            mesh, public_moves, public_goal, score_ring, () if automatic_hamming or explicit else weights,
             (score_mode, score_scale, score_max_q, zobrist_seed, radius, sparse_s2,
              stop_on_found, solution_mode, solved_capacity, reduce_first, reuse_frontier,
              move_plan is not None, interpret))
@@ -900,7 +951,7 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     if _capacity_only:
         return PermutationCapacityEstimate(
             plan, structure, sparse_s2,
-            _full_layer_limit(plan.beam_width, move_count, forward_depth, structure))
+            _full_layer_limit(plan.beam_width, move_count, forward_depth, structure), projection, hamming_work)
     state_width = options['state_width']
     timing_target = options['timing_target']
     reuse_frontier = options['reuse_frontier']
@@ -1117,6 +1168,10 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     goal.flags.writeable = False
     first_request = (_observations.FirstRequest(prepare_started) if timing_target is not None
                      and max_steps else None)
-    return PermutationSearchSession(session, generators, goal, max_steps, plan, collect_limits, first,
+    if projection is not None:
+        public_moves.flags.writeable = False
+        public_goal.flags.writeable = False
+    return PermutationSearchSession(session, public_moves, public_goal, max_steps, plan, collect_limits, first,
                                     timing_target, first_request, structure, sparse_s2, reader,
-                                    (reader_bytes or 0) if reader == 'aligned' else 0)
+                                    (reader_bytes or 0) if reader == 'aligned' else 0,
+                                    projection, hamming_work)
