@@ -61,6 +61,9 @@ class RecoveryTest(unittest.TestCase):
             (origin / "ops/tpu").mkdir(parents=True)
             (origin / "ops/tpu/request.json").write_text(json.dumps(request))
             (origin / "src").mkdir()
+            for rel in ("notebooks/cube555_portable.ipynb", "benchmarks/beam_candidate_xplane_summary.py"):
+                (origin / rel).parent.mkdir()
+                (origin / rel).touch()
             refs = {}
             for pin in (controller.SHA, new):
                 (origin / "src/code.py").write_text(f'REVISION = "{pin}"')
@@ -83,6 +86,8 @@ class RecoveryTest(unittest.TestCase):
                 if cmd[1:3] == ["pip", "install"]:
                     pin = new if "--reinstall" in cmd else controller.SHA
                     self.assertEqual((options["cwd"] / "src/code.py").read_text(), f'REVISION = "{pin}"')
+                    self.assertTrue((options["cwd"] / "notebooks/cube555_portable.ipynb").is_file())
+                    self.assertTrue((options["cwd"] / "benchmarks/beam_candidate_xplane_summary.py").is_file())
                 if "--output" not in cmd:
                     return
                 if "cube555" in cmd:
@@ -164,6 +169,22 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual(lease.decide(rows, spent=0, **(limits | changes))["action"], "release")
         self.assertEqual(lease.decide(rows, spent=5, **limits)["action"], "release")
         self.assertEqual(lease.decide([], spent=0, **limits)["action"], "release")
+        # Feed controller history through the same private listing used at
+        # launch. A different environment must not create another return.
+        items = {}
+        scope = ["zone", "type", "runtime", "flex-start", "env", "package"]
+        for i, record in enumerate(records, start=1):
+            name = f"tpubs-gh-{i}-1" + controller.SUFFIX
+            items[name] = dict(sha=controller.SHA, launch=name, ok=True,
+                               lease=dict(record, scope=scope))
+        def remote(url, **kw):
+            if "?prefix=" in url:
+                return dict(items=[dict(name=f"actions/{n}/started.json") for n in (*items, "tpubs-gh-9-1")])
+            if "started.json" in url:
+                return dict(sha=controller.SHA, lease_scope=[] if "-9-1" in url else scope)
+            return next(doc for k, doc in items.items() if k in url)
+        with patch.object(controller, "get", side_effect=remote):
+            self.assertEqual(lease.return_samples(controller.lease_history(scope), 600, 20), rows)
 
         session = lease.Session(dict(idle=6, samples=rows), born=0, setup=30)
         clock = [0.]
@@ -178,7 +199,12 @@ class RecoveryTest(unittest.TestCase):
 
         with (patch.object(lease.time, "monotonic", side_effect=lambda: clock[0]),
               patch.object(lease.time, "sleep", side_effect=advance)):
-            self.assertEqual(session.following(read, 100, 1), ("ready", "queued"))
+            saved = []
+            def before_wait():
+                saved.append(clock[0])
+                advance(2.)
+            self.assertEqual(session.following(read, 100, 1, before_wait=before_wait), ("ready", "queued"))
+            self.assertEqual(saved, [0.])
             self.assertEqual(session.left, 0)
             session.completed(40)
             self.assertEqual(session.following(lambda _: (None, "empty"), 100, 1), (None, "empty"))

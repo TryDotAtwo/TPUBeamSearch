@@ -1,13 +1,7 @@
 {
   "mode": "prepare",
+  "scope": "controller",
   "project_number": "",
   "workload": "portable",
-  "max_idle_seconds": 0,
-  "case": {
-    "star_positions": 256,
-    "star_copies": 2,
-    "beam": 64771,
-    "depth": 3,
-    "verify_frontier": true
-  }
+  "case": {}
 }

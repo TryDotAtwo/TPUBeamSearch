@@ -370,7 +370,8 @@ def run(sha, bucket, launch, *, policy=None):
                                  "https://github.com/TryDotAtwo/TPUBeamSearch.git"])
                 step("filter", [git, "config", "remote.origin.promisor", "true"])
                 step("sparse_init", [git, "sparse-checkout", "init", "--cone"])
-                step("sparse", [git, "sparse-checkout", "set", "src", "ops/tpu", "examples"])
+                step("sparse", [git, "sparse-checkout", "set", "src", "ops/tpu", "examples",
+                                "notebooks", "benchmarks"])
             step("fetch", [git, "fetch", "--no-tags", "--filter=blob:none",
                            "--depth=1", "origin", revision], 240)
             step("checkout", [git, "checkout", "--detach", "--force", revision], 240)
@@ -394,7 +395,7 @@ def run(sha, bucket, launch, *, policy=None):
         original = contract()
         request = json.loads((repo / "ops/tpu/request.json").read_text())
         cases = planned_cases(request) if request.get("workload") == "portable" else []
-        have_torch = not cases or not graph_case(cases[0])
+        have_torch = not cases
         environment = ["bash", "ops/tpu/runtime.sh", str(root)]
         before_environment = time.monotonic()
         step("environment", environment if have_torch else environment + ["--without-torch"], 420)
@@ -432,10 +433,12 @@ def run(sha, bucket, launch, *, policy=None):
                     if spec.get("profile"):
                         for directory in ("tools", "uv-cache"):
                             (root / directory).symlink_to(runtime / directory, target_is_directory=True)
-                    if not have_torch and not graph_case(spec):
-                        step("model_environment", ["bash", "ops/tpu/runtime.sh", str(runtime),
-                                                   "--torch-only"], 420)
-                        have_torch = True
+                if not have_torch and not graph_case(spec):
+                    # Charge only common dependencies to a future unknown
+                    # workload. Torch time belongs to the first model case.
+                    step("model_environment", ["bash", "ops/tpu/runtime.sh", str(runtime),
+                                               "--torch-only"], 420)
+                    have_torch = True
                 receipt["case_source"] = installed
                 portable_case(spec, root=root, runtime=runtime, repo=repo, work=work, python=python,
                               sha=sha, bucket=bucket, launch=launch, started=started,
@@ -447,19 +450,25 @@ def run(sha, bucket, launch, *, policy=None):
                 if remaining <= 0:
                     receipt["queue_end"] = "deadline"
                     return
+
+                def checkpoint():
+                    if "elapsed_seconds" not in receipt:
+                        receipt["elapsed_seconds"] = time.monotonic() - started
+                        send(bucket, launch, f"case-{index}", receipt)
+
                 if index + 1 < len(cases):
                     following, revision = cases[index + 1], None
                 else:
                     queued, reason = session.following(
-                        lambda left: next_case(launch, sha, index + 1, left), deadline, _LOOKUP)
+                        lambda left: next_case(launch, sha, index + 1, left), deadline, _LOOKUP,
+                        before_wait=checkpoint)
                     if queued is None:
                         receipt["queue_end"] = reason
                         return
                     following, revision = queued
                 # A durable prefix survives a later failure or preemption.
                 # Only the terminal object releases the controller.
-                receipt["elapsed_seconds"] = time.monotonic() - started
-                send(bucket, launch, f"case-{index}", receipt)
+                checkpoint()
                 index += 1
                 started = time.monotonic()
                 spec = following

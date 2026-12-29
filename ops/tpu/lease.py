@@ -116,7 +116,7 @@ class Session:
             self.active_gap.update(work=duration, setup=self.setup, queue=0.)
             self.active_gap = None
 
-    def following(self, read, deadline, lookup):
+    def following(self, read, deadline, lookup, *, before_wait=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, "deadline"
@@ -135,7 +135,13 @@ class Session:
             if action["action"] != "keep":
                 return None, "empty"
             end = min(deadline, now + self.left)
-            time.sleep(action["idle_seconds"])
+            if before_wait is not None:
+                # Save the completed result before the first paid wait.
+                # Outbox latency consumes this interval too.
+                before_wait()
+                before_wait = None
+            wake = min(end, now + action["idle_seconds"])
+            time.sleep(max(0., wake - time.monotonic()))
             remaining = end - time.monotonic()
             if remaining <= 0:
                 job, reason = None, "deadline"
