@@ -573,6 +573,9 @@ class DeliveryEvidence:
         self.scope = None
         self.implementation = None
         self.decision = dict(method="structural")
+        self._schedule_costs = ()
+        self._schedule_failed = False
+        self._coordinate_comparison = None
 
     @staticmethod
     def _problem(tasks):
@@ -583,10 +586,11 @@ class DeliveryEvidence:
         return _key(["verify_frontier", scope])
 
     def select(self, plan, max_steps, *, pinned, structure=None, scoring=None,
-               implementation=None, alternatives=(), admit=None, windows=()):
+               implementation=None, alternatives=(), admit=None, windows=(), coordinate_reference=None):
         baseline = plan.final_chunk_width
         self._schedule_costs = ()
         self._schedule_failed = False
+        self._coordinate_comparison = None
         self.scope = None
         # Direct callers without table identities stay in a separate scope.
         self.implementation = implementation or (
@@ -648,6 +652,23 @@ class DeliveryEvidence:
             # representation free. Read prices only for that pinned schedule.
             if pinned:
                 self.decision["s3_peer_batch_size"] = plan.s3_peer_batch_size
+            elif (coordinate_reference is not None and coordinate_reference[1] is not None
+                  and coordinate_reference[1]._schedule_costs):
+                # Compare every admissible projected schedule directly to
+                # the chosen full schedule. Requiring observations of an
+                # intermediate "projected + default window" would discard
+                # valid paired evidence. The two-column control has no
+                # variant suffix. All projected variants have a suffix.
+                wide, reference = coordinate_reference
+                base = wide.final_chunk_width
+                control = [(base, 0, *row) for row in reference._schedule_costs]
+                veto = failed | ({(base, 0)} if reference._schedule_failed else set())
+                paired = _choose(control + rows, base, plan.device_memory_budget_bytes,
+                                 MAX_VARIABLE_CHUNK, plan.rank_count, failed=veto,
+                                 admit=admit, problem=self.problem)
+                self._coordinate_comparison = paired
+                if "implementation" in paired:
+                    self.decision = dict(paired, matched_full_layout=True)
             else:
                 self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
                                         MAX_VARIABLE_CHUNK, plan.rank_count, failed=failed,
@@ -677,6 +698,18 @@ class DeliveryEvidence:
         if projected._schedule_failed:
             prefer = False
             evidence["method"] = "projected_hbm_failure"
+        elif projected._coordinate_comparison is not None:
+            paired = projected._coordinate_comparison
+            prefer = "implementation" in paired
+            evidence.update(method=(paired["method"] if prefer else "retain_full"),
+                            comparable=paired["comparable_alternatives"],
+                            estimates=paired.get("estimates"))
+            if (not prefer and self._schedule_failed and not projected._schedule_costs
+                    and not paired["comparable_alternatives"]):
+                # A prior OOM does not require a paid timing of a legal
+                # unobserved projection before it can serve as fallback.
+                prefer = True
+                evidence["method"] = "full_hbm_failure"
         elif self._schedule_failed and not projected._schedule_costs:
             # Both alternatives have passed the same logical geometry
             # and exact reconstruction checks. The full layout actually

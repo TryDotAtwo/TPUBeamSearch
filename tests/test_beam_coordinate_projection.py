@@ -121,14 +121,14 @@ def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not(tmp_path, m
     monkeypatch.setattr(api, "prepare_sharded_search_session", lambda calls, **kw: calls)
     roomy = dict(options, hbm_budget_bytes=None, final_chunk_width=None)
     tasks = [("root", root)]
-    def prepare(mode="auto", seconds=None, *, directory=tmp_path, **pins):
+    def prepare(mode="auto", seconds=None, *, directory=tmp_path, links="ordered", **pins):
         cache = DeliveryEvidence(directory, "same-permutations", tasks=tasks)
         result = prepare_graph_search(moves, goal, beam_width=beam, coordinate_layout=mode,
                                       _delivery_evidence=cache, **(roomy | pins))
         plan = result.geometry
         if seconds is not None:
             s = dict(history_mode="ram", status="depth_limit", counts=[beam], paths=[],
-                     verification=dict(layers=["ordered"]))
+                     verification=dict(layers=[links]))
             d = [dict(allocator=dict(peak_bytes_in_use=plan.estimated_device_peak_bytes_per_rank))]
             assert cache.observe(plan, tasks, [s], seconds, d, {})
         return plan, cache
@@ -147,6 +147,21 @@ def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not(tmp_path, m
     chosen, cache = prepare()
     assert chosen.projected_coordinates == width and bound[-1] == width
     assert cache.decision["coordinates"]["method"] == "paired_ready_requests"
+
+    # The candidate was only observed as a complete schedule. No
+    # measurement exists for the projected row at the full row's window.
+    # A faster observation with a different ordered link cannot win.
+    pair = dict(directory=tmp_path / "joint", solution_mode="first")
+    base, _ = prepare("full", 10., **pair, rings_per_consume=None)
+    assert base.rings_per_consume > 3
+    prepare("projected", 1., **pair, rings_per_consume=3, links="changed")
+    prepare("projected", 4., **pair, rings_per_consume=2)
+    selected, history = prepare(**pair, rings_per_consume=None)
+    assert (selected.projected_coordinates, selected.rings_per_consume) == (width, 2)
+    assert history.decision["coordinates"]["estimates"]["no_hits"]["expected_gain_seconds"] == 6.
+    assert selected.parents_per_slot == base.parents_per_slot
+    assert selected.shard_count == base.shard_count
+    assert prepare(**pair, rings_per_consume=base.rings_per_consume)[0].projected_coordinates is None
 
     # A fresh install can fail before it has a single timing. A transport
     # pin does not pin coordinates. The failure is scoped to the earlier

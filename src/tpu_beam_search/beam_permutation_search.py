@@ -654,7 +654,8 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
             collect_extra_depths=collect_extra_depths, max_collected_solutions=max_collected_solutions,
             solved_capacity=solved_capacity, score_mode=score_mode, geometry_timings=geometry_timings,
             expected_full_layers=expected_full_layers, _delivery_evidence=evidence,
-            _capacity_only=_capacity_only)
+            coordinate_reference=(same, _delivery_evidence) if same is not None else None,
+            window_pinned=rings_per_consume is not None, _capacity_only=_capacity_only)
 
     def activate(option):
         return option if _capacity_only else option.launch()
@@ -712,9 +713,14 @@ def prepare_permutation_search(generators, goal, score_ring=None, weights=None, 
     wide, small = full.geometry, compact.geometry
     if _capacity_only:
         return compact if small.beam_width > wide.beam_width else full
+    # A different physical window requires a matched comparison against
+    # the admitted full layout. Its logical ring boundaries stay fixed.
+    if (wide.rings_per_consume != small.rings_per_consume and
+            not (alternative is not None and alternative.decision.get("matched_full_layout"))):
+        return activate(full)
     if (any(getattr(wide, field) != getattr(small, field) for field in (
-            'rank_count', 'beam_width', 'shard_count', 'parents_per_slot',
-            'rings_per_consume', 'bank_capacity', 'frontier_capacity',
+            'rank_count', 'beam_width', 'shard_count', 'parents_per_slot', 'logical_parents_per_slot',
+            'bank_capacity', 'frontier_capacity',
             'candidate_capacity', 'receive_capacity'))
             or (wide.reserve_certified and not small.reserve_certified)):
         return activate(full)
@@ -731,7 +737,7 @@ def _prepare_representation(
         hbm_budget_bytes, stop_on_found, sparse_s2, interpret, reuse_frontier, s3_peer_batch_size,
         packed_frontier_moves, solution_mode, collect_extra_depths, max_collected_solutions,
         solved_capacity, score_mode, geometry_timings, expected_full_layers, _delivery_evidence,
-        _capacity_only):
+        coordinate_reference, window_pinned, _capacity_only):
     explicit = isinstance(public_moves, AdjacencyGraph)
     generators, goal = ((public_moves, public_goal) if projection is None else
                         (projection.generators, projection.goal))
@@ -1086,7 +1092,7 @@ def _prepare_representation(
                    and isinstance(weights, HammingTargets)))
     windows = (range(2, MAX_RINGS_PER_CONSUME + 1)
                if first and exact_rows and plan.rings_per_consume > 1
-               and rings_per_consume is None else ())
+               and not window_pinned else ())
     # Price only matched shapes for the actual scorer, S2 mode and codec.
     # An unrelated or over-budget observation must not turn off passive
     # learning for this session. Recheck all actual memory and ABI limits.
@@ -1165,7 +1171,7 @@ def _prepare_representation(
         _delivery_evidence.select(
             plan, max_steps, pinned=final_chunk_width is not None or peer_pinned, structure=structure,
             scoring=scoring, implementation=implementation, alternatives=variants(),
-            admit=admit, windows=windows)
+            admit=admit, windows=windows, coordinate_reference=coordinate_reference)
         if preferred is not None:
             (plan, options, fixed, codec, host_move_plan, device_generators, device_goal,
              zobrist, sparse_s2) = preferred
