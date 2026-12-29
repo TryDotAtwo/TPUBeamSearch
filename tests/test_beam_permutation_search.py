@@ -671,6 +671,22 @@ def test_live_capacity_evidence_distinguishes_fill_replay_and_machine(tmp_path):
     other = FullInputEvidence(tmp_path / "priced", "program",
                               forecast_request=dict(key, starts="another root"))
     assert quote(114., other)["status"] == "no_matching_sample"
+
+    # A successful short sample does not establish that a later allocation
+    # fits. A different root and a second short prefix cannot clear the OOM.
+    from jax.errors import JaxRuntimeError
+    with pytest.raises(JaxRuntimeError):
+        with priced.track(ceiling, history_mode="ram", reader="words") as attempt:
+            attempt.update(stage="search", depth=6)
+            raise JaxRuntimeError("RESOURCE_EXHAUSTED: out of memory allocating HBM")
+    assert quote(114.)["largest_projected"]["beam"] == 512
+    for probe, index, status, expected in (
+            (other, 0, "depth_limit", 512), (priced, 1, "depth_limit", 512),
+            (priced, 0, "sample_limit", 512), (priced, 0, "depth_limit", 1024)):
+        with probe.track(ceiling, history_mode="ram", reader="words") as attempt:
+            attempt.update(stage="terminal", task_index=index, status=status,
+                           verified=True, full_transition=True)
+        assert quote(114.)["largest_projected"]["beam"] == expected
     assert evidence.observe(larger, [dict(row, verification={}, layers=[])], devices)
     report = FullInputEvidence(tmp_path, 'program').report(
         replace(plan, device_memory_budget_bytes=122))

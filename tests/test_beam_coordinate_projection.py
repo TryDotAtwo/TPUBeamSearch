@@ -121,10 +121,10 @@ def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not(tmp_path, m
     monkeypatch.setattr(api, "prepare_sharded_search_session", lambda calls, **kw: calls)
     roomy = dict(options, hbm_budget_bytes=None, final_chunk_width=None)
     tasks = [("root", root)]
-    def prepare(mode="auto", seconds=None):
-        cache = DeliveryEvidence(tmp_path, "same-permutations", tasks=tasks)
+    def prepare(mode="auto", seconds=None, *, directory=tmp_path, **pins):
+        cache = DeliveryEvidence(directory, "same-permutations", tasks=tasks)
         result = prepare_graph_search(moves, goal, beam_width=beam, coordinate_layout=mode,
-                                      _delivery_evidence=cache, **roomy)
+                                      _delivery_evidence=cache, **(roomy | pins))
         plan = result.geometry
         if seconds is not None:
             s = dict(history_mode="ram", status="depth_limit", counts=[beam], paths=[],
@@ -147,6 +147,20 @@ def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not(tmp_path, m
     chosen, cache = prepare()
     assert chosen.projected_coordinates == width and bound[-1] == width
     assert cache.decision["coordinates"]["method"] == "paired_ready_requests"
+
+    # A fresh install can fail before it has a single timing. A transport
+    # pin does not pin coordinates. The failure is scoped to the earlier
+    # allowance and cannot be used as a speed estimate.
+    limit = max(p.estimated_device_peak_bytes_per_rank for p in (reference, candidate))
+    fresh = dict(directory=tmp_path / "first-allocation", hbm_budget_bytes=limit,
+                 final_chunk_width=reference.final_chunk_width)
+    initial, empty = prepare(**fresh)
+    assert initial.projected_coordinates == width
+    empty.device_oom(initial, tasks)
+    retry, cache = prepare(**fresh)
+    assert retry.projected_coordinates is None and retry.final_chunk_width == reference.final_chunk_width
+    assert cache.decision["coordinates"]["method"] == "projected_hbm_failure"
+    assert prepare(**(fresh | dict(hbm_budget_bytes=limit + 1)))[0].projected_coordinates == width
 
 
 def test_public_search_uses_original_distance_and_replays_across_the_row_limit():

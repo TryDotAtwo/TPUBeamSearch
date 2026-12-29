@@ -373,9 +373,12 @@ def _run(args, events):
     # An estimate has no prepared executable. Show historical widths,
     # without borrowing an attempt from a particular reader or mover.
     request = None
-    if args.measure_full_layer or (args.plan and args.forecast_budget_seconds is not None):
+    # A full search may reach a device allocation that a prefix did
+    # not. Associate either outcome with the same ordered request.
+    if (program and not args.trace_dir and not args.tune_paged_gather
+            and (not args.plan or args.forecast_budget_seconds is not None)):
         seed = getattr(args, "cache_seed", None)
-        request = dict(horizon=args.max_steps, starts=DeliveryEvidence._problem(tasks),
+        request = dict(horizon=args.max_steps, starts=evidence.problem or DeliveryEvidence._problem(tasks),
                        seed=seed[1] if seed else None,
                        coordinates=getattr(args, "coordinates", None),
                        rings=getattr(args, "rings_per_consume", None),
@@ -513,7 +516,7 @@ def _run(args, events):
         with capacity.track(plan, history_mode=budget.mode, reader=baseline,
                             timed=args.timings, trace=target is not None,
                             on_device_oom=record_delivery_oom) as attempt, directory as storage:
-            attempt["stage"] = "search"
+            attempt.update(stage="search", task_index=index)
             if target == 1 and not (args.tune_paged_gather and "gather_choice" not in result
                                     and args.beam == 1):
                 start_trace()

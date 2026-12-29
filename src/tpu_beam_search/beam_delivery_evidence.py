@@ -230,11 +230,34 @@ class FullInputEvidence:
                         db.execute("""CREATE TABLE IF NOT EXISTS last_attempt (
                             program TEXT, layout TEXT, outcome TEXT,
                             PRIMARY KEY (program, layout))""")
+                        layout = self._layout(plan, history_mode, state["reader"])
                         db.execute("INSERT OR REPLACE INTO last_attempt VALUES (?,?,?)",
-                                   (self.program, self._layout(plan, history_mode, state["reader"]),
-                                    json.dumps(state)))
+                                   (self.program, layout, json.dumps(state)))
+                        if self.pricing and not trace and plan.device_memory_budget_bytes is not None:
+                            self._update_capacity(db, layout, state, plan.device_memory_budget_bytes)
                 except (OSError, sqlite3.Error, TypeError, ValueError):
                     pass  # Evidence cannot mask the search result.
+
+    def _update_capacity(self, db, layout, state, allowance):
+        """An observed later OOM censors a prefix at that allowance or below.
+
+        Another start or a repeat stopping at the first K -> K cannot
+        demonstrate that the failed request now completes. Preserve the
+        original timing observations separately from this constraint.
+        """
+        if (state.get("failure") == "device_hbm_oom"
+                and state["stage"] in ("search", "sync_history")):
+            db.execute("""CREATE TABLE IF NOT EXISTS capacity_oom (
+                scope TEXT, layout TEXT, task INTEGER, budget INTEGER,
+                PRIMARY KEY (scope, layout, task))""")
+            db.execute("""INSERT INTO capacity_oom VALUES (?,?,?,?)
+                ON CONFLICT DO UPDATE SET budget=MAX(budget,excluded.budget)""",
+                       (self.pricing, layout, state.get("task_index", 0), allowance))
+        elif (state["status"] in ("stop", "depth_limit", "exhausted")
+              and state.get("full_transition") and state.get("verified")
+              and db.execute("PRAGMA table_info(capacity_oom)").fetchone()):
+            db.execute("DELETE FROM capacity_oom WHERE scope=? AND layout=? AND task=? AND budget>=?",
+                       (self.pricing, layout, state.get("task_index", 0), allowance))
 
     def observe(self, plan, searches, devices, *, events=None):
         if not self.program or not searches:
@@ -340,12 +363,19 @@ class FullInputEvidence:
                     result["matching_layouts"] += 1
                     if max(peak, named) > budget or not 0 < best <= worst <= seconds:
                         continue
+                    if "capacity_oom" in tables and db.execute(
+                            "SELECT 1 FROM capacity_oom WHERE scope=? AND layout=? AND budget>=?",
+                            (self.pricing, layout, budget)).fetchone():
+                        continue
                     if "last_attempt" in tables:
                         latest = db.execute("SELECT outcome FROM last_attempt WHERE program=? AND layout=?",
                                             (self.program, layout)).fetchone()
                         last = json.loads(latest[0]) if latest else {}
                         if (last.get("forecast_request") == self.pricing and
-                                last.get("status") in ("exception", "error", "solved_overflow")):
+                                last.get("status") in ("exception", "error", "solved_overflow") and
+                                not (last.get("failure") == "device_hbm_oom" and
+                                     last.get("stage") in ("search", "sync_history") and
+                                     "capacity_oom" in tables)):
                             continue
                     spec = json.loads(layout)
                     history = history_for(beam, cap, spec["arenas"])
@@ -584,11 +614,11 @@ class DeliveryEvidence:
         self.decision = dict(method="pinned" if pinned else "structural",
                              baseline=baseline, selected=baseline)
         try:
-            if pinned or not self.path.is_file():
+            if not self.path.is_file():
                 return baseline
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
                 variants = {self.scope: baseline_mode}
-                if admit is not None:
+                if not pinned and admit is not None:
                     for v in alternatives:
                         for window in windows or (plan.rings_per_consume,):
                             mode = (*v, window)
@@ -596,24 +626,32 @@ class DeliveryEvidence:
                 marks = ",".join("?" for _ in variants)
                 costs = ({self._checked_scope(k): v for k, v in variants.items()}
                          if self.verify_frontier else variants)
+                # A first allocation failure creates transfer_oom before
+                # there is any priced result. It still constrains a retry.
+                tables = {t for t, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 rows = [(*row, *costs[scope]) for scope, *row in db.execute(f"""
                     SELECT scope, width, peer_override, problem, regime, MIN(outcome), MAX(outcome),
                            AVG(seconds), MIN(peak), MAX(peak)
                     FROM transfer_trials WHERE scope IN ({marks})
                     GROUP BY scope, width, peer_override, problem, regime
-                """, tuple(costs))]
+                """, tuple(costs))] if "transfer_trials" in tables else []
                 # Search allocation failures constrain both purposes.
                 failed = set()
-                if plan.device_memory_budget_bytes is not None and self._has_failures(db):
+                if plan.device_memory_budget_bytes is not None and "transfer_oom" in tables:
                     failures = db.execute(f"""
                         SELECT scope, width, peer_override FROM transfer_oom
                         WHERE scope IN ({marks}) AND budget >= ?
                           AND (? IS NULL OR problem = ?)
                     """, (*variants, plan.device_memory_budget_bytes, self.problem, self.problem))
                     failed.update((width, peer, *variants[scope]) for scope, width, peer in failures)
-            self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
-                                    MAX_VARIABLE_CHUNK, plan.rank_count, failed=failed,
-                                    implementation=baseline_mode, admit=admit, problem=self.problem)
+            # Pinning a transport parameter leaves the exact coordinate
+            # representation free. Read prices only for that pinned schedule.
+            if pinned:
+                self.decision["s3_peer_batch_size"] = plan.s3_peer_batch_size
+            else:
+                self.decision = _choose(rows, baseline, plan.device_memory_budget_bytes,
+                                        MAX_VARIABLE_CHUNK, plan.rank_count, failed=failed,
+                                        implementation=baseline_mode, admit=admit, problem=self.problem)
             self.decision["includes_verification"] = self.verify_frontier
             # Charge successes and OOMs to the actual executable.
             if "implementation" in self.decision:
@@ -639,6 +677,12 @@ class DeliveryEvidence:
         if projected._schedule_failed:
             prefer = False
             evidence["method"] = "projected_hbm_failure"
+        elif self._schedule_failed and not projected._schedule_costs:
+            # Both alternatives have passed the same logical geometry
+            # and exact reconstruction checks. The full layout actually
+            # failed. An unpriced projection is a recovery, not a timing win.
+            prefer = True
+            evidence["method"] = "full_hbm_failure"
         elif self._schedule_costs:
             # Each ID denotes a fully specified, already admitted plan,
             # including the selected peer wave and any packing strategy.
