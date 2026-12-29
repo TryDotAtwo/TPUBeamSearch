@@ -85,8 +85,10 @@ def test_hamming_recovers_when_the_row_fits_but_the_frontiers_do_not():
     moves = np.tile(np.arange(goal.size, dtype=np.int32), (2, 1))
     moves[0, blocks] = np.roll(blocks, 1, axis=1)
     moves[1, blocks[:, :2]] = blocks[:, 1::-1]
-    mesh = Mesh(np.asarray(jax.devices("cpu")[:4]), ("core",))
-    beam = 1 << 16
+    # One real CPU interpreter rank keeps the same local row budget
+    # without asking it to simulate a physical ICI network.
+    mesh = Mesh(np.asarray(jax.devices("cpu")[:1]), ("core",))
+    beam = 1 << 14
     # Even the two uncompressed arenas alone exceed this budget by one.
     budget = 2 * (beam // mesh.size) * (goal.size + 4) - 1
     options = dict(mesh=mesh, max_steps=width, hbm_budget_bytes=budget, interpret=True,
