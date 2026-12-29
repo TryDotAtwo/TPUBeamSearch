@@ -47,10 +47,13 @@ if n=$(jq -er '.case.star_positions' "$GITHUB_WORKSPACE/ops/tpu/request.json"); 
     k=$(( (n-1)*(n-2)+1 ))
     jq -e --argjson k "$k" '.case.beam == $k and .case.depth == 3 and .case.verify_frontier' \
         "$GITHUB_WORKSPACE/ops/tpu/request.json" >/dev/null
-    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/star_transpositions.py" "$n" > star.json
+    copies=$(jq -er '.case.star_copies // 1' "$spec")
+    "$root/venv/bin/python" "$GITHUB_WORKSPACE/examples/star_transpositions.py" "$n" \
+        --copies "$copies" > star.json
     "${cli[@]}" solve star.json --cpu --plan --beam "$k" --max-steps 3 \
         --cache-dir "$root/data" --output plan.json
-    jq -e --argjson n "$n" '.graph.actions == $n-1 and .geometry.max_live_candidates ==
+    jq -e --argjson n "$n" --argjson copies "$copies" '.graph.logical_width == $n * $copies and
+        .graph.actions == $n-1 and .geometry.max_live_candidates ==
         .geometry.parents_per_slot * ($n-1) and .geometry.candidate_capacity >=
         .geometry.max_live_candidates' plan.json
     exit 0
@@ -86,10 +89,12 @@ JSON
 if [[ "${TPUBS_TRY_PACKAGE:-}" == 1 ]]; then
     # Size only. The tiny permutation cannot saturate the device budget.
     "${cli[@]}" solve graph.json --beam max --max-steps 3 --cpu --plan \
-        --hbm-budget-bytes 1073741824 --cache-dir "$root/data" --output capacity.json
+        --hbm-budget-bytes 1073741824 --forecast-budget-seconds 41400 \
+        --cache-dir "$root/data" --output capacity.json
     jq -e '(.status == "estimated") and (.searches == []) and (.hardware_verified == false)
       and (.geometry.beam_width > 8) and (.full_input_layers_upper_bound == 0)
-      and (.observed_capacity.largest_replayed.beam == 3)' capacity.json >/dev/null
+      and (.observed_capacity.largest_replayed.beam == 3)
+      and (.observed_capacity.time_budget.status == "no_matching_sample")' capacity.json >/dev/null
 fi
 "$root/venv/bin/python" - <<'PY'
 import json
