@@ -3,24 +3,16 @@
   "project_number": "464602775770",
   "workload": "portable",
   "targets": [
-    "v5e8"
+    "v6e1eu"
   ],
-  "previous_commit": "aac9f1bd7e6b9b4a677d7a3ea07cde12c95b2cd1",
+  "previous_commit": "45133b0163e02bcca84df29d5f6cc4527cb85533",
   "case": {
-    "beam": 1048576,
-    "depth": 111,
-    "row": 40,
-    "scramble": 20,
-    "seed": 20261122,
-    "profile": false,
-    "measure_full_layer": true,
-    "budget_seconds": 41400,
-    "verify_frontier": true,
-    "estimate_capacity": true,
-    "cache_replay": true,
-    "export_cache": true
+    "star_positions": 256,
+    "star_copies": 2,
+    "beam": 64771,
+    "depth": 3,
+    "verify_frontier": true
   },
-  "queue_minutes": 30,
-  "provisioning": "flex-start",
-  "notebook_delivery": true
+  "provisioning": "spot",
+  "queue_minutes": 30
 }

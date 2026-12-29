@@ -123,7 +123,8 @@ def run(sha, bucket, launch):
                 task = ["solve", str(graph)]
             elif "star_positions" in spec:
                 # An ordinary graph JSON. No case logic is imported by the solver.
-                step("graph", [python, "examples/star_transpositions.py", str(spec["star_positions"])], 60)
+                step("graph", [python, "examples/star_transpositions.py", str(spec["star_positions"]),
+                               "--copies", str(spec.get("star_copies", 1))], 60)
                 task = ["solve", str(root / "graph.log")]
             else:
                 task = ["cube555", "--row", str(spec["row"]), "--scramble", str(spec["scramble"]),

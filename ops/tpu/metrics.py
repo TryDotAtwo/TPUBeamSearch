@@ -584,6 +584,7 @@ def portable_result(receipt, destination):
     if "star_positions" in requested:
         row, = raw["searches"]
         n = requested["star_positions"]
+        copies = requested.get("star_copies", 1)
         m = n - 1
         # Equal transpositions cancel, distinct ordered pairs are distinct
         # 3-cycles. Three changed leaves need at least three swaps.
@@ -592,18 +593,20 @@ def portable_result(receipt, destination):
         expected = [["swap-1", f"swap-{n // 2}", f"swap-{m}"]]
         if (k != bound or row["status"] != "stop" or row["depth"] != 2
                 or row["paths"] != expected or row["replayed"] != 1
-                or verify["logical_bytes_per_row"] != n or verify["final_rows"] != k
+                or verify["logical_bytes_per_row"] != n * copies or verify["final_rows"] != k
                 or [v["count"] for v in verify["layers"]] != [m, bound]
                 or verify["checked_links"] != m + bound):
             raise ValueError("Star transpositions differ from the two complete layers or shortest word")
         out = select(raw, "requested_beam max_steps versions scorer geometry devices tensorcores "
                           "scorer_work graph peer_wave")
         out.update(status="passed", variant="search", run=NAME, source=SHA,
-                   accelerator=TYPE, zone=ZONE, chips=CHIPS, star_positions=n,
+                   accelerator=TYPE, zone=ZONE, chips=CHIPS, star_positions=n, star_copies=copies,
                    provisioning=launch_request.get("provisioning", "flex-start"),
                    elapsed_seconds=receipt["elapsed_seconds"],
                    search=select(row, "status depth counts seconds paths replayed layers verification"))
-        print("Verified search", TYPE, "star", n, row["paths"], "cold s", row["seconds"])
+        representation = select(raw["graph"], "logical_width physical_coordinates projected")
+        print("Verified search", TYPE, "star", n, row["paths"], "cold s", row["seconds"],
+              "representation", representation)
         print("Geometry", json.dumps(geometry))
         print("TensorCores", json.dumps(raw["tensorcores"]), "work", json.dumps(raw["scorer_work"]))
         print("Verified frontier", json.dumps(verify))
